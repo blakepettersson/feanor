@@ -2,13 +2,11 @@ module github.com/your-org/forge
 
 go 1.25.0
 
-// Run `go mod tidy` after cloning: it resolves and verifies the dependencies
-// (MCP Go SDK v1.8.x, Sprig v3, pgx v5) and writes go.sum.
-
 require (
 	github.com/Masterminds/sprig/v3 v3.3.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/modelcontextprotocol/go-sdk v1.8.0
+	golang.org/x/mod v0.38.0
 )
 
 require (

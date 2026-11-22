@@ -43,7 +43,7 @@ type Project struct {
 
 // Filter narrows ListProjects. Empty fields match everything.
 type Filter struct {
-	Name            string // exact
+	Name            string // exact, case-insensitive (like repo names)
 	NameContains    string // case-insensitive substring
 	Owner           string
 	TemplateName    string
@@ -69,7 +69,7 @@ func (f Filter) EffectiveLimit() int {
 
 // Matches reports whether p passes the filter (used by MemoryStore).
 func (f Filter) Matches(p Project) bool {
-	return (f.Name == "" || p.Name == f.Name) &&
+	return (f.Name == "" || strings.EqualFold(p.Name, f.Name)) &&
 		(f.NameContains == "" || strings.Contains(strings.ToLower(p.Name), strings.ToLower(f.NameContains))) &&
 		(f.Owner == "" || p.Owner == f.Owner) &&
 		(f.TemplateName == "" || p.TemplateName == f.TemplateName) &&

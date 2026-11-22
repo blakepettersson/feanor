@@ -107,9 +107,13 @@ func (s *Service) ListTemplates(ctx context.Context) ([]TemplateInfo, error) {
 			continue
 		}
 		m := t.Manifest
+		inputs := m.Inputs
+		if inputs == nil {
+			inputs = []templates.Input{}
+		}
 		out = append(out, TemplateInfo{
 			Name: m.Name, Version: m.Version, Title: m.Title,
-			Description: m.Description, Digest: t.Digest, Inputs: m.Inputs,
+			Description: m.Description, Digest: t.Digest, Inputs: inputs,
 		})
 	}
 	return out, nil
@@ -229,7 +233,12 @@ func (s *Service) Create(ctx context.Context, who principal.Principal, previewID
 
 	repo, err := s.Provider.CreateRepository(ctx, r.Repo, r.Files)
 	if err != nil {
-		s.audit(ctx, who, "project.create_failed", r.Repo.Name, map[string]any{"error": err.Error(), "template": t.Ref()})
+		details := map[string]any{"error": err.Error(), "template": t.Ref()}
+		if repo.URL != "" {
+			details["repo_url"] = repo.URL
+			err = fmt.Errorf("repository %s was created but not finished, and it is not in the catalog; delete it before retrying: %w", repo.URL, err)
+		}
+		s.audit(ctx, who, "project.create_failed", r.Repo.Name, details)
 		return catalog.Project{}, err
 	}
 
@@ -262,6 +271,9 @@ func (s *Service) Create(ctx context.Context, who principal.Principal, previewID
 }
 
 func (s *Service) audit(ctx context.Context, who principal.Principal, action, subject string, details map[string]any) {
+	// Record the event even if the request was cancelled (e.g. a half-created repo).
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	_ = s.Catalog.AppendAudit(ctx, catalog.AuditEvent{
 		At: s.now(), Principal: who.Subject, Action: action, Subject: subject, Details: details,
 	})

@@ -46,8 +46,13 @@ func (g GitHub) CreateRepository(ctx context.Context, spec templates.RepoSpec, f
 		"private":     spec.Private,
 		"auto_init":   true,
 	}, &repo)
-	if status == http.StatusUnprocessableEntity {
+	// GitHub uses 422 for every validation failure; only a name clash is ErrRepoExists.
+	if status == http.StatusUnprocessableEntity && err != nil && strings.Contains(err.Error(), "name already exists") {
 		return Repository{}, fmt.Errorf("%w: %s (%v)", ErrRepoExists, spec.Name, err)
+	}
+	// No status, a 5xx, or an unreadable 2xx: GitHub may have created the repo.
+	if err != nil && (status == 0 || status < 300 || status >= 500) {
+		return Repository{}, fmt.Errorf("create repo: unclear whether GitHub created %s; check before retrying: %w", spec.Name, err)
 	}
 	if err != nil {
 		return Repository{}, fmt.Errorf("create repo: %w", err)
@@ -165,7 +170,7 @@ func (g GitHub) do(ctx context.Context, method, path string, body, out any) (int
 	if err != nil {
 		return 0, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return resp.StatusCode, err

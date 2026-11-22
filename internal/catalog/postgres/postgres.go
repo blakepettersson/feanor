@@ -34,10 +34,7 @@ func Open(ctx context.Context, url string) (*Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("postgres: %w", err)
 	}
-	for _, stmt := range strings.Split(schema, ";") {
-		if strings.TrimSpace(stripComments(stmt)) == "" {
-			continue
-		}
+	for _, stmt := range schemaStatements() {
 		if _, err := pool.Exec(ctx, stmt); err != nil {
 			pool.Close()
 			return nil, fmt.Errorf("postgres: apply schema: %w", err)
@@ -47,6 +44,18 @@ func Open(ctx context.Context, url string) (*Store, error) {
 }
 
 func (s *Store) Close() { s.pool.Close() }
+
+// schemaStatements strips full-line comments before splitting, so a ';' in one
+// can't leak into a statement. Inline comments must not contain ';'.
+func schemaStatements() []string {
+	var out []string
+	for _, stmt := range strings.Split(stripComments(schema), ";") {
+		if s := strings.TrimSpace(stmt); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
 
 func stripComments(sql string) string {
 	var b strings.Builder
@@ -106,10 +115,10 @@ func (s *Store) ListProjects(ctx context.Context, f catalog.Filter) ([]catalog.P
 		where = append(where, fmt.Sprintf(cond, len(args)))
 	}
 	if f.Name != "" {
-		add("name = $%d", f.Name)
+		add("lower(name) = lower($%d)", f.Name)
 	}
 	if f.NameContains != "" {
-		add("name ILIKE '%%' || $%d || '%%'", f.NameContains)
+		add("strpos(lower(name), lower($%d)) > 0", f.NameContains)
 	}
 	if f.Owner != "" {
 		add("owner = $%d", f.Owner)

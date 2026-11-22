@@ -7,11 +7,22 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"golang.org/x/mod/semver"
 )
+
+// semverOf adds the "v" prefix x/mod/semver requires; manifests may omit it.
+func semverOf(v string) string {
+	if strings.HasPrefix(v, "v") {
+		return v
+	}
+	return "v" + v
+}
 
 // Template is a loaded, validated template.
 type Template struct {
@@ -70,6 +81,10 @@ func digest(fsys fs.FS) (string, error) {
 		if err != nil {
 			return err
 		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			// Render follows links but the digest can't pin their targets.
+			return fmt.Errorf("%s: symlinks are not allowed in templates", p)
+		}
 		if d.Type().IsRegular() {
 			paths = append(paths, p)
 		}
@@ -89,7 +104,7 @@ func digest(fsys fs.FS) (string, error) {
 		if fi, err := fs.Stat(fsys, p); err == nil && fi.Mode().Perm()&0o111 != 0 {
 			exec = "1"
 		}
-		fmt.Fprintf(h, "%s\x00%s\x00%d\x00", p, exec, len(b))
+		_, _ = fmt.Fprintf(h, "%s\x00%s\x00%d\x00", p, exec, len(b))
 		h.Write(b)
 	}
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
@@ -102,9 +117,25 @@ type DirSource struct {
 }
 
 func (s DirSource) List(ctx context.Context) ([]*Template, error) {
-	entries, err := os.ReadDir(s.Root)
+	out, errs, err := s.load()
 	if err != nil {
 		return nil, err
+	}
+	for _, e := range errs {
+		slog.Warn("skipping template", "err", e)
+	}
+	if len(out) == 0 && len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+	return out, nil
+}
+
+// load returns the templates that loaded, sorted, and an error for each
+// directory that did not.
+func (s DirSource) load() ([]*Template, []error, error) {
+	entries, err := os.ReadDir(s.Root)
+	if err != nil {
+		return nil, nil, err
 	}
 	var out []*Template
 	var errs []error
@@ -123,27 +154,46 @@ func (s DirSource) List(ctx context.Context) ([]*Template, error) {
 		}
 		out = append(out, t)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Manifest.Name < out[j].Manifest.Name })
-	if len(out) == 0 && len(errs) > 0 {
-		return nil, errors.Join(errs...)
-	}
-	return out, nil
+	// Name ascending, then stable before pre-release, then newest first, so
+	// Get("name") finds the latest release. Stable: ties keep directory order.
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i].Manifest, out[j].Manifest
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		va, vb := semverOf(a.Version), semverOf(b.Version)
+		if pa, pb := semver.Prerelease(va) != "", semver.Prerelease(vb) != ""; pa != pb {
+			return pb
+		}
+		return semver.Compare(va, vb) > 0
+	})
+	return out, errs, nil
 }
 
 func (s DirSource) Get(ctx context.Context, ref string) (*Template, error) {
 	name, version, _ := strings.Cut(ref, "@")
-	all, err := s.List(ctx)
+	all, loadErrs, err := s.load()
 	if err != nil {
 		return nil, err
 	}
+	var available []string
 	for _, t := range all {
 		if t.Manifest.Name != name {
 			continue
 		}
-		if version != "" && t.Manifest.Version != version {
-			return nil, fmt.Errorf("%w: %s (available: %s)", ErrTemplateNotFound, ref, t.Ref())
+		if version != "" && semver.Compare(semverOf(t.Manifest.Version), semverOf(version)) != 0 {
+			available = append(available, t.Ref())
+			continue
 		}
 		return t, nil
 	}
-	return nil, fmt.Errorf("%w: %s", ErrTemplateNotFound, ref)
+	msg := ref
+	if len(available) > 0 {
+		msg += " (available: " + strings.Join(available, ", ") + ")"
+	}
+	// A broken template is invisible otherwise; say why it failed to load.
+	if len(loadErrs) > 0 {
+		msg += "; templates that failed to load: " + errors.Join(loadErrs...).Error()
+	}
+	return nil, fmt.Errorf("%w: %s", ErrTemplateNotFound, strings.ReplaceAll(msg, "\n", "; "))
 }

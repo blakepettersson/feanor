@@ -1,8 +1,12 @@
 package templates
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -178,11 +182,14 @@ func TestDigestChangesWithContent(t *testing.T) {
 
 func TestManifestValidation(t *testing.T) {
 	cases := map[string]string{
-		"unknown field": `{"name":"x","version":"1","repo":{"name":"x"},"bogus":1}`,
-		"bad name":      `{"name":"X Y","version":"1","repo":{"name":"x"}}`,
-		"no repo name":  `{"name":"x","version":"1","repo":{}}`,
-		"bad type":      `{"name":"x","version":"1","repo":{"name":"x"},"inputs":[{"name":"a","type":"float"}]}`,
-		"bad default":   `{"name":"x","version":"1","repo":{"name":"x"},"inputs":[{"name":"a","type":"bool","default":"maybe"}]}`,
+		"unknown field":         `{"name":"x","version":"1","repo":{"name":"x"},"bogus":1}`,
+		"bad name":              `{"name":"X Y","version":"1","repo":{"name":"x"}}`,
+		"no repo name":          `{"name":"x","version":"1","repo":{}}`,
+		"bad version":           `{"name":"x","version":"latest","repo":{"name":"x"}}`,
+		"default not in enum":   `{"name":"x","version":"1","repo":{"name":"x"},"inputs":[{"name":"a","enum":["b","c"],"default":"d"}]}`,
+		"default fails pattern": `{"name":"x","version":"1","repo":{"name":"x"},"inputs":[{"name":"a","pattern":"^[a-z]+$","default":"D"}]}`,
+		"bad type":              `{"name":"x","version":"1","repo":{"name":"x"},"inputs":[{"name":"a","type":"float"}]}`,
+		"bad default":           `{"name":"x","version":"1","repo":{"name":"x"},"inputs":[{"name":"a","type":"bool","default":"maybe"}]}`,
 	}
 	for name, m := range cases {
 		if _, err := ParseManifest([]byte(m)); err == nil {
@@ -197,4 +204,97 @@ func keys(m map[string]File) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+func TestOptionalEnum(t *testing.T) {
+	m, err := ParseManifest([]byte(`{"name":"x","version":"1","inputs":[{"name":"tier","type":"string","enum":["gold","silver"]}],"repo":{"name":"x"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		given   map[string]any
+		wantErr bool
+	}{
+		{nil, false},
+		{map[string]any{"tier": "gold"}, false},
+		{map[string]any{"tier": "bronze"}, true},
+	} {
+		if _, err := m.ResolveInputs(tc.given); (err != nil) != tc.wantErr {
+			t.Errorf("%v: err = %v, wantErr %v", tc.given, err, tc.wantErr)
+		}
+	}
+}
+
+func TestSymlinkRejected(t *testing.T) {
+	fsys := testFS()
+	fsys["files/link"] = &fstest.MapFile{Data: []byte("../../secret"), Mode: fs.ModeSymlink}
+	if _, err := Load(fsys); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("want symlink error, got %v", err)
+	}
+}
+
+func TestDirSourceMultipleVersions(t *testing.T) {
+	root := t.TempDir()
+	for dir, ver := range map[string]string{"a": "1.0.0", "b": "2.0.0", "c": "1.10.0", "d": "3.0.0-rc.1"} {
+		files := filepath.Join(root, dir, FilesDir)
+		if err := os.MkdirAll(files, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mf := `{"name":"svc","version":"` + ver + `","repo":{"name":"x"}}`
+		if err := os.WriteFile(filepath.Join(root, dir, ManifestFile), []byte(mf), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := DirSource{Root: root}
+	for _, tc := range []struct {
+		ref, wantVersion string // wantVersion "" = not found
+	}{
+		{"svc", "2.0.0"}, // latest stable, not the rc
+		{"svc@1.0.0", "1.0.0"},
+		{"svc@v1.0.0", "1.0.0"},
+		{"svc@1.10.0", "1.10.0"},
+		{"svc@3.0.0-rc.1", "3.0.0-rc.1"},
+		{"svc@4.0.0", ""},
+		{"nope", ""},
+	} {
+		tpl, err := src.Get(context.Background(), tc.ref)
+		if tc.wantVersion == "" {
+			if !errors.Is(err, ErrTemplateNotFound) {
+				t.Errorf("%s: want not found, got %v", tc.ref, err)
+			}
+			continue
+		}
+		if err != nil || tpl.Manifest.Version != tc.wantVersion {
+			t.Errorf("%s: want %s, got %v %v", tc.ref, tc.wantVersion, tpl, err)
+		}
+	}
+}
+
+func TestDirSourceReportsLoadErrors(t *testing.T) {
+	root := t.TempDir()
+	for dir, ver := range map[string]string{"good": "1.0.0", "bad": "2024.06"} {
+		if err := os.MkdirAll(filepath.Join(root, dir, FilesDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mf := `{"name":"` + dir + `","version":"` + ver + `","repo":{"name":"x"}}`
+		if err := os.WriteFile(filepath.Join(root, dir, ManifestFile), []byte(mf), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := DirSource{Root: root}
+	all, err := src.List(context.Background())
+	if err != nil || len(all) != 1 {
+		t.Fatalf("List: %d templates, %v", len(all), err)
+	}
+	for _, tc := range []struct {
+		ref, want string
+	}{
+		{"bad", "must be semver"},
+		{"good@9.9.9", "available: good@1.0.0"},
+	} {
+		_, err := src.Get(context.Background(), tc.ref)
+		if !errors.Is(err, ErrTemplateNotFound) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: want not found mentioning %q, got %v", tc.ref, tc.want, err)
+		}
+	}
 }

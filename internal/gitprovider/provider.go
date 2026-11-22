@@ -41,21 +41,29 @@ func (l Local) CreateRepository(_ context.Context, spec templates.RepoSpec, file
 	if _, err := os.Stat(dir); err == nil {
 		return Repository{}, fmt.Errorf("%w: %s", ErrRepoExists, dir)
 	}
+	repo := Repository{FullName: spec.Name, URL: "file://" + filepath.ToSlash(dir)}
+	// partial is returned with errors once dir exists, so the caller can
+	// report a half-written directory.
+	var partial Repository
 	for _, f := range files {
 		dst := filepath.Join(dir, filepath.FromSlash(f.Path))
 		if !strings.HasPrefix(dst, dir+string(filepath.Separator)) {
-			return Repository{}, fmt.Errorf("refusing to write outside %s: %s", dir, f.Path)
+			return partial, fmt.Errorf("refusing to write outside %s: %s", dir, f.Path)
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return Repository{}, err
+			if _, serr := os.Stat(dir); serr == nil {
+				partial = repo
+			}
+			return partial, err
 		}
+		partial = repo
 		mode := os.FileMode(0o644)
 		if f.Executable {
 			mode = 0o755
 		}
 		if err := os.WriteFile(dst, f.Content, mode); err != nil {
-			return Repository{}, err
+			return partial, err
 		}
 	}
-	return Repository{FullName: spec.Name, URL: "file://" + filepath.ToSlash(dir)}, nil
+	return repo, nil
 }

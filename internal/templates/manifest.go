@@ -21,6 +21,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"golang.org/x/mod/semver"
 )
 
 const (
@@ -105,6 +107,8 @@ func (m *Manifest) validate() error {
 	}
 	if m.Version == "" {
 		errs = append(errs, errors.New("version is required"))
+	} else if !semver.IsValid(semverOf(m.Version)) {
+		errs = append(errs, fmt.Errorf("version %q must be semver (e.g. 1.2.0)", m.Version))
 	}
 	if strings.TrimSpace(m.Repo.Name) == "" {
 		errs = append(errs, errors.New("repo.name is required"))
@@ -134,8 +138,16 @@ func (m *Manifest) validate() error {
 			in.re = re
 		}
 		if in.Default != nil {
-			if _, err := in.coerce(in.Default); err != nil {
+			d, err := in.coerce(in.Default)
+			if err != nil {
 				errs = append(errs, fmt.Errorf("input %q: bad default: %w", in.Name, err))
+			} else if s, ok := d.(string); ok && s != "" {
+				if len(in.Enum) > 0 && !contains(in.Enum, s) {
+					errs = append(errs, fmt.Errorf("input %q: default %q is not one of %s", in.Name, s, strings.Join(in.Enum, ", ")))
+				}
+				if in.re != nil && !in.re.MatchString(s) {
+					errs = append(errs, fmt.Errorf("input %q: default %q does not match %s", in.Name, s, in.Pattern))
+				}
 			}
 		}
 	}
@@ -194,7 +206,7 @@ func (m *Manifest) ResolveInputs(given map[string]any) (map[string]any, error) {
 				problems = append(problems, fmt.Sprintf("%s: %q does not match %s", in.Name, s, in.Pattern))
 				continue
 			}
-			if len(in.Enum) > 0 && !contains(in.Enum, s) {
+			if len(in.Enum) > 0 && (s != "" || in.Required) && !contains(in.Enum, s) {
 				problems = append(problems, fmt.Sprintf("%s: %q is not one of %s", in.Name, s, strings.Join(in.Enum, ", ")))
 				continue
 			}

@@ -223,17 +223,25 @@ type contextOut struct {
 // name or repo URL. The Discovery phase adds file paths, remotes and owners
 // from CODEOWNERS.
 func (h *handlers) getContextFor(ctx context.Context, _ *mcp.CallToolRequest, in contextIn) (*mcp.CallToolResult, contextOut, error) {
-	ref := strings.TrimSuffix(strings.TrimSpace(in.Ref), ".git")
-	name := ref
-	if i := strings.LastIndex(ref, "/"); i >= 0 {
-		name = ref[i+1:]
+	// Reduce any URL or remote form (https, ssh://, scp-style, with userinfo or
+	// a port) to lowercase path segments; only owner/repo is compared, since
+	// hosts vary between remote forms (github.com vs ssh.github.com:443).
+	segs := func(s string) []string {
+		s = strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), "/"), ".git")
+		return strings.Split(strings.ReplaceAll(s, ":", "/"), "/")
+	}
+	ref := segs(in.Ref)
+	name := ref[len(ref)-1]
+	if name == "" {
+		return nil, contextOut{}, errors.New("ref is empty: pass a repository URL (e.g. the output of `git remote get-url origin`), owner/repo, or a project name")
 	}
 	ps, err := h.d.Catalog.ListProjects(ctx, catalog.Filter{Name: name, Limit: 5})
 	if err != nil {
 		return nil, contextOut{}, err
 	}
 	for _, p := range ps {
-		if p.Name == ref || strings.HasSuffix(strings.TrimSuffix(p.RepoURL, ".git"), ref) {
+		url := segs(p.RepoURL)
+		if len(ref) == 1 || (len(url) >= 2 && url[len(url)-2] == ref[len(ref)-2]) {
 			dto := toDTO(p)
 			return nil, contextOut{Found: true, Project: &dto}, nil
 		}

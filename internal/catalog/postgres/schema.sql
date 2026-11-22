@@ -1,4 +1,4 @@
--- Applied on startup; every statement must be idempotent.
+-- Applied on startup. Every statement must be idempotent and comments must not contain semicolons.
 -- Replace with a migration tool (e.g. goose or atlas) once the schema starts changing.
 
 CREATE TABLE IF NOT EXISTS projects (
@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS projects (
     created_at       timestamptz NOT NULL DEFAULT now()
 );
 
+-- Names are looked up case-insensitively, like GitHub repo names.
+CREATE UNIQUE INDEX IF NOT EXISTS projects_name_lower_idx ON projects (lower(name));
 CREATE INDEX IF NOT EXISTS projects_owner_idx    ON projects (owner);
 CREATE INDEX IF NOT EXISTS projects_template_idx ON projects (template_name, template_version);
 CREATE INDEX IF NOT EXISTS projects_created_idx  ON projects (created_at DESC);

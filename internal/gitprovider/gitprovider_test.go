@@ -113,3 +113,24 @@ func TestGitHubRepoExists(t *testing.T) {
 		t.Fatalf("want ErrRepoExists, got %v", err)
 	}
 }
+
+func TestGitHub422(t *testing.T) {
+	for _, tc := range []struct {
+		body       string
+		wantExists bool
+	}{
+		{`{"message":"Repository creation failed.","errors":[{"message":"name already exists on this account"}]}`, true},
+		{`{"message":"Repository creation failed.","errors":[{"message":"Visibility can't be private"}]}`, false},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		g := GitHub{BaseURL: srv.URL, Token: "tok", Org: "acme"}
+		_, err := g.CreateRepository(context.Background(), templates.RepoSpec{Name: "svc"}, testFiles)
+		srv.Close()
+		if err == nil || errors.Is(err, ErrRepoExists) != tc.wantExists {
+			t.Errorf("body %s: got %v, want ErrRepoExists=%v", tc.body, err, tc.wantExists)
+		}
+	}
+}

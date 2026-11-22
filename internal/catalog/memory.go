@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -21,7 +22,7 @@ func (s *MemoryStore) PutProject(_ context.Context, p Project) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, existing := range s.projects {
-		if existing.Name == p.Name && id != p.ID {
+		if strings.EqualFold(existing.Name, p.Name) && id != p.ID {
 			return ErrConflict
 		}
 	}
