@@ -6,12 +6,14 @@ An AI-native internal developer portal whose main interface is MCP. Ask your age
 
 ## Quick start
 
-Requires Go 1.25+.
+Requires Go 1.27+.
 
 ```sh
 go mod tidy
 make test
 ```
+
+See [Development](#development) for the e2e tests and linting.
 
 ### Use it from Claude Code (local, no tokens)
 
@@ -39,6 +41,8 @@ export DATABASE_URL=postgres://forge:forge@localhost:5432/forge
 
 Without `DATABASE_URL` the catalog is in memory and is lost on restart.
 
+With it, Forge applies any pending schema migrations on start ([goose](https://github.com/pressly/goose), embedded in the binary). Several replicas can start at once: a Postgres advisory lock lets one migrate while the others wait.
+
 ## Tools
 
 | Tool | Purpose |
@@ -48,7 +52,7 @@ Without `DATABASE_URL` the catalog is in memory and is lost on restart.
 | `create_project` | Create the repo from a `preview_id` and register it |
 | `list_projects` | Filter the catalog by owner, template, template version or name |
 | `get_project` | One project, with the template version and inputs it came from |
-| `get_context_for` | Map a repo URL or name to its project and owner |
+| `get_context_for` | Map a repo URL, git remote (https, ssh or `git@host:owner/repo`), `owner/repo` or name to its project and owner |
 
 ## Writing a template
 
@@ -59,6 +63,11 @@ templates/my-template/
 ```
 
 Templates use Go `text/template` with [Sprig](https://pkg.go.dev/github.com/Masterminds/sprig/v3)'s hermetic functions. See `templates/go-service` for a complete example.
+
+- `version` must be semver (`1.2.0`; a leading `v` is optional).
+- Several versions of a template can sit side by side in different directories. `name@version` picks one exactly; a bare `name` picks the highest stable version.
+- Symlinks under a template are rejected: the template digest must cover everything that gets rendered.
+- A template that fails to load is left out of `list_templates`; asking for it by name returns the load error.
 
 ## Flags
 
@@ -72,3 +81,16 @@ Templates use Go `text/template` with [Sprig](https://pkg.go.dev/github.com/Mast
 | `-out` | `./out` | output directory for `local` |
 | `-github-org` | | org for `github`; empty uses the token's user |
 | `-github-api` | `https://api.github.com` | set for GitHub Enterprise |
+
+## Development
+
+| Command | |
+| --- | --- |
+| `make test` | Unit tests. Hermetic: no Docker, network or Postgres |
+| `make test-e2e` | Needs Docker. Starts Postgres with [testcontainers](https://golang.testcontainers.org/), tests the store and migrations, and drives the built `forge` binary over MCP (stdio and HTTP) |
+| `make lint` | [golangci-lint](https://golangci-lint.run/) v2 with `.golangci.yml`, over both modules |
+| `make fmt` | gofmt + goimports |
+
+The e2e tests live in `e2e/`, a separate Go module, so testcontainers stays out of the main `go.mod`.
+
+Schema changes go in a new file in `internal/catalog/postgres/migrations/` (`00002_<name>.sql`, starting with `-- +goose Up`). Migrations are forward-only: no Down sections, and never edit one that has been applied.
