@@ -29,8 +29,8 @@ spec:
       containers:
         - name: forge
           image: forge:dev
-          args: ["-transport", "http", "-addr", ":8080", "-templates", "/templates",
-                 "-provider", "github", "-github-org", "your-org"]
+          args: ["serve", "--transport", "http", "--addr", ":8080", "--templates", "/templates",
+                 "--provider", "github", "--github-org", "your-org"]
           envFrom:
             - secretRef: { name: forge }
           ports:

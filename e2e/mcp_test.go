@@ -47,8 +47,8 @@ type projectOut struct {
 // local client (Claude Code, Cursor) does.
 func startStdio(t *testing.T, dbURL, outDir string) *mcp.ClientSession {
 	t.Helper()
-	cmd := exec.CommandContext(t.Context(), forgeBin, "-transport", "stdio",
-		"-templates", filepath.Join(repoRoot, "templates"), "-out", outDir)
+	cmd := exec.CommandContext(t.Context(), forgeBin, "serve", "--transport", "stdio",
+		"--templates", filepath.Join(repoRoot, "templates"), "--out", outDir)
 	cmd.Env = append(os.Environ(), "DATABASE_URL="+dbURL, "USER=e2e-user")
 	cmd.Stderr = os.Stderr
 	return connect(t, &mcp.CommandTransport{Command: cmd})
@@ -64,8 +64,8 @@ func startHTTP(t *testing.T, dbURL, outDir string) *mcp.ClientSession {
 	addr := l.Addr().String()
 	_ = l.Close()
 
-	cmd := exec.CommandContext(t.Context(), forgeBin, "-transport", "http", "-addr", addr,
-		"-templates", filepath.Join(repoRoot, "templates"), "-out", outDir)
+	cmd := exec.CommandContext(t.Context(), forgeBin, "serve", "--transport", "http", "--addr", addr,
+		"--templates", filepath.Join(repoRoot, "templates"), "--out", outDir)
 	cmd.Env = append(os.Environ(), "DATABASE_URL="+dbURL)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {

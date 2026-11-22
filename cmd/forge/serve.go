@@ -1,0 +1,176 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/Masterminds/sprig/v3"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/spf13/cobra"
+
+	"github.com/blakepettersson/forge/internal/catalog"
+	"github.com/blakepettersson/forge/internal/catalog/postgres"
+	"github.com/blakepettersson/forge/internal/gitprovider"
+	"github.com/blakepettersson/forge/internal/mcpserver"
+	"github.com/blakepettersson/forge/internal/principal"
+	"github.com/blakepettersson/forge/internal/scaffold"
+	"github.com/blakepettersson/forge/internal/templates"
+)
+
+type serveOptions struct {
+	transport    string
+	addr         string
+	templatesDir string
+	allowed      []string
+	provider     string
+	outDir       string
+	githubOrg    string
+	githubAPI    string
+}
+
+func newServeCmd() *cobra.Command {
+	o := serveOptions{}
+	cmd := &cobra.Command{
+		Use:   "serve",
+		Short: "Run the MCP server",
+		Long: `Run the MCP server over stdio (for a local MCP client) or Streamable HTTP at /mcp.
+
+DATABASE_URL selects the Postgres catalog; unset, the catalog is in memory.
+GITHUB_TOKEN is the token for --provider github.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := o.validate(); err != nil {
+				return err
+			}
+			return o.run(cmd.Context())
+		},
+	}
+	f := cmd.Flags()
+	f.StringVar(&o.transport, "transport", "stdio", "stdio or http")
+	f.StringVar(&o.addr, "addr", ":8080", "listen address for --transport http")
+	f.StringVar(&o.templatesDir, "templates", "./templates", "directory of templates (one per subdirectory)")
+	f.StringSliceVar(&o.allowed, "allow", nil, "template allow-list, comma-separated or repeated (empty allows all)")
+	f.StringVar(&o.provider, "provider", "local", "local or github")
+	f.StringVar(&o.outDir, "out", "./out", "output directory for --provider local")
+	f.StringVar(&o.githubOrg, "github-org", "", "GitHub org to create repos in (empty: the token's user)")
+	f.StringVar(&o.githubAPI, "github-api", "https://api.github.com", "GitHub API base URL (set for GitHub Enterprise)")
+	return cmd
+}
+
+// validate checks flags before anything connects, so a typo fails fast.
+func (o *serveOptions) validate() error {
+	switch o.transport {
+	case "stdio", "http":
+	default:
+		return fmt.Errorf("unknown --transport %q: want stdio or http", o.transport)
+	}
+	switch o.provider {
+	case "local":
+	case "github":
+		if os.Getenv("GITHUB_TOKEN") == "" {
+			return errors.New("--provider github needs GITHUB_TOKEN set to a token that can create repositories")
+		}
+	default:
+		return fmt.Errorf("unknown --provider %q: want local or github", o.provider)
+	}
+	// pflag's CSV parsing keeps spaces and empty entries ("a, b", "a,"), and a
+	// list holding only "" would refuse every template.
+	allowed := o.allowed[:0]
+	for _, a := range o.allowed {
+		if a = strings.TrimSpace(a); a != "" {
+			allowed = append(allowed, a)
+		}
+	}
+	o.allowed = allowed
+	return nil
+}
+
+func (o *serveOptions) run(ctx context.Context) error {
+	// stdout belongs to the MCP protocol under stdio, so log to stderr.
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	slog.SetDefault(log)
+
+	var store catalog.Store
+	if url := os.Getenv("DATABASE_URL"); url != "" {
+		pg, err := postgres.Open(ctx, url)
+		if err != nil {
+			return err
+		}
+		defer pg.Close()
+		store = pg
+		log.Info("catalog: postgres")
+	} else {
+		store = catalog.NewMemoryStore()
+		log.Warn("catalog: in-memory (set DATABASE_URL to persist)")
+	}
+
+	var gp gitprovider.Provider
+	if o.provider == "github" {
+		gp = gitprovider.GitHub{BaseURL: o.githubAPI, Token: os.Getenv("GITHUB_TOKEN"), Org: o.githubOrg}
+		log.Info("provider: github", "org", o.githubOrg)
+	} else {
+		gp = gitprovider.Local{Root: o.outDir}
+		log.Info("provider: local", "out", o.outDir)
+	}
+
+	svc := &scaffold.Service{
+		Templates: templates.DirSource{Root: o.templatesDir},
+		Catalog:   store,
+		Provider:  gp,
+		// Hermetic: no time, randomness or env lookups, so renders are
+		// reproducible and templates cannot read the server's environment.
+		Funcs:   sprig.HermeticTxtFuncMap(),
+		Allowed: o.allowed,
+	}
+
+	// MVP: no authentication. Under stdio the caller is the local user.
+	resolver := principal.StubResolver{}
+	if o.transport == "stdio" {
+		resolver.Default = os.Getenv("USER")
+	}
+	server := mcpserver.New(mcpserver.Deps{Scaffold: svc, Catalog: store, Principals: resolver, Version: version})
+
+	if o.transport == "stdio" {
+		return server.Run(ctx, &mcp.StdioTransport{})
+	}
+	return serveHTTP(ctx, log, server, o.addr)
+}
+
+// shutdownTimeout bounds how long in-flight requests (a create can take
+// several GitHub calls) get after SIGTERM. It stays under Kubernetes' default
+// 30s grace period so the process exits before it is killed.
+const shutdownTimeout = 25 * time.Second
+
+func serveHTTP(ctx context.Context, log *slog.Logger, server *mcp.Server, addr string) error {
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(
+		func(*http.Request) *mcp.Server { return server },
+		&mcp.StreamableHTTPOptions{Stateless: true},
+	))
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
+	// ReadHeaderTimeout guards against slowloris; 10s is generous for any client.
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	// Cancelled on return too, so the goroutine below exits if Listen fails.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	shutdownDone := make(chan error, 1)
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+		defer cancel()
+		shutdownDone <- srv.Shutdown(shutdown)
+	}()
+	log.Warn("MVP: no authentication; do not expose this endpoint publicly", "addr", addr)
+	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	// ListenAndServe returns as soon as Shutdown starts; wait for in-flight
+	// requests before the caller closes the catalog.
+	return <-shutdownDone
+}

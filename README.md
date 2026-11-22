@@ -20,7 +20,7 @@ See [Development](#development) for the e2e tests and linting.
 ```sh
 make build
 claude mcp add --transport stdio forge -- \
-  "$PWD/bin/forge" -templates "$PWD/templates" -out "$PWD/out"
+  "$PWD/bin/forge" serve --templates "$PWD/templates" --out "$PWD/out"
 ```
 
 Then ask: *"Create a new Go service called billing-api owned by payments."* Forge lists templates, shows a preview, and after you confirm writes the project to `./out/billing-api`.
@@ -30,7 +30,7 @@ Then ask: *"Create a new Go service called billing-api owned by payments."* Forg
 ```sh
 export GITHUB_TOKEN=...   # needs permission to create repos in the org
 claude mcp add --transport stdio --env GITHUB_TOKEN="$GITHUB_TOKEN" forge -- \
-  "$PWD/bin/forge" -templates "$PWD/templates" -provider github -github-org your-org
+  "$PWD/bin/forge" serve --templates "$PWD/templates" --provider github --github-org your-org
 ```
 
 ### Persist the catalog
@@ -69,18 +69,27 @@ Templates use Go `text/template` with [Sprig](https://pkg.go.dev/github.com/Mast
 - Symlinks under a template are rejected: the template digest must cover everything that gets rendered.
 - A template that fails to load is left out of `list_templates`; asking for it by name returns the load error.
 
-## Flags
+## Commands and flags
+
+```sh
+forge serve [flags]   # run the MCP server
+forge version
+```
+
+`forge serve` flags:
 
 | Flag | Default | |
 | --- | --- | --- |
-| `-transport` | `stdio` | `stdio` or `http` (Streamable HTTP at `/mcp`) |
-| `-addr` | `:8080` | listen address for `http` |
-| `-templates` | `./templates` | template directory |
-| `-allow` | | comma-separated template allow-list |
-| `-provider` | `local` | `local` (writes to `-out`) or `github` |
-| `-out` | `./out` | output directory for `local` |
-| `-github-org` | | org for `github`; empty uses the token's user |
-| `-github-api` | `https://api.github.com` | set for GitHub Enterprise |
+| `--transport` | `stdio` | `stdio` or `http` (Streamable HTTP at `/mcp`) |
+| `--addr` | `:8080` | listen address for `http` |
+| `--templates` | `./templates` | template directory |
+| `--allow` | | template allow-list, comma-separated or repeated |
+| `--provider` | `local` | `local` (writes to `--out`) or `github` |
+| `--out` | `./out` | output directory for `local` |
+| `--github-org` | | org for `github`; empty uses the token's user |
+| `--github-api` | `https://api.github.com` | set for GitHub Enterprise |
+
+Environment: `DATABASE_URL` (Postgres catalog; unset keeps it in memory) and `GITHUB_TOKEN` (for `--provider github`).
 
 ## Development
 

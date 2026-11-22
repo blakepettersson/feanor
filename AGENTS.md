@@ -14,7 +14,7 @@ The developer starting a project. Success = from "I need a new service" to a wor
 ## Layout
 
 ```
-cmd/forge/                 main: flags, wiring, stdio or Streamable HTTP transport
+cmd/forge/                 cobra CLI: `serve` (flags, wiring, stdio or Streamable HTTP) and `version`
 internal/templates/        manifest parsing, input validation, deterministic rendering, template sources
 internal/scaffold/         the use case: ListTemplates, Preview, Create
 internal/catalog/          Project, Store interface, MemoryStore, audit events
@@ -38,7 +38,7 @@ make test-e2e               # needs Docker: Postgres store tests and the full cr
 make lint                   # golangci-lint (.golangci.yml) over both modules; `make fmt` applies gofmt + goimports
 make run                    # stdio server with local provider and in-memory catalog
 make run-http               # Streamable HTTP on :8080/mcp
-make build && claude mcp add --transport stdio forge -- "$PWD/bin/forge" -templates "$PWD/templates" -out "$PWD/out"
+make build && claude mcp add --transport stdio forge -- "$PWD/bin/forge" serve --templates "$PWD/templates" --out "$PWD/out"
 ```
 
 ## Decisions already made (don't relitigate without asking)
@@ -123,7 +123,7 @@ All changes need tests, and tests must be able to fail: use distinct values per 
 | The schema | Add a new `NNNNN_name.sql` migration (never edit an applied one); `make test-e2e` |
 | SQL queries in `catalog/postgres` | Same behaviour in `MemoryStore` (`catalog.Filter.Matches`); `make test-e2e` |
 | A tool, its inputs or outputs | The README tools table; the e2e decode structs in `e2e/mcp_test.go` |
-| A flag or env var | The README flags table and the doc comment at the top of `cmd/forge/main.go`; `deploy/k8s/forge.yaml` if in-cluster needs it |
+| A flag or env var | The README flags table, the doc comment at the top of `cmd/forge/main.go` and `forge serve`'s help text; `deploy/k8s/forge.yaml` and the `Dockerfile` CMD if in-cluster needs it |
 | A bundled template | Bump its `version` (semver); the digest changes, so earlier previews stop being creatable |
 | Dependencies | `make tidy` (both modules) |
 | The Go version | `go.mod` in both modules, the `Dockerfile` base image, and the README |

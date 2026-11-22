@@ -10,4 +10,6 @@ FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/forge /forge
 COPY templates /templates
 EXPOSE 8080
-ENTRYPOINT ["/forge", "-transport", "http", "-addr", ":8080", "-templates", "/templates"]
+# Kubernetes `args` replace CMD, not ENTRYPOINT, so keep flags out of ENTRYPOINT.
+ENTRYPOINT ["/forge"]
+CMD ["serve", "--transport", "http", "--addr", ":8080", "--templates", "/templates"]
