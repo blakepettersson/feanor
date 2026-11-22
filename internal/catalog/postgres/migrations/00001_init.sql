@@ -1,5 +1,5 @@
--- Applied on startup. Every statement must be idempotent and comments must not contain semicolons.
--- Replace with a migration tool (e.g. goose or atlas) once the schema starts changing.
+-- +goose Up
+-- IF NOT EXISTS lets this adopt databases created by the pre-goose schema.sql.
 
 CREATE TABLE IF NOT EXISTS projects (
     id               text PRIMARY KEY,

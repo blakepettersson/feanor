@@ -33,10 +33,87 @@ func project(id, name, owner, tmpl, ver string, age time.Duration) catalog.Proje
 	}
 }
 
-func TestPostgresSchemaIsIdempotent(t *testing.T) {
+// migratedVersion returns the latest goose version applied to the database.
+func migratedVersion(t *testing.T, dbURL string) int64 {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	var v int64
+	if err := conn.QueryRow(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied`).Scan(&v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func TestPostgresMigrateIsIdempotent(t *testing.T) {
 	dbURL := newDB(t)
 	openStore(t, dbURL)
-	openStore(t, dbURL) // applying the schema again must not fail
+	v := migratedVersion(t, dbURL)
+	if v < 1 {
+		t.Fatalf("version after first open = %d", v)
+	}
+	openStore(t, dbURL) // nothing pending: must not fail or re-apply
+	if got := migratedVersion(t, dbURL); got != v {
+		t.Errorf("version changed on second open: %d -> %d", v, got)
+	}
+}
+
+// Replicas start at the same time; the advisory lock must serialise them.
+func TestPostgresConcurrentMigrate(t *testing.T) {
+	dbURL := newDB(t)
+	const replicas = 4
+	errs := make(chan error, replicas)
+	for range replicas {
+		go func() {
+			s, err := postgres.Open(context.Background(), dbURL)
+			if err == nil {
+				s.Close()
+			}
+			errs <- err
+		}()
+	}
+	for range replicas {
+		if err := <-errs; err != nil {
+			t.Errorf("concurrent Open: %v", err)
+		}
+	}
+}
+
+// Databases created before goose (by the old startup schema.sql) have the
+// tables but no goose_db_version; migration 1 must adopt them.
+func TestPostgresAdoptsPreGooseDatabase(t *testing.T) {
+	ctx := context.Background()
+	dbURL := newDB(t)
+	conn, err := pgx.Connect(ctx, dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = conn.Exec(ctx, `
+		CREATE TABLE projects (
+			id text PRIMARY KEY, name text NOT NULL UNIQUE, owner text NOT NULL, repo_url text NOT NULL,
+			template_name text NOT NULL DEFAULT '', template_version text NOT NULL DEFAULT '',
+			template_digest text NOT NULL DEFAULT '', inputs jsonb NOT NULL DEFAULT '{}',
+			source text NOT NULL, created_by text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+		CREATE TABLE audit_log (
+			id bigserial PRIMARY KEY, at timestamptz NOT NULL DEFAULT now(), principal text NOT NULL,
+			client text NOT NULL DEFAULT '', action text NOT NULL, subject text NOT NULL DEFAULT '',
+			details jsonb NOT NULL DEFAULT '{}');
+		INSERT INTO projects (id, name, owner, repo_url, source, created_by) VALUES ('old', 'legacy', 'a', 'x', 'forge', 'e2e');`)
+	_ = conn.Close(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := openStore(t, dbURL)
+	if p, err := s.GetProject(ctx, "old"); err != nil || p.Name != "legacy" {
+		t.Errorf("existing row after migrate: %+v %v", p, err)
+	}
+	if v := migratedVersion(t, dbURL); v < 1 {
+		t.Errorf("goose version = %d", v)
+	}
 }
 
 func TestPostgresRoundTrip(t *testing.T) {

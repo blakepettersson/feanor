@@ -3,28 +3,36 @@ package postgres
 
 import (
 	"context"
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/lock"
 
 	"github.com/blakepettersson/forge/internal/catalog"
 )
 
-//go:embed schema.sql
-var schema string
+// Migrations are forward-only goose files: never edit one that has been
+// applied, add a new one. No "-- +goose Down" sections: code generators that
+// replay these files (e.g. bobgen-sql) run each file in full.
+//
+//go:embed migrations/*.sql
+var migrations embed.FS
 
 // Store implements catalog.Store.
 type Store struct {
 	pool *pgxpool.Pool
 }
 
-// Open connects and applies the schema (idempotent).
+// Open connects and applies any pending migrations.
 func Open(ctx context.Context, url string) (*Store, error) {
 	pool, err := pgxpool.New(ctx, url)
 	if err != nil {
@@ -34,39 +42,36 @@ func Open(ctx context.Context, url string) (*Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("postgres: %w", err)
 	}
-	for _, stmt := range schemaStatements() {
-		if _, err := pool.Exec(ctx, stmt); err != nil {
-			pool.Close()
-			return nil, fmt.Errorf("postgres: apply schema: %w", err)
-		}
+	if err := migrate(ctx, pool); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("postgres: migrate: %w", err)
 	}
 	return &Store{pool: pool}, nil
 }
 
+// migrate runs pending migrations. Every replica does this on start, so a
+// Postgres advisory lock makes sure only one applies them at a time.
+func migrate(ctx context.Context, pool *pgxpool.Pool) error {
+	dir, err := fs.Sub(migrations, "migrations")
+	if err != nil {
+		return err
+	}
+	// Waiting replicas poll every second, for up to 5 minutes.
+	locker, err := lock.NewPostgresSessionLocker(lock.WithLockTimeout(1, 300))
+	if err != nil {
+		return err
+	}
+	db := stdlib.OpenDBFromPool(pool)
+	defer func() { _ = db.Close() }()
+	p, err := goose.NewProvider(goose.DialectPostgres, db, dir, goose.WithSessionLocker(locker))
+	if err != nil {
+		return err
+	}
+	_, err = p.Up(ctx)
+	return err
+}
+
 func (s *Store) Close() { s.pool.Close() }
-
-// schemaStatements strips full-line comments before splitting, so a ';' in one
-// can't leak into a statement. Inline comments must not contain ';'.
-func schemaStatements() []string {
-	var out []string
-	for _, stmt := range strings.Split(stripComments(schema), ";") {
-		if s := strings.TrimSpace(stmt); s != "" {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
-func stripComments(sql string) string {
-	var b strings.Builder
-	for _, line := range strings.Split(sql, "\n") {
-		if !strings.HasPrefix(strings.TrimSpace(line), "--") {
-			b.WriteString(line)
-			b.WriteByte('\n')
-		}
-	}
-	return b.String()
-}
 
 func jsonObject(m map[string]any) ([]byte, error) {
 	if m == nil {

@@ -18,7 +18,7 @@ cmd/forge/                 main: flags, wiring, stdio or Streamable HTTP transpo
 internal/templates/        manifest parsing, input validation, deterministic rendering, template sources
 internal/scaffold/         the use case: ListTemplates, Preview, Create
 internal/catalog/          Project, Store interface, MemoryStore, audit events
-internal/catalog/postgres/ Postgres Store (pgx), schema.sql applied on start
+internal/catalog/postgres/ Postgres Store (pgx); goose migrations in migrations/, embedded and applied on start
 internal/gitprovider/      Provider interface; Local (writes to ./out) and GitHub (REST, stdlib only)
 internal/principal/        identity seam; StubResolver for the MVP
 internal/mcpserver/        the ONLY package importing the MCP SDK; tool definitions and DTOs
@@ -47,6 +47,7 @@ make build && claude mcp add --transport stdio forge -- "$PWD/bin/forge" -templa
 - **Rendering must stay deterministic.** Previews are stateless: `preview_id` encodes template name, version, digest and inputs; `create_project` re-renders and refuses if the digest changed. Never add non-hermetic functions.
 - Every generated project gets `.forge/answers.json` (template, version, digest, inputs). It powers upgrades and rediscovery.
 - **Storage**: Postgres (CloudNativePG in-cluster). `DATABASE_URL` unset → in-memory store for local dev.
+- **Migrations**: goose v3, SQL files in `internal/catalog/postgres/migrations/` (`NNNNN_name.sql`), applied by every replica on start under a Postgres advisory lock. Forward-only: no `-- +goose Down`, and never edit an applied migration; add a new one. `TestMigrationFiles` enforces the naming and Up-only rules.
 - **OCI for anything authored** (templates, later policies/prompts). `templates.Source` is the seam; `DirSource` is the MVP, an OCI source is next.
 - **No authn/authz in the MVP.** All identity goes through `principal.Resolver`; tools never read credentials. The HTTP endpoint must not be exposed publicly. Repos are created with one configured token (personal locally, bot in-cluster).
 - **Out of scope for v1**: operational actions (restart, scale, provision DBs), approvals, policy engine, scorecards.
