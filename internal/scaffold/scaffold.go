@@ -1,0 +1,268 @@
+// Package scaffold is the create-a-project use case: list templates, preview
+// a render, and create the repository plus its catalog entry.
+//
+// Previews are stateless: the preview ID encodes the template ref, digest and
+// resolved inputs, and Create re-renders from them. Because rendering is
+// hermetic, the result is identical to what was previewed; if the template
+// changed in between, Create refuses and asks for a new preview. This keeps
+// the server free of session state, matching the stateless MCP spec.
+package scaffold
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"text/template"
+	"time"
+
+	"github.com/your-org/forge/internal/catalog"
+	"github.com/your-org/forge/internal/gitprovider"
+	"github.com/your-org/forge/internal/principal"
+	"github.com/your-org/forge/internal/templates"
+)
+
+var (
+	ErrNotAllowed      = errors.New("template is not on the allow-list")
+	ErrNameTaken       = errors.New("a project with this name already exists")
+	ErrTemplateChanged = errors.New("the template changed since the preview; preview again")
+	ErrBadPreview      = errors.New("invalid preview_id")
+)
+
+var repoNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
+
+// Service wires templates, the catalog and a git provider together.
+type Service struct {
+	Templates templates.Source
+	Catalog   catalog.Store
+	Provider  gitprovider.Provider
+	// Funcs extends text/template; use sprig.HermeticTxtFuncMap().
+	Funcs template.FuncMap
+	// Allowed restricts which templates may be used. Empty allows all.
+	Allowed []string
+	Now     func() time.Time
+}
+
+// TemplateInfo is what agents see when choosing a template.
+type TemplateInfo struct {
+	Name        string            `json:"name"`
+	Version     string            `json:"version"`
+	Title       string            `json:"title,omitempty"`
+	Description string            `json:"description,omitempty"`
+	Digest      string            `json:"digest"`
+	Inputs      []templates.Input `json:"inputs"`
+}
+
+// FileInfo summarises a rendered file in a preview.
+type FileInfo struct {
+	Path  string `json:"path"`
+	Bytes int    `json:"bytes"`
+}
+
+// Preview is the result of rendering without side effects.
+type Preview struct {
+	PreviewID string             `json:"preview_id"`
+	Template  string             `json:"template"`
+	Version   string             `json:"version"`
+	Digest    string             `json:"digest"`
+	Inputs    map[string]any     `json:"inputs"`
+	Repo      templates.RepoSpec `json:"repo"`
+	Files     []FileInfo         `json:"files"`
+	// KeyFiles holds the content of a few small, high-signal files so the user
+	// can sanity-check the render before confirming.
+	KeyFiles map[string]string `json:"key_files,omitempty"`
+}
+
+func (s *Service) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Service) allowed(name string) bool {
+	if len(s.Allowed) == 0 {
+		return true
+	}
+	for _, a := range s.Allowed {
+		if a == name {
+			return true
+		}
+	}
+	return false
+}
+
+// ListTemplates returns the templates a user may choose from.
+func (s *Service) ListTemplates(ctx context.Context) ([]TemplateInfo, error) {
+	all, err := s.Templates.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]TemplateInfo, 0, len(all))
+	for _, t := range all {
+		if !s.allowed(t.Manifest.Name) {
+			continue
+		}
+		m := t.Manifest
+		out = append(out, TemplateInfo{
+			Name: m.Name, Version: m.Version, Title: m.Title,
+			Description: m.Description, Digest: t.Digest, Inputs: m.Inputs,
+		})
+	}
+	return out, nil
+}
+
+func (s *Service) template(ctx context.Context, ref string) (*templates.Template, error) {
+	name, _, _ := strings.Cut(ref, "@")
+	if !s.allowed(name) {
+		return nil, fmt.Errorf("%w: %s", ErrNotAllowed, name)
+	}
+	return s.Templates.Get(ctx, ref)
+}
+
+func (s *Service) checkName(ctx context.Context, name string) error {
+	if !repoNameRe.MatchString(name) || name == "." || name == ".." {
+		return fmt.Errorf("repo name %q is not valid (letters, digits, . _ -; max 100)", name)
+	}
+	existing, err := s.Catalog.ListProjects(ctx, catalog.Filter{Name: name, Limit: 1})
+	if err != nil {
+		return err
+	}
+	if len(existing) > 0 {
+		return fmt.Errorf("%w: %s (%s)", ErrNameTaken, name, existing[0].RepoURL)
+	}
+	return nil
+}
+
+// previewToken is what a preview ID encodes.
+type previewToken struct {
+	V        int            `json:"v"`
+	Template string         `json:"t"`
+	Version  string         `json:"ver"`
+	Digest   string         `json:"d"`
+	Inputs   map[string]any `json:"i"`
+}
+
+const previewPrefix = "pv1_"
+
+func encodePreview(t previewToken) (string, error) {
+	b, err := json.Marshal(t)
+	if err != nil {
+		return "", err
+	}
+	return previewPrefix + base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+func decodePreview(id string) (previewToken, error) {
+	var t previewToken
+	raw, ok := strings.CutPrefix(id, previewPrefix)
+	if !ok {
+		return t, ErrBadPreview
+	}
+	b, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return t, ErrBadPreview
+	}
+	if err := json.Unmarshal(b, &t); err != nil || t.V != 1 || t.Template == "" {
+		return t, ErrBadPreview
+	}
+	return t, nil
+}
+
+var keyFiles = []string{"README.md", ".github/CODEOWNERS", "CODEOWNERS"}
+
+// Preview renders a template with inputs. It writes nothing.
+func (s *Service) Preview(ctx context.Context, _ principal.Principal, ref string, inputs map[string]any) (*Preview, error) {
+	t, err := s.template(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	r, err := templates.Render(t, inputs, s.Funcs)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkName(ctx, r.Repo.Name); err != nil {
+		return nil, err
+	}
+	id, err := encodePreview(previewToken{V: 1, Template: r.Template, Version: r.Version, Digest: r.Digest, Inputs: r.Inputs})
+	if err != nil {
+		return nil, err
+	}
+	p := &Preview{
+		PreviewID: id, Template: r.Template, Version: r.Version, Digest: r.Digest,
+		Inputs: r.Inputs, Repo: r.Repo, KeyFiles: map[string]string{},
+	}
+	for _, f := range r.Files {
+		p.Files = append(p.Files, FileInfo{Path: f.Path, Bytes: len(f.Content)})
+		for _, k := range keyFiles {
+			if f.Path == k && len(f.Content) <= 4096 {
+				p.KeyFiles[k] = string(f.Content)
+			}
+		}
+	}
+	return p, nil
+}
+
+// Create re-renders a preview, creates the repository and registers it.
+func (s *Service) Create(ctx context.Context, who principal.Principal, previewID string) (catalog.Project, error) {
+	tok, err := decodePreview(previewID)
+	if err != nil {
+		return catalog.Project{}, err
+	}
+	t, err := s.template(ctx, tok.Template+"@"+tok.Version)
+	if err != nil {
+		return catalog.Project{}, err
+	}
+	if t.Digest != tok.Digest {
+		return catalog.Project{}, ErrTemplateChanged
+	}
+	r, err := templates.Render(t, tok.Inputs, s.Funcs)
+	if err != nil {
+		return catalog.Project{}, err
+	}
+	if err := s.checkName(ctx, r.Repo.Name); err != nil {
+		return catalog.Project{}, err
+	}
+
+	repo, err := s.Provider.CreateRepository(ctx, r.Repo, r.Files)
+	if err != nil {
+		s.audit(ctx, who, "project.create_failed", r.Repo.Name, map[string]any{"error": err.Error(), "template": t.Ref()})
+		return catalog.Project{}, err
+	}
+
+	// By convention templates declare an "owner" input; fall back to the caller.
+	owner, _ := r.Inputs["owner"].(string)
+	if owner == "" {
+		owner = who.Subject
+	}
+	p := catalog.Project{
+		ID:              catalog.NewID(),
+		Name:            r.Repo.Name,
+		Owner:           owner,
+		RepoURL:         repo.URL,
+		TemplateName:    r.Template,
+		TemplateVersion: r.Version,
+		TemplateDigest:  r.Digest,
+		Inputs:          r.Inputs,
+		Source:          catalog.SourceForge,
+		CreatedBy:       who.Subject,
+		CreatedAt:       s.now(),
+	}
+	if err := s.Catalog.PutProject(ctx, p); err != nil {
+		s.audit(ctx, who, "project.register_failed", p.Name, map[string]any{"error": err.Error(), "repo_url": repo.URL})
+		return catalog.Project{}, fmt.Errorf("repository %s was created but registering it failed: %w", repo.URL, err)
+	}
+	s.audit(ctx, who, "project.create", p.ID, map[string]any{
+		"name": p.Name, "repo_url": p.RepoURL, "template": t.Ref(), "digest": t.Digest,
+	})
+	return p, nil
+}
+
+func (s *Service) audit(ctx context.Context, who principal.Principal, action, subject string, details map[string]any) {
+	_ = s.Catalog.AppendAudit(ctx, catalog.AuditEvent{
+		At: s.now(), Principal: who.Subject, Action: action, Subject: subject, Details: details,
+	})
+}

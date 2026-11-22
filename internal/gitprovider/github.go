@@ -1,0 +1,182 @@
+package gitprovider
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/your-org/forge/internal/templates"
+)
+
+// GitHub creates repositories through the REST API using only the standard
+// library. MVP: one token (a personal token locally, a GitHub App or bot
+// token in-cluster). Later the token comes from the caller's identity.
+type GitHub struct {
+	BaseURL string // default https://api.github.com; set for GitHub Enterprise
+	Token   string
+	Org     string // empty creates under the token's user
+	Client  *http.Client
+}
+
+func (g GitHub) CreateRepository(ctx context.Context, spec templates.RepoSpec, files []templates.File) (Repository, error) {
+	if g.Token == "" {
+		return Repository{}, fmt.Errorf("github: no token configured (set GITHUB_TOKEN)")
+	}
+
+	// 1. Create the repo with an initial commit so a default branch exists.
+	createPath := "/user/repos"
+	if g.Org != "" {
+		createPath = "/orgs/" + url.PathEscape(g.Org) + "/repos"
+	}
+	var repo struct {
+		FullName      string `json:"full_name"`
+		HTMLURL       string `json:"html_url"`
+		DefaultBranch string `json:"default_branch"`
+	}
+	status, err := g.do(ctx, http.MethodPost, createPath, map[string]any{
+		"name":        spec.Name,
+		"description": spec.Description,
+		"private":     spec.Private,
+		"auto_init":   true,
+	}, &repo)
+	if status == http.StatusUnprocessableEntity {
+		return Repository{}, fmt.Errorf("%w: %s (%v)", ErrRepoExists, spec.Name, err)
+	}
+	if err != nil {
+		return Repository{}, fmt.Errorf("create repo: %w", err)
+	}
+	out := Repository{FullName: repo.FullName, URL: repo.HTMLURL}
+	base := "/repos/" + repo.FullName
+
+	// 2. Find the initial commit (auto_init can take a moment to appear).
+	var ref struct {
+		Object struct {
+			SHA string `json:"sha"`
+		} `json:"object"`
+	}
+	for attempt := 0; ; attempt++ {
+		status, err = g.do(ctx, http.MethodGet, base+"/git/ref/heads/"+repo.DefaultBranch, nil, &ref)
+		if err == nil {
+			break
+		}
+		if attempt >= 5 || (status != http.StatusNotFound && status != http.StatusConflict) {
+			return out, fmt.Errorf("repo %s created, but reading its default branch failed: %w", repo.FullName, err)
+		}
+		select {
+		case <-ctx.Done():
+			return out, ctx.Err()
+		case <-time.After(time.Duration(attempt+1) * 500 * time.Millisecond):
+		}
+	}
+
+	// 3. Upload blobs and build a tree containing exactly the template's files.
+	type entry struct {
+		Path string `json:"path"`
+		Mode string `json:"mode"`
+		Type string `json:"type"`
+		SHA  string `json:"sha"`
+	}
+	tree := make([]entry, 0, len(files))
+	for _, f := range files {
+		var blob struct {
+			SHA string `json:"sha"`
+		}
+		if _, err := g.do(ctx, http.MethodPost, base+"/git/blobs", map[string]any{
+			"content":  base64.StdEncoding.EncodeToString(f.Content),
+			"encoding": "base64",
+		}, &blob); err != nil {
+			return out, fmt.Errorf("upload %s: %w", f.Path, err)
+		}
+		mode := "100644"
+		if f.Executable {
+			mode = "100755"
+		}
+		tree = append(tree, entry{Path: f.Path, Mode: mode, Type: "blob", SHA: blob.SHA})
+	}
+	var newTree struct {
+		SHA string `json:"sha"`
+	}
+	if _, err := g.do(ctx, http.MethodPost, base+"/git/trees", map[string]any{"tree": tree}, &newTree); err != nil {
+		return out, fmt.Errorf("create tree: %w", err)
+	}
+
+	// 4. Commit on top of the initial commit and move the branch.
+	var commit struct {
+		SHA string `json:"sha"`
+	}
+	if _, err := g.do(ctx, http.MethodPost, base+"/git/commits", map[string]any{
+		"message": "Initial commit from Forge",
+		"tree":    newTree.SHA,
+		"parents": []string{ref.Object.SHA},
+	}, &commit); err != nil {
+		return out, fmt.Errorf("create commit: %w", err)
+	}
+	if _, err := g.do(ctx, http.MethodPatch, base+"/git/refs/heads/"+repo.DefaultBranch, map[string]any{
+		"sha": commit.SHA,
+	}, nil); err != nil {
+		return out, fmt.Errorf("update branch: %w", err)
+	}
+
+	// 5. Topics are best-effort.
+	if len(spec.Topics) > 0 {
+		_, _ = g.do(ctx, http.MethodPut, base+"/topics", map[string]any{"names": spec.Topics}, nil)
+	}
+	// TODO: branch protection once the token's permissions are settled.
+	return out, nil
+}
+
+// do sends a JSON request and decodes a JSON response into out (if non-nil).
+// It returns the HTTP status even on error so callers can branch on it.
+func (g GitHub) do(ctx context.Context, method, path string, body, out any) (int, error) {
+	baseURL := strings.TrimRight(g.BaseURL, "/")
+	if baseURL == "" {
+		baseURL = "https://api.github.com"
+	}
+	var rdr io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return 0, err
+		}
+		rdr = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, rdr)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+g.Token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	client := g.Client
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return resp.StatusCode, err
+	}
+	if resp.StatusCode >= 300 {
+		return resp.StatusCode, fmt.Errorf("%s %s: %s: %s", method, path, resp.Status, bytes.TrimSpace(data))
+	}
+	if out != nil && len(data) > 0 {
+		if err := json.Unmarshal(data, out); err != nil {
+			return resp.StatusCode, fmt.Errorf("%s %s: decode: %w", method, path, err)
+		}
+	}
+	return resp.StatusCode, nil
+}

@@ -1,0 +1,271 @@
+// Package templates loads, validates and renders project templates.
+//
+// A template is a directory (later: an OCI artifact) containing:
+//
+//	forge.json     the manifest: name, version, inputs, repo settings, conditions
+//	files/         the project files. Files ending in .tmpl are rendered with
+//	               text/template and the suffix is stripped; all other files are
+//	               copied verbatim (so GitHub Actions' ${{ }} needs no escaping).
+//
+// Rendering is deterministic: given the same template digest and inputs it
+// always produces the same files. Upgrades depend on this, so only hermetic
+// template functions may be used (no time, randomness or environment).
+package templates
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+const (
+	// ManifestFile is the manifest's file name at the template root.
+	ManifestFile = "forge.json"
+	// FilesDir holds the files that make up a generated project.
+	FilesDir = "files"
+	// TemplateSuffix marks files whose content is rendered.
+	TemplateSuffix = ".tmpl"
+	// AnswersPath is written into every generated project. It records the
+	// template, version, digest and inputs so the project can be upgraded and
+	// rediscovered later (similar to Copier's answers file).
+	AnswersPath = ".forge/answers.json"
+)
+
+// InputType is the type of a template input.
+type InputType string
+
+const (
+	TypeString InputType = "string"
+	TypeBool   InputType = "bool"
+	TypeInt    InputType = "int"
+)
+
+// Input describes one value the template needs from the user.
+type Input struct {
+	Name        string    `json:"name"`
+	Type        InputType `json:"type"`
+	Description string    `json:"description,omitempty"`
+	Required    bool      `json:"required,omitempty"`
+	Default     any       `json:"default,omitempty"`
+	Pattern     string    `json:"pattern,omitempty"`
+	Enum        []string  `json:"enum,omitempty"`
+
+	re *regexp.Regexp
+}
+
+// RepoTemplate holds repository settings. String fields may use template syntax.
+type RepoTemplate struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description,omitempty"`
+	Private     *bool    `json:"private,omitempty"`
+	Topics      []string `json:"topics,omitempty"`
+}
+
+// Manifest is the parsed forge.json.
+type Manifest struct {
+	Name        string       `json:"name"`
+	Version     string       `json:"version"`
+	Title       string       `json:"title,omitempty"`
+	Description string       `json:"description,omitempty"`
+	Inputs      []Input      `json:"inputs"`
+	Repo        RepoTemplate `json:"repo"`
+	// Conditions maps a path under files/ to a template expression. The file is
+	// included only when the expression renders to "true".
+	Conditions map[string]string `json:"conditions,omitempty"`
+}
+
+var (
+	identRe    = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+	tmplNameRe = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+)
+
+// ParseManifest decodes and validates a manifest.
+func ParseManifest(b []byte) (*Manifest, error) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	var m Manifest
+	if err := dec.Decode(&m); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", ManifestFile, err)
+	}
+	if err := m.validate(); err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", ManifestFile, err)
+	}
+	return &m, nil
+}
+
+func (m *Manifest) validate() error {
+	var errs []error
+	if !tmplNameRe.MatchString(m.Name) {
+		errs = append(errs, fmt.Errorf("name %q must match %s", m.Name, tmplNameRe))
+	}
+	if m.Version == "" {
+		errs = append(errs, errors.New("version is required"))
+	}
+	if strings.TrimSpace(m.Repo.Name) == "" {
+		errs = append(errs, errors.New("repo.name is required"))
+	}
+	seen := map[string]bool{}
+	for i := range m.Inputs {
+		in := &m.Inputs[i]
+		if !identRe.MatchString(in.Name) {
+			errs = append(errs, fmt.Errorf("input %q: name must match %s", in.Name, identRe))
+		}
+		if seen[in.Name] {
+			errs = append(errs, fmt.Errorf("input %q: duplicate name", in.Name))
+		}
+		seen[in.Name] = true
+		switch in.Type {
+		case TypeString, TypeBool, TypeInt:
+		case "":
+			in.Type = TypeString
+		default:
+			errs = append(errs, fmt.Errorf("input %q: unknown type %q", in.Name, in.Type))
+		}
+		if in.Pattern != "" {
+			re, err := regexp.Compile(in.Pattern)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("input %q: bad pattern: %w", in.Name, err))
+			}
+			in.re = re
+		}
+		if in.Default != nil {
+			if _, err := in.coerce(in.Default); err != nil {
+				errs = append(errs, fmt.Errorf("input %q: bad default: %w", in.Name, err))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// InputError lists every problem with the supplied inputs at once, so an
+// agent can fix them all in one retry.
+type InputError struct {
+	Problems []string
+}
+
+func (e *InputError) Error() string {
+	return "invalid inputs: " + strings.Join(e.Problems, "; ")
+}
+
+// ResolveInputs applies defaults, coerces types and validates the given inputs.
+func (m *Manifest) ResolveInputs(given map[string]any) (map[string]any, error) {
+	known := map[string]*Input{}
+	for i := range m.Inputs {
+		known[m.Inputs[i].Name] = &m.Inputs[i]
+	}
+	var problems []string
+	for k := range given {
+		if _, ok := known[k]; !ok {
+			problems = append(problems, fmt.Sprintf("%s: unknown input", k))
+		}
+	}
+
+	out := make(map[string]any, len(m.Inputs))
+	for i := range m.Inputs {
+		in := &m.Inputs[i]
+		raw, ok := given[in.Name]
+		if !ok || raw == nil {
+			switch {
+			case in.Default != nil:
+				raw = in.Default
+			case in.Required:
+				problems = append(problems, fmt.Sprintf("%s: required", in.Name))
+				continue
+			default:
+				raw = in.zero()
+			}
+		}
+		v, err := in.coerce(raw)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("%s: %v", in.Name, err))
+			continue
+		}
+		if s, isStr := v.(string); isStr {
+			if in.Required && s == "" {
+				problems = append(problems, fmt.Sprintf("%s: required", in.Name))
+				continue
+			}
+			if in.re != nil && (s != "" || in.Required) && !in.re.MatchString(s) {
+				problems = append(problems, fmt.Sprintf("%s: %q does not match %s", in.Name, s, in.Pattern))
+				continue
+			}
+			if len(in.Enum) > 0 && !contains(in.Enum, s) {
+				problems = append(problems, fmt.Sprintf("%s: %q is not one of %s", in.Name, s, strings.Join(in.Enum, ", ")))
+				continue
+			}
+		}
+		out[in.Name] = v
+	}
+	if len(problems) > 0 {
+		sort.Strings(problems)
+		return nil, &InputError{Problems: problems}
+	}
+	return out, nil
+}
+
+func (in *Input) zero() any {
+	switch in.Type {
+	case TypeBool:
+		return false
+	case TypeInt:
+		return 0
+	default:
+		return ""
+	}
+}
+
+func (in *Input) coerce(v any) (any, error) {
+	switch in.Type {
+	case TypeBool:
+		switch x := v.(type) {
+		case bool:
+			return x, nil
+		case string:
+			b, err := strconv.ParseBool(x)
+			if err != nil {
+				return nil, fmt.Errorf("want a boolean, got %q", x)
+			}
+			return b, nil
+		}
+		return nil, fmt.Errorf("want a boolean, got %T", v)
+	case TypeInt:
+		switch x := v.(type) {
+		case int:
+			return x, nil
+		case int64:
+			return int(x), nil
+		case float64: // JSON numbers
+			if x != float64(int(x)) {
+				return nil, fmt.Errorf("want an integer, got %v", x)
+			}
+			return int(x), nil
+		case string:
+			n, err := strconv.Atoi(x)
+			if err != nil {
+				return nil, fmt.Errorf("want an integer, got %q", x)
+			}
+			return n, nil
+		}
+		return nil, fmt.Errorf("want an integer, got %T", v)
+	default:
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("want a string, got %T", v)
+		}
+		return s, nil
+	}
+}
+
+func contains(xs []string, s string) bool {
+	for _, x := range xs {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}

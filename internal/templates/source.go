@@ -1,0 +1,149 @@
+package templates
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// Template is a loaded, validated template.
+type Template struct {
+	Manifest *Manifest
+	// FS is rooted at the template directory (it contains forge.json and files/).
+	FS fs.FS
+	// Digest is a content digest over every file in the template, so a project
+	// can record exactly what it was generated from. When templates come from
+	// OCI this becomes the artifact's manifest digest.
+	Digest string
+}
+
+// Ref returns "name@version".
+func (t *Template) Ref() string { return t.Manifest.Name + "@" + t.Manifest.Version }
+
+// ErrTemplateNotFound is returned when no template matches a ref.
+var ErrTemplateNotFound = errors.New("template not found")
+
+// Source lists and fetches templates. DirSource is the MVP implementation;
+// an OCI source (oras-go, cosign verification) is the next one.
+type Source interface {
+	List(ctx context.Context) ([]*Template, error)
+	// Get resolves "name" (latest available) or "name@version".
+	Get(ctx context.Context, ref string) (*Template, error)
+}
+
+// Load reads and validates a template from fsys.
+func Load(fsys fs.FS) (*Template, error) {
+	b, err := fs.ReadFile(fsys, ManifestFile)
+	if err != nil {
+		return nil, err
+	}
+	m, err := ParseManifest(b)
+	if err != nil {
+		return nil, err
+	}
+	if fi, err := fs.Stat(fsys, FilesDir); err != nil || !fi.IsDir() {
+		return nil, fmt.Errorf("template %s: missing %s/ directory", m.Name, FilesDir)
+	}
+	for p := range m.Conditions {
+		if _, err := fs.Stat(fsys, FilesDir+"/"+p); err != nil {
+			return nil, fmt.Errorf("template %s: condition for missing file %q", m.Name, p)
+		}
+	}
+	d, err := digest(fsys)
+	if err != nil {
+		return nil, err
+	}
+	return &Template{Manifest: m, FS: fsys, Digest: d}, nil
+}
+
+// digest hashes every regular file's path, mode and content in path order.
+func digest(fsys fs.FS) (string, error) {
+	var paths []string
+	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type().IsRegular() {
+			paths = append(paths, p)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	sort.Strings(paths)
+	h := sha256.New()
+	for _, p := range paths {
+		b, err := fs.ReadFile(fsys, p)
+		if err != nil {
+			return "", err
+		}
+		exec := "0"
+		if fi, err := fs.Stat(fsys, p); err == nil && fi.Mode().Perm()&0o111 != 0 {
+			exec = "1"
+		}
+		fmt.Fprintf(h, "%s\x00%s\x00%d\x00", p, exec, len(b))
+		h.Write(b)
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// DirSource serves templates from subdirectories of Root, one template per
+// directory. It reloads on every call, which keeps local authoring simple.
+type DirSource struct {
+	Root string
+}
+
+func (s DirSource) List(ctx context.Context) ([]*Template, error) {
+	entries, err := os.ReadDir(s.Root)
+	if err != nil {
+		return nil, err
+	}
+	var out []*Template
+	var errs []error
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		dir := filepath.Join(s.Root, e.Name())
+		if _, err := os.Stat(filepath.Join(dir, ManifestFile)); err != nil {
+			continue
+		}
+		t, err := Load(os.DirFS(dir))
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", e.Name(), err))
+			continue
+		}
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Manifest.Name < out[j].Manifest.Name })
+	if len(out) == 0 && len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+	return out, nil
+}
+
+func (s DirSource) Get(ctx context.Context, ref string) (*Template, error) {
+	name, version, _ := strings.Cut(ref, "@")
+	all, err := s.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range all {
+		if t.Manifest.Name != name {
+			continue
+		}
+		if version != "" && t.Manifest.Version != version {
+			return nil, fmt.Errorf("%w: %s (available: %s)", ErrTemplateNotFound, ref, t.Ref())
+		}
+		return t, nil
+	}
+	return nil, fmt.Errorf("%w: %s", ErrTemplateNotFound, ref)
+}

@@ -1,0 +1,115 @@
+package gitprovider
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/your-org/forge/internal/templates"
+)
+
+var testFiles = []templates.File{
+	{Path: "README.md", Content: []byte("# x\n")},
+	{Path: "bin/run", Content: []byte("#!/bin/sh\n"), Executable: true},
+}
+
+func TestLocal(t *testing.T) {
+	root := t.TempDir()
+	l := Local{Root: root}
+	repo, err := l.CreateRepository(context.Background(), templates.RepoSpec{Name: "demo"}, testFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(repo.URL, "file://") {
+		t.Errorf("url = %s", repo.URL)
+	}
+	fi, err := os.Stat(filepath.Join(root, "demo", "bin", "run"))
+	if err != nil || fi.Mode().Perm()&0o100 == 0 {
+		t.Errorf("executable not preserved: %v %v", fi, err)
+	}
+	if _, err := l.CreateRepository(context.Background(), templates.RepoSpec{Name: "demo"}, testFiles); !errors.Is(err, ErrRepoExists) {
+		t.Errorf("want ErrRepoExists, got %v", err)
+	}
+}
+
+// fakeGitHub records calls and answers the minimum the provider needs.
+func fakeGitHub(t *testing.T) (*httptest.Server, *[]string, *map[string]any) {
+	t.Helper()
+	var mu sync.Mutex
+	calls := []string{}
+	var lastTree map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/orgs/acme/repos":
+			if body["name"] == "taken" {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_, _ = w.Write([]byte(`{"message":"name already exists on this account"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"full_name":"acme/demo","html_url":"https://github.example/acme/demo","default_branch":"main"}`))
+		case r.Method == "GET" && r.URL.Path == "/repos/acme/demo/git/ref/heads/main":
+			_, _ = w.Write([]byte(`{"object":{"sha":"init"}}`))
+		case r.Method == "POST" && r.URL.Path == "/repos/acme/demo/git/blobs":
+			_, _ = w.Write([]byte(`{"sha":"blob"}`))
+		case r.Method == "POST" && r.URL.Path == "/repos/acme/demo/git/trees":
+			lastTree = body
+			_, _ = w.Write([]byte(`{"sha":"tree"}`))
+		case r.Method == "POST" && r.URL.Path == "/repos/acme/demo/git/commits":
+			_, _ = w.Write([]byte(`{"sha":"commit"}`))
+		case r.Method == "PATCH" && r.URL.Path == "/repos/acme/demo/git/refs/heads/main":
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == "PUT" && r.URL.Path == "/repos/acme/demo/topics":
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &calls, &lastTree
+}
+
+func TestGitHubCreate(t *testing.T) {
+	srv, calls, tree := fakeGitHub(t)
+	g := GitHub{BaseURL: srv.URL, Token: "tok", Org: "acme", Client: srv.Client()}
+	repo, err := g.CreateRepository(context.Background(), templates.RepoSpec{Name: "demo", Private: true, Topics: []string{"forge"}}, testFiles)
+	if err != nil {
+		t.Fatalf("create: %v (calls %v)", err, *calls)
+	}
+	if repo.FullName != "acme/demo" || repo.URL != "https://github.example/acme/demo" {
+		t.Errorf("repo = %+v", repo)
+	}
+	entries := (*tree)["tree"].([]any)
+	if len(entries) != 2 || entries[1].(map[string]any)["mode"] != "100755" {
+		t.Errorf("tree = %v", *tree)
+	}
+	last := (*calls)[len(*calls)-1]
+	if last != "PUT /repos/acme/demo/topics" {
+		t.Errorf("unexpected final call %s", last)
+	}
+}
+
+func TestGitHubRepoExists(t *testing.T) {
+	srv, _, _ := fakeGitHub(t)
+	g := GitHub{BaseURL: srv.URL, Token: "tok", Org: "acme", Client: srv.Client()}
+	_, err := g.CreateRepository(context.Background(), templates.RepoSpec{Name: "taken"}, testFiles)
+	if !errors.Is(err, ErrRepoExists) {
+		t.Fatalf("want ErrRepoExists, got %v", err)
+	}
+}

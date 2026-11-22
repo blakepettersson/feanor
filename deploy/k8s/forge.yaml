@@ -1,0 +1,53 @@
+# Minimal in-cluster deployment for the MVP.
+# There is NO authentication yet: keep the Service as ClusterIP and reach it
+# with `kubectl port-forward svc/forge 8080:80` or over your VPN.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: forge
+type: Opaque
+stringData:
+  # Bot or GitHub App token allowed to create repos in the org.
+  GITHUB_TOKEN: "replace-me"
+  # e.g. the app secret from a CloudNativePG Cluster named forge-db.
+  DATABASE_URL: "postgres://forge:replace-me@forge-db-rw:5432/forge"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: forge
+spec:
+  replicas: 2   # the server is stateless; previews survive across replicas
+  selector:
+    matchLabels: { app: forge }
+  template:
+    metadata:
+      labels: { app: forge }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: forge
+          image: forge:dev
+          args: ["-transport", "http", "-addr", ":8080", "-templates", "/templates",
+                 "-provider", "github", "-github-org", "your-org"]
+          envFrom:
+            - secretRef: { name: forge }
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: forge
+spec:
+  type: ClusterIP
+  selector: { app: forge }
+  ports:
+    - port: 80
+      targetPort: 8080

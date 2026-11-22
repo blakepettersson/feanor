@@ -1,0 +1,266 @@
+// Package mcpserver exposes Forge over MCP. It is the only package that
+// imports the MCP SDK; everything else is plain Go and unit-tested without it.
+package mcpserver
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/your-org/forge/internal/catalog"
+	"github.com/your-org/forge/internal/principal"
+	"github.com/your-org/forge/internal/scaffold"
+)
+
+// Deps are the server's collaborators.
+type Deps struct {
+	Scaffold   *scaffold.Service
+	Catalog    catalog.Store
+	Principals principal.Resolver
+	Version    string
+}
+
+const instructions = `Forge creates new projects from standard templates and lists the projects in this organisation.
+
+To create a project:
+1. Call list_templates and pick one with the user.
+2. Call preview_project with the template and inputs. If it reports invalid inputs, fix all of them and preview again.
+3. Show the user the repo name, file list and key files from the preview, and ask them to confirm.
+4. Only after the user confirms, call create_project with the preview_id.
+
+Use list_projects / get_project to answer questions about existing projects, and get_context_for to map a repo URL or name to its project.`
+
+// New builds the MCP server with all v1 tools registered.
+func New(d Deps) *mcp.Server {
+	s := mcp.NewServer(&mcp.Implementation{Name: "forge", Version: d.Version}, &mcp.ServerOptions{
+		Instructions: instructions,
+	})
+	h := &handlers{d: d}
+	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true}
+	notDestructive := false
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "list_templates",
+		Title:       "List project templates",
+		Description: "List the standard templates a new project can be created from, with their inputs.",
+		Annotations: readOnly,
+	}, h.listTemplates)
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:  "preview_project",
+		Title: "Preview a new project",
+		Description: "Render a template with inputs and return the repo settings, file list and key files. " +
+			"Writes nothing. Returns a preview_id to pass to create_project after the user confirms.",
+		Annotations: readOnly,
+	}, h.previewProject)
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:  "create_project",
+		Title: "Create a project",
+		Description: "Create the repository from a preview and register it in the catalog. " +
+			"Only call this after the user has seen the preview and confirmed.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: &notDestructive},
+	}, h.createProject)
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "list_projects",
+		Title:       "List projects",
+		Description: "List projects in the catalog, newest first. Filter by owner, template, template version or name.",
+		Annotations: readOnly,
+	}, h.listProjects)
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "get_project",
+		Title:       "Get a project",
+		Description: "Get one project by ID, including the template version and inputs it was created with.",
+		Annotations: readOnly,
+	}, h.getProject)
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:  "get_context_for",
+		Title: "Find the project for a repo",
+		Description: "Resolve a repository URL, owner/repo name or project name to its catalog entry and owner. " +
+			"Useful when working inside a repo and asking who owns it or which template it uses.",
+		Annotations: readOnly,
+	}, h.getContextFor)
+
+	return s
+}
+
+type handlers struct{ d Deps }
+
+func (h *handlers) who(req *mcp.CallToolRequest) principal.Principal {
+	var hdr http.Header
+	if req != nil && req.Extra != nil {
+		hdr = req.Extra.Header
+	}
+	return h.d.Principals.Resolve(hdr)
+}
+
+// --- list_templates ---
+
+type listTemplatesIn struct{}
+
+type listTemplatesOut struct {
+	Templates []scaffold.TemplateInfo `json:"templates"`
+}
+
+func (h *handlers) listTemplates(ctx context.Context, _ *mcp.CallToolRequest, _ listTemplatesIn) (*mcp.CallToolResult, listTemplatesOut, error) {
+	ts, err := h.d.Scaffold.ListTemplates(ctx)
+	if err != nil {
+		return nil, listTemplatesOut{}, err
+	}
+	if ts == nil {
+		ts = []scaffold.TemplateInfo{}
+	}
+	return nil, listTemplatesOut{Templates: ts}, nil
+}
+
+// --- preview_project ---
+
+type previewIn struct {
+	Template string         `json:"template" jsonschema:"template name from list_templates, optionally pinned as name@version"`
+	Inputs   map[string]any `json:"inputs,omitempty" jsonschema:"values for the template's inputs, keyed by input name"`
+}
+
+func (h *handlers) previewProject(ctx context.Context, req *mcp.CallToolRequest, in previewIn) (*mcp.CallToolResult, scaffold.Preview, error) {
+	p, err := h.d.Scaffold.Preview(ctx, h.who(req), in.Template, in.Inputs)
+	if err != nil {
+		return nil, scaffold.Preview{}, err
+	}
+	return nil, *p, nil
+}
+
+// --- create_project ---
+
+type createIn struct {
+	PreviewID string `json:"preview_id" jsonschema:"the preview_id returned by preview_project"`
+}
+
+type createOut struct {
+	Project projectDTO `json:"project"`
+	Next    string     `json:"next"`
+}
+
+func (h *handlers) createProject(ctx context.Context, req *mcp.CallToolRequest, in createIn) (*mcp.CallToolResult, createOut, error) {
+	p, err := h.d.Scaffold.Create(ctx, h.who(req), in.PreviewID)
+	if err != nil {
+		return nil, createOut{}, err
+	}
+	return nil, createOut{
+		Project: toDTO(p),
+		Next:    "Share the repository URL with the user. The project is now in the catalog.",
+	}, nil
+}
+
+// --- list_projects ---
+
+type listProjectsIn struct {
+	Owner           string `json:"owner,omitempty" jsonschema:"only projects owned by this team or person"`
+	Template        string `json:"template,omitempty" jsonschema:"only projects created from this template"`
+	TemplateVersion string `json:"template_version,omitempty" jsonschema:"only projects on this template version, e.g. to find outdated ones"`
+	NameContains    string `json:"name_contains,omitempty" jsonschema:"case-insensitive substring of the project name"`
+	Limit           int    `json:"limit,omitempty" jsonschema:"maximum results (default 50, max 500)"`
+}
+
+type listProjectsOut struct {
+	Projects []projectDTO `json:"projects"`
+}
+
+func (h *handlers) listProjects(ctx context.Context, _ *mcp.CallToolRequest, in listProjectsIn) (*mcp.CallToolResult, listProjectsOut, error) {
+	ps, err := h.d.Catalog.ListProjects(ctx, catalog.Filter{
+		Owner: in.Owner, TemplateName: in.Template, TemplateVersion: in.TemplateVersion,
+		NameContains: in.NameContains, Limit: in.Limit,
+	})
+	if err != nil {
+		return nil, listProjectsOut{}, err
+	}
+	out := listProjectsOut{Projects: make([]projectDTO, 0, len(ps))}
+	for _, p := range ps {
+		out.Projects = append(out.Projects, toDTO(p))
+	}
+	return nil, out, nil
+}
+
+// --- get_project ---
+
+type getProjectIn struct {
+	ID string `json:"id" jsonschema:"project ID from list_projects"`
+}
+
+type getProjectOut struct {
+	Project projectDTO `json:"project"`
+}
+
+func (h *handlers) getProject(ctx context.Context, _ *mcp.CallToolRequest, in getProjectIn) (*mcp.CallToolResult, getProjectOut, error) {
+	p, err := h.d.Catalog.GetProject(ctx, in.ID)
+	if errors.Is(err, catalog.ErrNotFound) {
+		return nil, getProjectOut{}, errors.New("no project with that ID; use list_projects to find one")
+	}
+	if err != nil {
+		return nil, getProjectOut{}, err
+	}
+	return nil, getProjectOut{Project: toDTO(p)}, nil
+}
+
+// --- get_context_for ---
+
+type contextIn struct {
+	Ref string `json:"ref" jsonschema:"a repository URL, owner/repo, or project name"`
+}
+
+type contextOut struct {
+	Found   bool        `json:"found"`
+	Project *projectDTO `json:"project,omitempty"`
+	Hint    string      `json:"hint,omitempty"`
+}
+
+// getContextFor is deliberately simple in the MVP: it matches the catalog by
+// name or repo URL. The Discovery phase adds file paths, remotes and owners
+// from CODEOWNERS.
+func (h *handlers) getContextFor(ctx context.Context, _ *mcp.CallToolRequest, in contextIn) (*mcp.CallToolResult, contextOut, error) {
+	ref := strings.TrimSuffix(strings.TrimSpace(in.Ref), ".git")
+	name := ref
+	if i := strings.LastIndex(ref, "/"); i >= 0 {
+		name = ref[i+1:]
+	}
+	ps, err := h.d.Catalog.ListProjects(ctx, catalog.Filter{Name: name, Limit: 5})
+	if err != nil {
+		return nil, contextOut{}, err
+	}
+	for _, p := range ps {
+		if p.Name == ref || strings.HasSuffix(strings.TrimSuffix(p.RepoURL, ".git"), ref) {
+			dto := toDTO(p)
+			return nil, contextOut{Found: true, Project: &dto}, nil
+		}
+	}
+	return nil, contextOut{Found: false, Hint: "Not in the catalog yet. Only projects created through Forge are listed until repo discovery is added."}, nil
+}
+
+// projectDTO is the wire form of catalog.Project (times as RFC 3339 strings).
+type projectDTO struct {
+	ID              string         `json:"id"`
+	Name            string         `json:"name"`
+	Owner           string         `json:"owner"`
+	RepoURL         string         `json:"repo_url"`
+	TemplateName    string         `json:"template_name,omitempty"`
+	TemplateVersion string         `json:"template_version,omitempty"`
+	TemplateDigest  string         `json:"template_digest,omitempty"`
+	Inputs          map[string]any `json:"inputs,omitempty"`
+	Source          string         `json:"source"`
+	CreatedBy       string         `json:"created_by"`
+	CreatedAt       string         `json:"created_at"`
+}
+
+func toDTO(p catalog.Project) projectDTO {
+	return projectDTO{
+		ID: p.ID, Name: p.Name, Owner: p.Owner, RepoURL: p.RepoURL,
+		TemplateName: p.TemplateName, TemplateVersion: p.TemplateVersion, TemplateDigest: p.TemplateDigest,
+		Inputs: p.Inputs, Source: p.Source, CreatedBy: p.CreatedBy,
+		CreatedAt: p.CreatedAt.UTC().Format(time.RFC3339),
+	}
+}

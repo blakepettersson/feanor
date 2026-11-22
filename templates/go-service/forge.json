@@ -1,0 +1,54 @@
+{
+  "name": "go-service",
+  "version": "0.1.0",
+  "title": "Go HTTP service",
+  "description": "A minimal Go HTTP service with a health endpoint, CI and an optional Dockerfile.",
+  "inputs": [
+    {
+      "name": "name",
+      "type": "string",
+      "description": "Repository and service name: lowercase letters, digits and dashes.",
+      "required": true,
+      "pattern": "^[a-z][a-z0-9-]{1,38}[a-z0-9]$"
+    },
+    {
+      "name": "owner",
+      "type": "string",
+      "description": "Owning team, as a GitHub team slug such as platform or payments.",
+      "required": true,
+      "pattern": "^[a-z0-9][a-z0-9-]*$"
+    },
+    {
+      "name": "description",
+      "type": "string",
+      "description": "One line on what the service does."
+    },
+    {
+      "name": "module_prefix",
+      "type": "string",
+      "description": "Go module path prefix; the module becomes <prefix>/<name>.",
+      "default": "github.com/your-org"
+    },
+    {
+      "name": "port",
+      "type": "int",
+      "description": "Port the service listens on.",
+      "default": 8080
+    },
+    {
+      "name": "with_docker",
+      "type": "bool",
+      "description": "Include a Dockerfile.",
+      "default": true
+    }
+  ],
+  "repo": {
+    "name": "{{ .name }}",
+    "description": "{{ .description }}",
+    "private": true,
+    "topics": ["forge", "go", "team-{{ .owner }}"]
+  },
+  "conditions": {
+    "Dockerfile.tmpl": "{{ .with_docker }}"
+  }
+}
