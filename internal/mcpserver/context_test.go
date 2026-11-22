@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/your-org/forge/internal/catalog"
+	"github.com/blakepettersson/forge/internal/catalog"
 )
 
 func TestGetContextFor(t *testing.T) {

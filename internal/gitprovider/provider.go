@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/your-org/forge/internal/templates"
+	"github.com/blakepettersson/forge/internal/templates"
 )
 
 // ErrRepoExists is returned when the target repository already exists.

@@ -9,10 +9,10 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/your-org/forge/internal/catalog"
-	"github.com/your-org/forge/internal/gitprovider"
-	"github.com/your-org/forge/internal/principal"
-	"github.com/your-org/forge/internal/templates"
+	"github.com/blakepettersson/forge/internal/catalog"
+	"github.com/blakepettersson/forge/internal/gitprovider"
+	"github.com/blakepettersson/forge/internal/principal"
+	"github.com/blakepettersson/forge/internal/templates"
 )
 
 // mapSource serves one in-memory template; swap it to simulate an update.

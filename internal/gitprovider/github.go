@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/your-org/forge/internal/templates"
+	"github.com/blakepettersson/forge/internal/templates"
 )
 
 // GitHub creates repositories through the REST API using only the standard

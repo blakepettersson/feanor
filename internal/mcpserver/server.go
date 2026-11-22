@@ -11,9 +11,9 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/your-org/forge/internal/catalog"
-	"github.com/your-org/forge/internal/principal"
-	"github.com/your-org/forge/internal/scaffold"
+	"github.com/blakepettersson/forge/internal/catalog"
+	"github.com/blakepettersson/forge/internal/principal"
+	"github.com/blakepettersson/forge/internal/scaffold"
 )
 
 // Deps are the server's collaborators.

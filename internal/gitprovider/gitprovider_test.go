@@ -12,7 +12,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/your-org/forge/internal/templates"
+	"github.com/blakepettersson/forge/internal/templates"
 )
 
 var testFiles = []templates.File{

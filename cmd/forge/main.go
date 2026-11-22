@@ -25,13 +25,13 @@ import (
 	"github.com/Masterminds/sprig/v3"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/your-org/forge/internal/catalog"
-	"github.com/your-org/forge/internal/catalog/postgres"
-	"github.com/your-org/forge/internal/gitprovider"
-	"github.com/your-org/forge/internal/mcpserver"
-	"github.com/your-org/forge/internal/principal"
-	"github.com/your-org/forge/internal/scaffold"
-	"github.com/your-org/forge/internal/templates"
+	"github.com/blakepettersson/forge/internal/catalog"
+	"github.com/blakepettersson/forge/internal/catalog/postgres"
+	"github.com/blakepettersson/forge/internal/gitprovider"
+	"github.com/blakepettersson/forge/internal/mcpserver"
+	"github.com/blakepettersson/forge/internal/principal"
+	"github.com/blakepettersson/forge/internal/scaffold"
+	"github.com/blakepettersson/forge/internal/templates"
 )
 
 var version = "dev" // set with -ldflags "-X main.version=..."

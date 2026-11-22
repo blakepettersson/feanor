@@ -13,7 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/your-org/forge/internal/catalog"
+	"github.com/blakepettersson/forge/internal/catalog"
 )
 
 //go:embed schema.sql
