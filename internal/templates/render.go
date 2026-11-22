@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"maps"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"text/template"
@@ -104,6 +105,11 @@ func Render(t *Template, inputs map[string]any, funcs template.FuncMap) (*Render
 		clean := path.Clean(outPath)
 		if path.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, "../") {
 			r.fail(fmt.Errorf("%s: path %q escapes the project", rel, outPath))
+			return nil
+		}
+		// Writing into .git would plant hooks or config in the new repo.
+		if slices.Contains(strings.Split(clean, "/"), ".git") {
+			r.fail(fmt.Errorf("%s: path %q is inside .git", rel, clean))
 			return nil
 		}
 		if clean == AnswersPath {

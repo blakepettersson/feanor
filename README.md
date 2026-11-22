@@ -68,6 +68,8 @@ Templates use Go `text/template` with [Sprig](https://pkg.go.dev/github.com/Mast
 - Several versions of a template can sit side by side in different directories. `name@version` picks one exactly; a bare `name` picks the highest stable version.
 - Symlinks under a template are rejected: the template digest must cover everything that gets rendered.
 - A template that fails to load is left out of `list_templates`; asking for it by name returns the load error.
+- String inputs are single-line and at most 1 KiB. Rendered paths may not enter `.git`.
+- Never declare an input for a secret: inputs are stored in the catalog and committed to `.forge/answers.json` in every generated repo.
 
 ## Commands and flags
 
@@ -81,13 +83,13 @@ forge version
 | Flag | Default | |
 | --- | --- | --- |
 | `--transport` | `stdio` | `stdio` or `http` (Streamable HTTP at `/mcp`) |
-| `--addr` | `:8080` | listen address for `http` |
+| `--addr` | `127.0.0.1:8080` | listen address for `http`; `:8080` listens on all interfaces (as in the container image) |
 | `--templates` | `./templates` | template directory |
 | `--allow` | | template allow-list, comma-separated or repeated |
 | `--provider` | `local` | `local` (writes to `--out`) or `github` |
 | `--out` | `./out` | output directory for `local` |
 | `--github-org` | | org for `github`; empty uses the token's user |
-| `--github-api` | `https://api.github.com` | set for GitHub Enterprise |
+| `--github-api` | `https://api.github.com` | set for GitHub Enterprise; must be `https` (`http` only for localhost) |
 
 Environment: `DATABASE_URL` (Postgres catalog; unset keeps it in memory) and `GITHUB_TOKEN` (for `--provider github`).
 

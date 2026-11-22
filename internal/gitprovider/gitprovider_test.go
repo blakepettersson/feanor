@@ -134,3 +134,35 @@ func TestGitHub422(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalStaysInsideRoot(t *testing.T) {
+	ctx := context.Background()
+	outside := t.TempDir()
+
+	// out/<name> is a symlink to a directory elsewhere: refuse, write nothing there.
+	root := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "demo")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (Local{Root: root}).CreateRepository(ctx, templates.RepoSpec{Name: "demo"}, testFiles); !errors.Is(err, ErrRepoExists) {
+		t.Errorf("symlinked project dir: want ErrRepoExists, got %v", err)
+	}
+
+	// File paths that climb out of the project, directly or via a symlink inside it.
+	for _, files := range [][]templates.File{
+		{{Path: "../escape", Content: []byte("x")}},
+		{{Path: "../../escape", Content: []byte("x")}},
+	} {
+		root := t.TempDir()
+		if _, err := (Local{Root: root}).CreateRepository(ctx, templates.RepoSpec{Name: "demo"}, files); err == nil {
+			t.Errorf("%s: want an error", files[0].Path)
+		}
+		if _, err := os.Stat(filepath.Join(root, "escape")); !os.IsNotExist(err) {
+			t.Errorf("%s: file written outside the project", files[0].Path)
+		}
+	}
+	entries, err := os.ReadDir(outside)
+	if err != nil || len(entries) != 0 {
+		t.Errorf("wrote outside the root: %v %v", entries, err)
+	}
+}

@@ -95,3 +95,32 @@ func TestCLINoHintForNonFlagGroup(t *testing.T) {
 		t.Errorf("error = %v, want no hint", err)
 	}
 }
+
+func TestGitHubAPIMustBeHTTPS(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "tok")
+	for _, tc := range []struct {
+		api string
+		ok  bool
+	}{
+		{"https://api.github.com", true},
+		{"https://ghe.example.com/api/v3", true},
+		{"http://localhost:8080", true},
+		{"http://127.0.0.1:9000", true},
+		{"http://[::1]:9000", true},
+		{"http://ghe.example.com/api/v3", false},
+		{"http://localhost.evil.example", false},
+		{"ftp://api.github.com", false},
+		{"api.github.com", false},
+	} {
+		o := serveOptions{transport: "http", provider: "github", githubAPI: tc.api}
+		if err := o.validate(); (err == nil) != tc.ok {
+			t.Errorf("%s: err = %v, want ok=%v", tc.api, err, tc.ok)
+		}
+	}
+}
+
+func TestServeAddrDefaultsToLoopback(t *testing.T) {
+	if got := newServeCmd().Flags().Lookup("addr").DefValue; got != "127.0.0.1:8080" {
+		t.Errorf("--addr default = %q", got)
+	}
+}

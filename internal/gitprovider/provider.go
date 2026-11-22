@@ -5,9 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/blakepettersson/forge/internal/templates"
 )
@@ -33,36 +33,46 @@ type Local struct {
 }
 
 func (l Local) CreateRepository(_ context.Context, spec templates.RepoSpec, files []templates.File) (Repository, error) {
-	root, err := filepath.Abs(l.Root)
+	if err := os.MkdirAll(l.Root, 0o755); err != nil { //nolint:gosec // the output folder holds source checkouts, readable like any clone
+		return Repository{}, err
+	}
+	abs, err := filepath.Abs(l.Root)
 	if err != nil {
 		return Repository{}, err
 	}
-	dir := filepath.Join(root, spec.Name)
-	if _, err := os.Stat(dir); err == nil {
-		return Repository{}, fmt.Errorf("%w: %s", ErrRepoExists, dir)
+	// os.Root refuses any path (including through symlinks) that leaves Root.
+	root, err := os.OpenRoot(abs)
+	if err != nil {
+		return Repository{}, err
 	}
+	defer func() { _ = root.Close() }()
+
+	dir := filepath.Join(abs, spec.Name)
+	// Mkdir fails if the directory exists, so check and create can't race.
+	if err := root.Mkdir(spec.Name, 0o755); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return Repository{}, fmt.Errorf("%w: %s", ErrRepoExists, dir)
+		}
+		return Repository{}, err
+	}
+	// From here on dir exists, so errors return repo to report a half-written project.
 	repo := Repository{FullName: spec.Name, URL: "file://" + filepath.ToSlash(dir)}
-	// partial is returned with errors once dir exists, so the caller can
-	// report a half-written directory.
-	var partial Repository
+	project, err := root.OpenRoot(spec.Name)
+	if err != nil {
+		return repo, err
+	}
+	defer func() { _ = project.Close() }()
 	for _, f := range files {
-		dst := filepath.Join(dir, filepath.FromSlash(f.Path))
-		if !strings.HasPrefix(dst, dir+string(filepath.Separator)) {
-			return partial, fmt.Errorf("refusing to write outside %s: %s", dir, f.Path)
+		name := filepath.FromSlash(f.Path)
+		if err := project.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			return repo, err
 		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil { //nolint:gosec // a source checkout, readable like any clone
-			if _, serr := os.Stat(dir); serr == nil {
-				partial = repo
-			}
-			return partial, err
-		}
-		partial = repo
 		mode := os.FileMode(0o644)
 		if f.Executable {
 			mode = 0o755
 		}
-		if err := os.WriteFile(dst, f.Content, mode); err != nil {
-			return partial, err
+		if err := project.WriteFile(name, f.Content, mode); err != nil {
+			return repo, fmt.Errorf("write %s: %w", f.Path, err)
 		}
 	}
 	return repo, nil

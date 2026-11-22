@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"testing/fstest"
 
 	"golang.org/x/mod/semver"
 )
@@ -147,7 +148,7 @@ func (s DirSource) load() ([]*Template, []error, error) {
 		if _, err := os.Stat(filepath.Join(dir, ManifestFile)); err != nil {
 			continue
 		}
-		t, err := Load(os.DirFS(dir))
+		t, err := loadDir(dir)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", e.Name(), err))
 			continue
@@ -168,6 +169,48 @@ func (s DirSource) load() ([]*Template, []error, error) {
 		return semver.Compare(va, vb) > 0
 	})
 	return out, errs, nil
+}
+
+// loadDir reads a template directory once, through an os.Root so nothing
+// outside dir can be reached, into memory. The digest and every later render
+// then see the same bytes, even if the directory changes in between.
+func loadDir(dir string) (*Template, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	rfs := root.FS()
+	snap := fstest.MapFS{}
+	err = fs.WalkDir(rfs, ".", func(p string, d fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case p == ".":
+			return nil
+		case d.Type()&fs.ModeSymlink != 0:
+			return fmt.Errorf("%s: symlinks are not allowed in templates", p)
+		case d.IsDir():
+			snap[p] = &fstest.MapFile{Mode: fs.ModeDir | 0o755}
+			return nil
+		case !d.Type().IsRegular():
+			return fmt.Errorf("%s: only regular files are allowed in templates", p)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		b, err := fs.ReadFile(rfs, p)
+		if err != nil {
+			return err
+		}
+		snap[p] = &fstest.MapFile{Data: b, Mode: info.Mode()}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return Load(snap)
 }
 
 func (s DirSource) Get(ctx context.Context, ref string) (*Template, error) {

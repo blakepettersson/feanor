@@ -55,7 +55,7 @@ func startStdio(t *testing.T, dbURL, outDir string) *mcp.ClientSession {
 }
 
 // startHTTP runs the forge binary with Streamable HTTP, as deployed in-cluster.
-func startHTTP(t *testing.T, dbURL, outDir string) *mcp.ClientSession {
+func startHTTP(t *testing.T, dbURL, outDir string) (*mcp.ClientSession, string) {
 	t.Helper()
 	l, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -94,7 +94,8 @@ func startHTTP(t *testing.T, dbURL, outDir string) *mcp.ClientSession {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return connect(t, &mcp.StreamableClientTransport{Endpoint: "http://" + addr + "/mcp"})
+	endpoint := "http://" + addr + "/mcp"
+	return connect(t, &mcp.StreamableClientTransport{Endpoint: endpoint}), endpoint
 }
 
 func connect(t *testing.T, transport mcp.Transport) *mcp.ClientSession {
@@ -255,7 +256,7 @@ func TestCreateProjectFlow(t *testing.T) {
 // TestHTTPTransport is a smoke test of the in-cluster setup: Streamable HTTP
 // and Postgres.
 func TestHTTPTransport(t *testing.T) {
-	cs := startHTTP(t, newDB(t), t.TempDir())
+	cs, _ := startHTTP(t, newDB(t), t.TempDir())
 	pv := call[previewOut](t, cs, "preview_project", map[string]any{
 		"template": "go-service", "inputs": map[string]any{"name": "ledger", "owner": "finance"},
 	})
@@ -267,5 +268,44 @@ func TestHTTPTransport(t *testing.T) {
 	}](t, cs, "get_context_for", map[string]any{"ref": "ledger"})
 	if created.Name != "ledger" || !ctxOut.Found {
 		t.Errorf("created %+v, found %v", created, ctxOut.Found)
+	}
+}
+
+// A web page must not be able to call tools through a browser that can reach
+// the server (there is no authentication yet). MCP clients send no Origin.
+func TestHTTPRejectsCrossOriginBrowserRequests(t *testing.T) {
+	_, endpoint := startHTTP(t, newDB(t), t.TempDir())
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_projects","arguments":{}}}`
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+		want    int
+	}{
+		{"cross-site fetch", map[string]string{"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"}, http.StatusForbidden},
+		{"cross-origin without fetch metadata", map[string]string{"Origin": "https://evil.example"}, http.StatusForbidden},
+		{"no browser headers (an MCP client)", nil, 0}, // anything but 403
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, endpoint, strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if tc.want != 0 && resp.StatusCode != tc.want {
+				t.Errorf("status %d, want %d", resp.StatusCode, tc.want)
+			}
+			if tc.want == 0 && resp.StatusCode == http.StatusForbidden {
+				t.Errorf("non-browser request was refused")
+			}
+		})
 	}
 }

@@ -30,7 +30,7 @@ run:
 	go run ./cmd/forge serve
 
 run-http:
-	go run ./cmd/forge serve --transport http --addr :8080
+	go run ./cmd/forge serve --transport http
 
 build:
 	CGO_ENABLED=0 go build -ldflags "-X main.version=$(VERSION)" -o bin/forge ./cmd/forge

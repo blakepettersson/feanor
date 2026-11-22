@@ -298,3 +298,108 @@ func TestDirSourceReportsLoadErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestStringInputLimits(t *testing.T) {
+	tpl := mustLoad(t, testFS())
+	for _, tc := range []struct {
+		owner   string
+		wantErr string // "" = valid
+	}{
+		{"platform", ""},
+		{"team with spaces and ünïcode", ""},
+		{strings.Repeat("a", MaxStringInput), ""},
+		{strings.Repeat("a", MaxStringInput+1), "at most 1024 allowed"},
+		{"evil\nrequire evil.example/x v1", `control character '\n'`},
+		{"a\rb", `control character '\r'`},
+		{"a\tb", `control character '\t'`},
+		{"a\x00b", `control character '\x00'`},
+	} {
+		_, err := Render(tpl, map[string]any{"name": "ok", "owner": tc.owner}, nil)
+		switch {
+		case tc.wantErr == "" && err != nil:
+			t.Errorf("%q: unexpected error %v", tc.owner, err)
+		case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+			t.Errorf("%q: error %v, want %q", tc.owner, err, tc.wantErr)
+		}
+	}
+}
+
+func TestGitPathRejected(t *testing.T) {
+	for _, p := range []string{"files/.git/hooks/pre-commit", "files/sub/.git/config", "files/{{ \".git\" }}/config"} {
+		fsys := testFS()
+		fsys[p] = &fstest.MapFile{Data: []byte("x")}
+		if _, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, nil); err == nil || !strings.Contains(err.Error(), "inside .git") {
+			t.Errorf("%s: want .git error, got %v", p, err)
+		}
+	}
+	fsys := testFS()
+	fsys["files/.gitignore"] = &fstest.MapFile{Data: []byte("x")} // a prefix match is fine
+	if _, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, nil); err != nil {
+		t.Errorf(".gitignore: %v", err)
+	}
+}
+
+// writeTemplate writes a minimal valid template into dir.
+func writeTemplate(t *testing.T, dir, readme string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, FilesDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		ManifestFile:                         `{"name":"svc","version":"1.0.0","repo":{"name":"x"}}`,
+		filepath.Join(FilesDir, "README.md"): readme,
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestDirSourceRejectsSymlinks(t *testing.T) {
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "secret"), []byte("s3cr3t"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, link string // link is created at <template>/files/<name> pointing at tc.link
+	}{
+		{"leak.txt", filepath.Join(outside, "secret")},
+		{"dir", outside},
+	} {
+		root := t.TempDir()
+		dir := filepath.Join(root, "svc")
+		writeTemplate(t, dir, "# x\n")
+		if err := os.Symlink(tc.link, filepath.Join(dir, FilesDir, tc.name)); err != nil {
+			t.Fatal(err)
+		}
+		_, err := DirSource{Root: root}.Get(context.Background(), "svc")
+		if err == nil || !strings.Contains(err.Error(), "symlinks are not allowed") {
+			t.Errorf("%s: want symlink error, got %v", tc.name, err)
+		}
+	}
+}
+
+// The digest must cover exactly what renders, even if the directory changes
+// after loading.
+func TestDirSourceSnapshot(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "svc")
+	writeTemplate(t, dir, "original\n")
+	tpl, err := DirSource{Root: root}.Get(context.Background(), "svc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, FilesDir, "README.md"), []byte("changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r, err := Render(tpl, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range r.Files {
+		if f.Path == "README.md" && string(f.Content) != "original\n" {
+			t.Errorf("rendered %q from disk, want the loaded snapshot", f.Content)
+		}
+	}
+}

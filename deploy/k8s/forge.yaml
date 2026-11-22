@@ -26,9 +26,14 @@ spec:
     spec:
       securityContext:
         runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
       containers:
         - name: forge
           image: forge:dev
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
           args: ["serve", "--transport", "http", "--addr", ":8080", "--templates", "/templates",
                  "--provider", "github", "--github-org", "your-org"]
           envFrom:

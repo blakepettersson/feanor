@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -53,7 +55,7 @@ GITHUB_TOKEN is the token for --provider github.`,
 	}
 	f := cmd.Flags()
 	f.StringVar(&o.transport, "transport", "stdio", "stdio or http")
-	f.StringVar(&o.addr, "addr", ":8080", "listen address for --transport http")
+	f.StringVar(&o.addr, "addr", "127.0.0.1:8080", "listen address for --transport http (use :8080 to listen on all interfaces, e.g. in a container)")
 	f.StringVar(&o.templatesDir, "templates", "./templates", "directory of templates (one per subdirectory)")
 	f.StringSliceVar(&o.allowed, "allow", nil, "template allow-list, comma-separated or repeated (empty allows all)")
 	f.StringVar(&o.provider, "provider", "local", "local or github")
@@ -75,6 +77,12 @@ func (o *serveOptions) validate() error {
 	case "github":
 		if os.Getenv("GITHUB_TOKEN") == "" {
 			return errors.New("--provider github needs GITHUB_TOKEN set to a token that can create repositories")
+		}
+		// The token goes in every request, so never over plain HTTP to a remote host.
+		u, err := url.Parse(o.githubAPI)
+		secure := err == nil && (u.Scheme == "https" || (u.Scheme == "http" && isLoopback(u.Hostname())))
+		if !secure || u.Host == "" {
+			return fmt.Errorf("--github-api %q must be an https URL (http only for localhost)", o.githubAPI)
 		}
 	default:
 		return fmt.Errorf("unknown --provider %q: want local or github", o.provider)
@@ -142,6 +150,14 @@ func (o *serveOptions) run(ctx context.Context) error {
 	return serveHTTP(ctx, log, server, o.addr)
 }
 
+func isLoopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // shutdownTimeout bounds how long in-flight requests (a create can take
 // several GitHub calls) get after SIGTERM. It stays under Kubernetes' default
 // 30s grace period so the process exits before it is killed.
@@ -149,13 +165,23 @@ const shutdownTimeout = 25 * time.Second
 
 func serveHTTP(ctx context.Context, log *slog.Logger, server *mcp.Server, addr string) error {
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(
+	// There is no authentication yet, so a web page in a browser that can reach
+	// this server must not be able to call tools; MCP clients send no Origin.
+	mux.Handle("/mcp", http.NewCrossOriginProtection().Handler(mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return server },
 		&mcp.StreamableHTTPOptions{Stateless: true},
-	))
+	)))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
-	// ReadHeaderTimeout guards against slowloris; 10s is generous for any client.
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	// Read timeouts stop slow or idle clients from holding connections; 10s and
+	// 30s are generous for JSON-RPC bodies (capped at 4 MiB by the SDK). No
+	// WriteTimeout: a create makes several GitHub calls and can take a while.
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
 	// Cancelled on return too, so the goroutine below exits if Listen fails.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

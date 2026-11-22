@@ -22,9 +22,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"golang.org/x/mod/semver"
 )
+
+// MaxStringInput bounds a string input. Inputs are names, slugs and one-line
+// descriptions; GitHub caps repo descriptions at 350 characters.
+const MaxStringInput = 1024
 
 const (
 	// ManifestFile is the manifest's file name at the template root.
@@ -201,6 +206,16 @@ func (m *Manifest) ResolveInputs(given map[string]any) (map[string]any, error) {
 		if s, isStr := v.(string); isStr {
 			if in.Required && s == "" {
 				problems = append(problems, fmt.Sprintf("%s: required", in.Name))
+				continue
+			}
+			if len(s) > MaxStringInput {
+				problems = append(problems, fmt.Sprintf("%s: %d bytes, at most %d allowed", in.Name, len(s), MaxStringInput))
+				continue
+			}
+			// Inputs land in files such as go.mod, CODEOWNERS and workflow YAML,
+			// where a newline would let a value add lines of its own.
+			if i := strings.IndexFunc(s, unicode.IsControl); i >= 0 {
+				problems = append(problems, fmt.Sprintf("%s: control character %q at byte %d is not allowed; use a single line", in.Name, s[i], i))
 				continue
 			}
 			if in.re != nil && (s != "" || in.Required) && !in.re.MatchString(s) {

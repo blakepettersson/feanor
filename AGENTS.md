@@ -50,7 +50,7 @@ make build && claude mcp add --transport stdio forge -- "$PWD/bin/forge" serve -
 - **Storage**: Postgres (CloudNativePG in-cluster). `DATABASE_URL` unset → in-memory store for local dev.
 - **Migrations**: goose v3, SQL files in `internal/catalog/postgres/migrations/` (`NNNNN_name.sql`), applied by every replica on start under a Postgres advisory lock. Forward-only: no `-- +goose Down`, and never edit an applied migration; add a new one. `TestMigrationFiles` enforces the naming and Up-only rules.
 - **OCI for anything authored** (templates, later policies/prompts). `templates.Source` is the seam; `DirSource` is the MVP, an OCI source is next.
-- **No authn/authz in the MVP.** All identity goes through `principal.Resolver`; tools never read credentials. The HTTP endpoint must not be exposed publicly. Repos are created with one configured token (personal locally, bot in-cluster).
+- **No authn/authz in the MVP.** All identity goes through `principal.Resolver`; tools never read credentials. The HTTP endpoint must not be exposed publicly; it listens on loopback by default and rejects cross-origin browser requests. Repos are created with one configured token (personal locally, bot in-cluster).
 - **Out of scope for v1**: operational actions (restart, scale, provision DBs), approvals, policy engine, scorecards.
 
 ## Conventions
@@ -85,6 +85,13 @@ Comments are for a future reader who has only this repository.
 - Tool errors may include upstream messages (GitHub's error text) but never credentials, tokens or connection strings.
 - Tool outputs are structured (typed Out structs). Keep field names snake_case and stable; avoid nil slices in outputs. The e2e tests decode outputs by wire name, so a rename fails there.
 - **Bound everything a caller controls**: list limits (`catalog.Filter.EffectiveLimit`), sizes returned inline (key files ≤ 4 KiB), retries and timeouts on outbound calls.
+
+### Security
+
+- Filesystem access goes through `os.Root` (`os.OpenRoot`) scoped to the directory being read or written, never string-prefix checks on joined paths.
+- Templates are read once into memory (`templates.loadDir`), so the digest covers exactly what gets rendered.
+- Validate every input at the boundary and bound its size (see `templates.MaxStringInput`). Inputs are data, never template code.
+- Never send `GITHUB_TOKEN` (or any credential) over plain HTTP to a non-loopback host.
 
 ### Database
 
