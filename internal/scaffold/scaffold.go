@@ -30,7 +30,7 @@ var (
 	ErrNotAllowed      = errors.New("template is not on the allow-list")
 	ErrNameTaken       = errors.New("a project with this name already exists")
 	ErrTemplateChanged = errors.New("the template changed since the preview; preview again")
-	ErrBadPreview      = errors.New("invalid preview_id")
+	ErrBadPreview      = errors.New("invalid or outdated preview_id; call preview_project again")
 )
 
 var repoNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
