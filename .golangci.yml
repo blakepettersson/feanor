@@ -29,7 +29,7 @@ linters:
 
   settings:
     depguard:
-      # Architecture rules from CLAUDE.md, enforced.
+      # Architecture rules from AGENTS.md, enforced.
       rules:
         mcp-sdk-only-in-mcpserver:
           files:

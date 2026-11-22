@@ -55,13 +55,89 @@ make build && claude mcp add --transport stdio forge -- "$PWD/bin/forge" -templa
 
 ## Conventions
 
-- Standard library first; add a dependency only when it clearly pays for itself.
-- Errors returned from tool handlers become MCP tool errors the agent reads, so make them actionable (say what to fix or which tool to call). `templates.InputError` lists every problem at once.
-- Tool outputs are structured (typed Out structs). Keep field names snake_case and stable; avoid nil slices in outputs.
+### General
+
+- Standard library first; add a dependency only when it clearly pays for itself. Check `go list -deps ./cmd/forge` to see what actually lands in the binary.
 - Interfaces live with their consumer; keep them small.
-- Table-driven tests; core packages are tested without the SDK, Postgres or network (`httptest` for GitHub). Anything needing Docker goes in `e2e/`, whose own `go.mod` keeps testcontainers out of the main module.
-- Log to stderr only: stdout is the MCP stream under stdio.
+- Before writing a helper, search for an existing one (the package you're in, then `internal/`). Only add one when it removes real duplication.
+- Log with `log/slog` to stderr only: stdout is the MCP stream under stdio.
 - `make lint` must pass. depguard enforces the SDK and Docker boundaries above. A `//nolint` needs a specific linter and a reason.
+
+### Go idioms
+
+- Use the modern standard library (`slices`, `maps`, `strings.Cut*`, `for i := range n`, `min`/`max`); the `modernize` linter flags the rest.
+- Match errors with `errors.Is`/`errors.As`, not by string, and wrap with `%w`. The exception is an upstream that gives nothing better (the GitHub 422 body); say so in a comment.
+- Give magic numbers a named constant or a comment saying where the value comes from.
+- Functions returning three or more values usually want a struct.
+- Work that must finish after the caller may have gone (audit writes, cleanup) uses `context.WithoutCancel(ctx)` plus its own `context.WithTimeout`, since `WithoutCancel` also drops the deadline.
+
+### Comments
+
+Comments are for a future reader who has only this repository.
+
+- Explain **why**, not what; state the invariant the code relies on. One or two lines is usually enough.
+- No history ("previously…", "changed to fix…"); that goes in the commit message. No references to conversations or plans.
+- Update or delete comments your change made wrong. Keep existing "why" comments that are still true.
+
+### MCP tools
+
+- Errors returned from tool handlers become MCP tool errors the agent reads, so make them actionable (say what to fix or which tool to call). `templates.InputError` lists every problem at once.
+- Tool errors may include upstream messages (GitHub's error text) but never credentials, tokens or connection strings.
+- Tool outputs are structured (typed Out structs). Keep field names snake_case and stable; avoid nil slices in outputs. The e2e tests decode outputs by wire name, so a rename fails there.
+- **Bound everything a caller controls**: list limits (`catalog.Filter.EffectiveLimit`), sizes returned inline (key files ≤ 4 KiB), retries and timeouts on outbound calls.
+
+### Database
+
+- No queries in loops: batch, or use `= ANY($1)`.
+- Queries that page or limit need a total order: end `ORDER BY` with a unique column.
+- Run every query in a transaction on the transaction, not the pool.
+
+### Compatibility
+
+There are two replicas in-cluster, so a rolling deploy runs old and new binaries side by side, and a rollback leaves the newer schema in place.
+
+- A migration must work with the previous release's binary: add columns nullable or with defaults; rename or drop in a later release, once nothing reads the old shape (expand, then contract).
+- Existing data must keep working. Before tightening validation (template manifests, inputs, names), check what existing templates and catalog rows look like, and say in the commit what breaks.
+- `preview_id` is versioned (`pv1_`, `"v": 1`). A format change bumps the version, and old IDs fail with an error that says to preview again.
+- Tool names and output fields are an API agents depend on: add fields freely, but don't rename or remove them.
+
+## Testing
+
+All changes need tests, and tests must be able to fail: use distinct values per case, include negative cases, and go through the production code path rather than a shape production can't produce. When it isn't obvious that a test would catch the bug, break the code briefly and watch it fail.
+
+- Table-driven tests with the standard library `testing` package (no testify).
+- Core packages are tested without the SDK, Postgres or network (`httptest` for GitHub, `MemoryStore` for the catalog).
+- Anything needing Docker goes in `e2e/`, whose own `go.mod` keeps testcontainers out of the main module. Each test gets a fresh database from `newDB(t)`.
+- Changes to SQL, migrations, tool inputs/outputs or the create flow need e2e coverage (`make test-e2e`); a new tool needs an e2e test through the binary.
+
+## Commits
+
+- Commit straight to `main` until the repo has a remote; after that, branch and open PRs.
+- Messages follow [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): summary`, where type is `feat`, `fix`, `refactor`, `test`, `docs`, `build`, `ci` or `chore`, and scope is the package or area (`templates`, `catalog`, `mcpserver`, `e2e`). Mark breaking changes with `!` (`feat(templates)!: …`) and a `BREAKING CHANGE:` footer.
+- Keep a commit to one change. The body says what changed, why, and how it was verified.
+
+## After changing X, also do Y
+
+| You changed | Then |
+| --- | --- |
+| The schema | Add a new `NNNNN_name.sql` migration (never edit an applied one); `make test-e2e` |
+| SQL queries in `catalog/postgres` | Same behaviour in `MemoryStore` (`catalog.Filter.Matches`); `make test-e2e` |
+| A tool, its inputs or outputs | The README tools table; the e2e decode structs in `e2e/mcp_test.go` |
+| A flag or env var | The README flags table and the doc comment at the top of `cmd/forge/main.go`; `deploy/k8s/forge.yaml` if in-cluster needs it |
+| A bundled template | Bump its `version` (semver); the digest changes, so earlier previews stop being creatable |
+| Dependencies | `make tidy` (both modules) |
+| The Go version | `go.mod` in both modules, the `Dockerfile` base image, and the README |
+
+## Before you finish
+
+- [ ] `make lint` and `make test` pass; `make test-e2e` too if the change touches `catalog`, `mcpserver`, `cmd/forge` or the create flow
+- [ ] New code has tests that can fail
+- [ ] Follow-ups from the "After changing X" table are done
+- [ ] Comments you added explain why and contain no history
+
+If a test fails in code you didn't touch, carry on with the work, but tell the user and resolve it before calling the task done.
+
+When a task produced a diff, ask the user once, briefly, whether to run a code review (the `/code-review` skill) before wrapping up. Don't run it automatically, and skip this for read-only work or if the user already declined in this session.
 
 ## Next steps (in build-plan order)
 
