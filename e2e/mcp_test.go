@@ -1,0 +1,267 @@
+package e2e
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// The structs below decode tool outputs by their wire names, so the tests
+// catch accidental changes to the public field names.
+
+type templateOut struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	Digest  string `json:"digest"`
+}
+
+type previewOut struct {
+	PreviewID string `json:"preview_id"`
+	Files     []struct {
+		Path string `json:"path"`
+	} `json:"files"`
+	KeyFiles map[string]string `json:"key_files"`
+}
+
+type projectOut struct {
+	ID              string         `json:"id"`
+	Name            string         `json:"name"`
+	Owner           string         `json:"owner"`
+	RepoURL         string         `json:"repo_url"`
+	TemplateName    string         `json:"template_name"`
+	TemplateVersion string         `json:"template_version"`
+	Inputs          map[string]any `json:"inputs"`
+	CreatedBy       string         `json:"created_by"`
+}
+
+// startStdio runs the forge binary as an MCP server over stdio, the way a
+// local client (Claude Code, Cursor) does.
+func startStdio(t *testing.T, dbURL, outDir string) *mcp.ClientSession {
+	t.Helper()
+	cmd := exec.Command(forgeBin, "-transport", "stdio",
+		"-templates", filepath.Join(repoRoot, "templates"), "-out", outDir)
+	cmd.Env = append(os.Environ(), "DATABASE_URL="+dbURL, "USER=e2e-user")
+	cmd.Stderr = os.Stderr
+	return connect(t, &mcp.CommandTransport{Command: cmd})
+}
+
+// startHTTP runs the forge binary with Streamable HTTP, as deployed in-cluster.
+func startHTTP(t *testing.T, dbURL, outDir string) *mcp.ClientSession {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+
+	cmd := exec.Command(forgeBin, "-transport", "http", "-addr", addr,
+		"-templates", filepath.Join(repoRoot, "templates"), "-out", outDir)
+	cmd.Env = append(os.Environ(), "DATABASE_URL="+dbURL)
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Signal(os.Interrupt)
+		_ = cmd.Wait()
+	})
+
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		resp, err := http.Get("http://" + addr + "/healthz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("forge did not become healthy on %s: %v", addr, err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return connect(t, &mcp.StreamableClientTransport{Endpoint: "http://" + addr + "/mcp"})
+}
+
+func connect(t *testing.T, transport mcp.Transport) *mcp.ClientSession {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client := mcp.NewClient(&mcp.Implementation{Name: "forge-e2e", Version: "test"}, nil)
+	cs, err := client.Connect(ctx, transport, nil)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = cs.Close() })
+	return cs
+}
+
+// call invokes a tool and decodes its structured output into T. It fails the
+// test on a protocol error or a tool error.
+func call[T any](t *testing.T, cs *mcp.ClientSession, tool string, args map[string]any) T {
+	t.Helper()
+	res := callRaw(t, cs, tool, args)
+	if res.IsError {
+		t.Fatalf("%s: tool error: %s", tool, text(res))
+	}
+	var out T
+	b, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("%s: decode %s: %v", tool, b, err)
+	}
+	return out
+}
+
+func callRaw(t *testing.T, cs *mcp.ClientSession, tool string, args map[string]any) *mcp.CallToolResult {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
+	if err != nil {
+		t.Fatalf("%s: %v", tool, err)
+	}
+	return res
+}
+
+// toolError calls a tool that must fail and returns its error text.
+func toolError(t *testing.T, cs *mcp.ClientSession, tool string, args map[string]any) string {
+	t.Helper()
+	res := callRaw(t, cs, tool, args)
+	if !res.IsError {
+		t.Fatalf("%s: want a tool error, got success", tool)
+	}
+	return text(res)
+}
+
+func text(res *mcp.CallToolResult) string {
+	var parts []string
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			parts = append(parts, tc.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+// TestCreateProjectFlow walks the primary path: from "I need a new service"
+// to a repo registered in the catalog, then checks the catalog survives a
+// server restart.
+func TestCreateProjectFlow(t *testing.T) {
+	dbURL, outDir := newDB(t), t.TempDir()
+	cs := startStdio(t, dbURL, outDir)
+
+	// 1. Discover templates.
+	ts := call[struct {
+		Templates []templateOut `json:"templates"`
+	}](t, cs, "list_templates", nil).Templates
+	if len(ts) == 0 || ts[0].Name != "go-service" || ts[0].Digest == "" {
+		t.Fatalf("list_templates: %+v", ts)
+	}
+
+	// 2. Invalid inputs: every problem is reported at once.
+	msg := toolError(t, cs, "preview_project", map[string]any{
+		"template": "go-service", "inputs": map[string]any{"name": "Not Valid"},
+	})
+	for _, want := range []string{"name:", "owner: required"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("preview error %q does not mention %q", msg, want)
+		}
+	}
+
+	// 3. Preview: writes nothing, honours conditions, always adds answers.json.
+	inputs := map[string]any{"name": "orders", "owner": "payments", "with_docker": false}
+	pv := call[previewOut](t, cs, "preview_project", map[string]any{"template": "go-service", "inputs": inputs})
+	paths := map[string]bool{}
+	for _, f := range pv.Files {
+		paths[f.Path] = true
+	}
+	if !paths[".forge/answers.json"] || paths["Dockerfile"] || pv.KeyFiles["README.md"] == "" {
+		t.Errorf("preview files %v, key files %v", paths, pv.KeyFiles)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "orders")); !os.IsNotExist(err) {
+		t.Fatalf("preview wrote to disk: %v", err)
+	}
+
+	// 4. Create.
+	created := call[struct {
+		Project projectOut `json:"project"`
+	}](t, cs, "create_project", map[string]any{"preview_id": pv.PreviewID}).Project
+	if created.Name != "orders" || created.Owner != "payments" || created.TemplateVersion != "0.1.0" || created.CreatedBy != "e2e-user" {
+		t.Errorf("create_project: %+v", created)
+	}
+	answers, err := os.ReadFile(filepath.Join(outDir, "orders", ".forge", "answers.json"))
+	if err != nil || !strings.Contains(string(answers), `"go-service"`) {
+		t.Errorf("answers.json: %s %v", answers, err)
+	}
+
+	// 5. The same preview can't create a second repo.
+	if msg := toolError(t, cs, "create_project", map[string]any{"preview_id": pv.PreviewID}); !strings.Contains(msg, "orders") {
+		t.Errorf("duplicate create error: %q", msg)
+	}
+
+	// 6. Restart the server on the same database: the catalog persists.
+	_ = cs.Close()
+	cs = startStdio(t, dbURL, outDir)
+
+	listed := call[struct {
+		Projects []projectOut `json:"projects"`
+	}](t, cs, "list_projects", map[string]any{"owner": "payments"}).Projects
+	if len(listed) != 1 || listed[0].ID != created.ID {
+		t.Fatalf("list_projects after restart: %+v", listed)
+	}
+	got := call[struct {
+		Project projectOut `json:"project"`
+	}](t, cs, "get_project", map[string]any{"id": created.ID}).Project
+	if got.Inputs["name"] != "orders" || got.TemplateName != "go-service" {
+		t.Errorf("get_project: %+v", got)
+	}
+	for _, ref := range []string{"orders", "ORDERS", created.RepoURL} {
+		ctxOut := call[struct {
+			Found   bool        `json:"found"`
+			Project *projectOut `json:"project"`
+		}](t, cs, "get_context_for", map[string]any{"ref": ref})
+		if !ctxOut.Found || ctxOut.Project.ID != created.ID {
+			t.Errorf("get_context_for %q: %+v", ref, ctxOut)
+		}
+	}
+	if msg := toolError(t, cs, "preview_project", map[string]any{"template": "go-service", "inputs": inputs}); !strings.Contains(msg, "orders") {
+		t.Errorf("preview of a taken name after restart: %q", msg)
+	}
+	empty := call[struct {
+		Projects []projectOut `json:"projects"`
+	}](t, cs, "list_projects", map[string]any{"owner": "nobody"})
+	if empty.Projects == nil {
+		t.Error("list_projects returned null projects; want an empty list")
+	}
+}
+
+// TestHTTPTransport is a smoke test of the in-cluster setup: Streamable HTTP
+// and Postgres.
+func TestHTTPTransport(t *testing.T) {
+	cs := startHTTP(t, newDB(t), t.TempDir())
+	pv := call[previewOut](t, cs, "preview_project", map[string]any{
+		"template": "go-service", "inputs": map[string]any{"name": "ledger", "owner": "finance"},
+	})
+	created := call[struct {
+		Project projectOut `json:"project"`
+	}](t, cs, "create_project", map[string]any{"preview_id": pv.PreviewID}).Project
+	ctxOut := call[struct {
+		Found bool `json:"found"`
+	}](t, cs, "get_context_for", map[string]any{"ref": "ledger"})
+	if created.Name != "ledger" || !ctxOut.Found {
+		t.Errorf("created %+v, found %v", created, ctxOut.Found)
+	}
+}

@@ -24,6 +24,7 @@ internal/principal/        identity seam; StubResolver for the MVP
 internal/mcpserver/        the ONLY package importing the MCP SDK; tool definitions and DTOs
 templates/                 bundled example templates (one per directory)
 deploy/k8s/                minimal in-cluster manifests
+e2e/                       separate Go module: Docker-backed tests (testcontainers Postgres, the forge binary over MCP stdio and HTTP)
 ```
 
 Dependency direction: `mcpserver` → `scaffold` → `templates`, `catalog`, `gitprovider`, `principal`. Core packages must not import the MCP SDK.
@@ -32,7 +33,8 @@ Dependency direction: `mcpserver` → `scaffold` → `templates`, `catalog`, `gi
 
 ```sh
 go mod tidy                 # first run: resolves and verifies deps, writes go.sum
-make test                   # go test ./...
+make test                   # go test ./... (hermetic: no Docker, network or Postgres)
+make test-e2e               # needs Docker: Postgres store tests and the full create flow through bin/forge
 make run                    # stdio server with local provider and in-memory catalog
 make run-http               # Streamable HTTP on :8080/mcp
 make build && claude mcp add --transport stdio forge -- "$PWD/bin/forge" -templates "$PWD/templates" -out "$PWD/out"
@@ -55,15 +57,14 @@ make build && claude mcp add --transport stdio forge -- "$PWD/bin/forge" -templa
 - Errors returned from tool handlers become MCP tool errors the agent reads, so make them actionable (say what to fix or which tool to call). `templates.InputError` lists every problem at once.
 - Tool outputs are structured (typed Out structs). Keep field names snake_case and stable; avoid nil slices in outputs.
 - Interfaces live with their consumer; keep them small.
-- Table-driven tests; core packages are tested without the SDK, Postgres or network (`httptest` for GitHub).
+- Table-driven tests; core packages are tested without the SDK, Postgres or network (`httptest` for GitHub). Anything needing Docker goes in `e2e/`, whose own `go.mod` keeps testcontainers out of the main module.
 - Log to stderr only: stdout is the MCP stream under stdio.
 
 ## Next steps (in build-plan order)
 
 1. **OCI template source**: `templates.Source` backed by oras-go; verify cosign signatures; resolve tags to digests; cache by digest. Then a `Package` CRD + small operator.
-2. **Postgres integration test** (testcontainers or a CNPG dev cluster) for `catalog/postgres`.
-3. **GitHub polish**: branch protection, team permissions from the `owner` input, a GitHub App token source.
-4. **Discovery**: a GitHub/GitLab connector that imports existing repos (read `.forge/answers.json` when present), the claims model (source, observed_at, confidence), `search`, richer `get_context_for`.
-5. **Drift and upgrades**: `propose_upgrade` (re-render old and new versions with stored inputs, open the diff as a PR).
-6. **MCP Apps** UI resources (template picker form, project list) and the tasks extension for long creates.
-7. **Auth**: an OAuth-backed `principal.Resolver`; create repos with the caller's identity.
+2. **GitHub polish**: branch protection, team permissions from the `owner` input, a GitHub App token source.
+3. **Discovery**: a GitHub/GitLab connector that imports existing repos (read `.forge/answers.json` when present), the claims model (source, observed_at, confidence), `search`, richer `get_context_for`.
+4. **Drift and upgrades**: `propose_upgrade` (re-render old and new versions with stored inputs, open the diff as a PR).
+5. **MCP Apps** UI resources (template picker form, project list) and the tasks extension for long creates.
+6. **Auth**: an OAuth-backed `principal.Resolver`; create repos with the caller's identity.

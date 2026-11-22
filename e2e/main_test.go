@@ -1,0 +1,96 @@
+// Package e2e runs Forge against real dependencies: Postgres in a container
+// (testcontainers) and the forge binary driven over MCP. It needs Docker.
+package e2e
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sync/atomic"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/testcontainers/testcontainers-go"
+	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
+)
+
+var (
+	adminURL  string // the container's default database; used to create one database per test
+	forgeBin  string // the forge binary built from this checkout
+	repoRoot  string
+	dbCounter atomic.Int64
+)
+
+func TestMain(m *testing.M) {
+	os.Exit(run(m))
+}
+
+func run(m *testing.M) int {
+	ctx := context.Background()
+
+	_, file, _, _ := runtime.Caller(0)
+	repoRoot = filepath.Dir(filepath.Dir(file))
+
+	bin, err := os.MkdirTemp("", "forge-e2e-bin")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer func() { _ = os.RemoveAll(bin) }()
+	forgeBin = filepath.Join(bin, "forge")
+	build := exec.Command("go", "build", "-o", forgeBin, "./cmd/forge")
+	build.Dir = repoRoot
+	build.Stdout, build.Stderr = os.Stderr, os.Stderr
+	if err := build.Run(); err != nil {
+		fmt.Fprintln(os.Stderr, "build forge:", err)
+		return 1
+	}
+
+	pg, err := tcpostgres.Run(ctx, "postgres:17-alpine",
+		tcpostgres.WithDatabase("forge"),
+		tcpostgres.WithUsername("forge"),
+		tcpostgres.WithPassword("forge"),
+		tcpostgres.BasicWaitStrategies(),
+	)
+	defer func() {
+		if err := testcontainers.TerminateContainer(pg); err != nil {
+			fmt.Fprintln(os.Stderr, "terminate postgres:", err)
+		}
+	}()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "start postgres (is Docker running?):", err)
+		return 1
+	}
+	adminURL, err = pg.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return m.Run()
+}
+
+// newDB creates an empty database for one test and returns its URL, so tests
+// share a container but not state.
+func newDB(t *testing.T) string {
+	t.Helper()
+	ctx := context.Background()
+	name := fmt.Sprintf("t%d", dbCounter.Add(1))
+	conn, err := pgx.Connect(ctx, adminURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	if _, err := conn.Exec(ctx, "CREATE DATABASE "+name); err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(adminURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Path = "/" + name
+	return u.String()
+}
