@@ -35,6 +35,7 @@ Dependency direction: `mcpserver` → `scaffold` → `templates`, `catalog`, `gi
 go mod tidy                 # first run: resolves and verifies deps, writes go.sum
 make test                   # go test ./... (hermetic: no Docker, network or Postgres)
 make test-e2e               # needs Docker: Postgres store tests and the full create flow through bin/forge
+make lint                   # golangci-lint (.golangci.yml) over both modules; `make fmt` applies gofmt + goimports
 make run                    # stdio server with local provider and in-memory catalog
 make run-http               # Streamable HTTP on :8080/mcp
 make build && claude mcp add --transport stdio forge -- "$PWD/bin/forge" -templates "$PWD/templates" -out "$PWD/out"
@@ -60,6 +61,7 @@ make build && claude mcp add --transport stdio forge -- "$PWD/bin/forge" -templa
 - Interfaces live with their consumer; keep them small.
 - Table-driven tests; core packages are tested without the SDK, Postgres or network (`httptest` for GitHub). Anything needing Docker goes in `e2e/`, whose own `go.mod` keeps testcontainers out of the main module.
 - Log to stderr only: stdout is the MCP stream under stdio.
+- `make lint` must pass. depguard enforces the SDK and Docker boundaries above. A `//nolint` needs a specific linter and a reason.
 
 ## Next steps (in build-plan order)
 

@@ -47,7 +47,7 @@ type projectOut struct {
 // local client (Claude Code, Cursor) does.
 func startStdio(t *testing.T, dbURL, outDir string) *mcp.ClientSession {
 	t.Helper()
-	cmd := exec.Command(forgeBin, "-transport", "stdio",
+	cmd := exec.CommandContext(t.Context(), forgeBin, "-transport", "stdio",
 		"-templates", filepath.Join(repoRoot, "templates"), "-out", outDir)
 	cmd.Env = append(os.Environ(), "DATABASE_URL="+dbURL, "USER=e2e-user")
 	cmd.Stderr = os.Stderr
@@ -57,14 +57,14 @@ func startStdio(t *testing.T, dbURL, outDir string) *mcp.ClientSession {
 // startHTTP runs the forge binary with Streamable HTTP, as deployed in-cluster.
 func startHTTP(t *testing.T, dbURL, outDir string) *mcp.ClientSession {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	l, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	addr := l.Addr().String()
 	_ = l.Close()
 
-	cmd := exec.Command(forgeBin, "-transport", "http", "-addr", addr,
+	cmd := exec.CommandContext(t.Context(), forgeBin, "-transport", "http", "-addr", addr,
 		"-templates", filepath.Join(repoRoot, "templates"), "-out", outDir)
 	cmd.Env = append(os.Environ(), "DATABASE_URL="+dbURL)
 	cmd.Stderr = os.Stderr
@@ -78,7 +78,11 @@ func startHTTP(t *testing.T, dbURL, outDir string) *mcp.ClientSession {
 
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		resp, err := http.Get("http://" + addr + "/healthz")
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/healthz", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
 		if err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {

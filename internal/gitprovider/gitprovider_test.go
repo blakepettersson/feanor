@@ -57,25 +57,25 @@ func fakeGitHub(t *testing.T) (*httptest.Server, *[]string, *map[string]any) {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == "POST" && r.URL.Path == "/orgs/acme/repos":
+		case r.Method == http.MethodPost && r.URL.Path == "/orgs/acme/repos":
 			if body["name"] == "taken" {
 				w.WriteHeader(http.StatusUnprocessableEntity)
 				_, _ = w.Write([]byte(`{"message":"name already exists on this account"}`))
 				return
 			}
 			_, _ = w.Write([]byte(`{"full_name":"acme/demo","html_url":"https://github.example/acme/demo","default_branch":"main"}`))
-		case r.Method == "GET" && r.URL.Path == "/repos/acme/demo/git/ref/heads/main":
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/demo/git/ref/heads/main":
 			_, _ = w.Write([]byte(`{"object":{"sha":"init"}}`))
-		case r.Method == "POST" && r.URL.Path == "/repos/acme/demo/git/blobs":
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/demo/git/blobs":
 			_, _ = w.Write([]byte(`{"sha":"blob"}`))
-		case r.Method == "POST" && r.URL.Path == "/repos/acme/demo/git/trees":
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/demo/git/trees":
 			lastTree = body
 			_, _ = w.Write([]byte(`{"sha":"tree"}`))
-		case r.Method == "POST" && r.URL.Path == "/repos/acme/demo/git/commits":
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/demo/git/commits":
 			_, _ = w.Write([]byte(`{"sha":"commit"}`))
-		case r.Method == "PATCH" && r.URL.Path == "/repos/acme/demo/git/refs/heads/main":
+		case r.Method == http.MethodPatch && r.URL.Path == "/repos/acme/demo/git/refs/heads/main":
 			_, _ = w.Write([]byte(`{}`))
-		case r.Method == "PUT" && r.URL.Path == "/repos/acme/demo/topics":
+		case r.Method == http.MethodPut && r.URL.Path == "/repos/acme/demo/topics":
 			_, _ = w.Write([]byte(`{}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)

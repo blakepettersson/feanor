@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"maps"
 	"path"
 	"sort"
 	"strings"
@@ -53,9 +54,7 @@ func Render(t *Template, inputs map[string]any, funcs template.FuncMap) (*Render
 		return nil, err
 	}
 	data := make(map[string]any, len(resolved)+1)
-	for k, v := range resolved {
-		data[k] = v
-	}
+	maps.Copy(data, resolved)
 	data["_template"] = map[string]any{"name": m.Name, "version": m.Version, "digest": t.Digest}
 
 	r := &renderer{funcs: funcs, data: data}
@@ -92,8 +91,8 @@ func Render(t *Template, inputs map[string]any, funcs template.FuncMap) (*Render
 			return err
 		}
 		outPath := rel
-		if strings.HasSuffix(rel, TemplateSuffix) {
-			outPath = strings.TrimSuffix(rel, TemplateSuffix)
+		if before, ok := strings.CutSuffix(rel, TemplateSuffix); ok {
+			outPath = before
 			content = []byte(r.str(rel, string(content)))
 		}
 		if strings.Contains(outPath, "{{") {

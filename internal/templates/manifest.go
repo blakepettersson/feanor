@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -142,7 +143,7 @@ func (m *Manifest) validate() error {
 			if err != nil {
 				errs = append(errs, fmt.Errorf("input %q: bad default: %w", in.Name, err))
 			} else if s, ok := d.(string); ok && s != "" {
-				if len(in.Enum) > 0 && !contains(in.Enum, s) {
+				if len(in.Enum) > 0 && !slices.Contains(in.Enum, s) {
 					errs = append(errs, fmt.Errorf("input %q: default %q is not one of %s", in.Name, s, strings.Join(in.Enum, ", ")))
 				}
 				if in.re != nil && !in.re.MatchString(s) {
@@ -206,7 +207,7 @@ func (m *Manifest) ResolveInputs(given map[string]any) (map[string]any, error) {
 				problems = append(problems, fmt.Sprintf("%s: %q does not match %s", in.Name, s, in.Pattern))
 				continue
 			}
-			if len(in.Enum) > 0 && (s != "" || in.Required) && !contains(in.Enum, s) {
+			if len(in.Enum) > 0 && (s != "" || in.Required) && !slices.Contains(in.Enum, s) {
 				problems = append(problems, fmt.Sprintf("%s: %q is not one of %s", in.Name, s, strings.Join(in.Enum, ", ")))
 				continue
 			}
@@ -271,13 +272,4 @@ func (in *Input) coerce(v any) (any, error) {
 		}
 		return s, nil
 	}
-}
-
-func contains(xs []string, s string) bool {
-	for _, x := range xs {
-		if x == s {
-			return true
-		}
-	}
-	return false
 }

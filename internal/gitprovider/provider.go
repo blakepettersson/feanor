@@ -50,7 +50,7 @@ func (l Local) CreateRepository(_ context.Context, spec templates.RepoSpec, file
 		if !strings.HasPrefix(dst, dir+string(filepath.Separator)) {
 			return partial, fmt.Errorf("refusing to write outside %s: %s", dir, f.Path)
 		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil { //nolint:gosec // a source checkout, readable like any clone
 			if _, serr := os.Stat(dir); serr == nil {
 				partial = repo
 			}

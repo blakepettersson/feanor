@@ -42,7 +42,7 @@ func run(m *testing.M) int {
 	}
 	defer func() { _ = os.RemoveAll(bin) }()
 	forgeBin = filepath.Join(bin, "forge")
-	build := exec.Command("go", "build", "-o", forgeBin, "./cmd/forge")
+	build := exec.CommandContext(ctx, "go", "build", "-o", forgeBin, "./cmd/forge")
 	build.Dir = repoRoot
 	build.Stdout, build.Stderr = os.Stderr, os.Stderr
 	if err := build.Run(); err != nil {

@@ -48,7 +48,7 @@ func (g GitHub) CreateRepository(ctx context.Context, spec templates.RepoSpec, f
 	}, &repo)
 	// GitHub uses 422 for every validation failure; only a name clash is ErrRepoExists.
 	if status == http.StatusUnprocessableEntity && err != nil && strings.Contains(err.Error(), "name already exists") {
-		return Repository{}, fmt.Errorf("%w: %s (%v)", ErrRepoExists, spec.Name, err)
+		return Repository{}, fmt.Errorf("%w: %s (%w)", ErrRepoExists, spec.Name, err)
 	}
 	// No status, a 5xx, or an unreadable 2xx: GitHub may have created the repo.
 	if err != nil && (status == 0 || status < 300 || status >= 500) {

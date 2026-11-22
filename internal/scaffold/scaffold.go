@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"text/template"
 	"time"
@@ -87,12 +88,7 @@ func (s *Service) allowed(name string) bool {
 	if len(s.Allowed) == 0 {
 		return true
 	}
-	for _, a := range s.Allowed {
-		if a == name {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(s.Allowed, name)
 }
 
 // ListTemplates returns the templates a user may choose from.

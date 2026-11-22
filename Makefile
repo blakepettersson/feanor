@@ -1,4 +1,4 @@
-.PHONY: tidy test test-e2e vet run run-http build docker
+.PHONY: tidy test test-e2e vet lint fmt run run-http build docker
 
 VERSION ?= dev
 
@@ -16,6 +16,15 @@ test-e2e:
 vet:
 	go vet ./...
 	cd e2e && go vet ./...
+
+# Config: .golangci.yml (also found from e2e/, which is a separate module).
+lint:
+	golangci-lint run ./...
+	cd e2e && golangci-lint run ./...
+
+fmt:
+	golangci-lint fmt ./...
+	cd e2e && golangci-lint fmt ./...
 
 run:
 	go run ./cmd/forge -transport stdio
