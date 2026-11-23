@@ -24,10 +24,26 @@ type File struct {
 
 // RepoSpec is the rendered repository settings.
 type RepoSpec struct {
-	Name        string   `json:"name"`
-	Description string   `json:"description,omitempty"`
-	Private     bool     `json:"private"`
-	Topics      []string `json:"topics,omitempty"`
+	Name        string       `json:"name"`
+	Description string       `json:"description,omitempty"`
+	Private     bool         `json:"private"`
+	Topics      []string     `json:"topics,omitempty"`
+	Teams       []TeamAccess `json:"teams,omitempty"`
+}
+
+// TeamAccess is a GitHub team and the role it gets on the new repository.
+type TeamAccess struct {
+	Name       string `json:"name"`
+	Permission string `json:"permission"`
+}
+
+// TeamList names teams and their roles for messages, e.g. "payments:maintain, sre:push".
+func TeamList(teams []TeamAccess) string {
+	names := make([]string, 0, len(teams))
+	for _, t := range teams {
+		names = append(names, t.Name+":"+t.Permission)
+	}
+	return strings.Join(names, ", ")
 }
 
 // Rendered is the full output of rendering a template.
@@ -58,6 +74,10 @@ func Render(t *Template, inputs map[string]any, funcs template.FuncMap) (*Render
 	return renderResolved(t, resolved, funcs)
 }
 
+// teamSlugRe is the form of a GitHub team slug: GitHub derives it from the
+// team name, lowercased, with other characters turned into dashes.
+var teamSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,99}$`)
+
 // repoNameRe is GitHub's rule for repository names.
 var repoNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
 
@@ -82,6 +102,20 @@ func renderResolved(t *Template, resolved map[string]any, funcs template.FuncMap
 	out.Repo.Name = strings.TrimSpace(out.Repo.Name)
 	if r.err == nil && !repoNameRe.MatchString(out.Repo.Name) {
 		r.fail(fmt.Errorf("repo.name renders to %q, which is not a valid repository name (letters, digits, . _ -; at most 100)", out.Repo.Name))
+	}
+	for i, team := range m.Repo.Teams {
+		name := strings.TrimSpace(r.str(fmt.Sprintf("repo.teams[%d].name", i), team.Name))
+		switch {
+		case r.err != nil:
+		case name == "":
+			continue // e.g. an optional owner input left empty
+		case !teamSlugRe.MatchString(name):
+			r.fail(fmt.Errorf("repo.teams[%d].name renders to %q, which is not a GitHub team slug (lowercase letters, digits, - and _)", i, name))
+		case slices.ContainsFunc(out.Repo.Teams, func(t TeamAccess) bool { return t.Name == name }):
+			r.fail(fmt.Errorf("repo.teams[%d].name renders to %q, which is listed twice", i, name))
+		default:
+			out.Repo.Teams = append(out.Repo.Teams, TeamAccess{Name: name, Permission: team.Permission})
+		}
 	}
 
 	seen := map[string]bool{}
@@ -257,6 +291,9 @@ func Check(t *Template, funcs template.FuncMap) error {
 	for i, topic := range m.Repo.Topics {
 		exec(fmt.Sprintf("repo.topics[%d]", i), topic)
 	}
+	for i, team := range m.Repo.Teams {
+		exec(fmt.Sprintf("repo.teams[%d].name", i), team.Name)
+	}
 	included := map[string]bool{}
 	for _, p := range slices.Sorted(maps.Keys(m.Conditions)) {
 		included[p] = strings.TrimSpace(exec("condition "+p, m.Conditions[p])) == "true"
@@ -294,7 +331,7 @@ func Check(t *Template, funcs template.FuncMap) error {
 		errs = append(errs, err)
 	}
 	// Render once in full for the checks on its results: condition values,
-	// reserved, duplicate and .git paths, the repo name.
+	// reserved, duplicate and .git paths, the repo name and team slugs.
 	if len(errs) == 0 && samples != nil {
 		if _, err := renderResolved(t, samples, funcs); err != nil {
 			errs = append(errs, err)

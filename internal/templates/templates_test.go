@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -800,5 +801,79 @@ func TestPreRenameManifestsAreReported(t *testing.T) {
 	}
 	if _, err := LoadDir(dir); err != nil {
 		t.Errorf("feanor.json beside a stray forge.yaml: %v", err)
+	}
+}
+
+func TestRepoTeams(t *testing.T) {
+	manifest := func(teams string) fstest.MapFS {
+		return fstest.MapFS{
+			"feanor.yaml": {Data: []byte("name: svc\nversion: 1.0.0\ninputs:\n  - {name: owner, example: payments}\n  - {name: reviewers}\nrepo:\n  name: x\n  teams: " + teams + "\n")},
+			"files/a.txt": {Data: []byte("a")},
+		}
+	}
+	for _, tc := range []struct {
+		name, teams string
+		inputs      map[string]any
+		want        []TeamAccess
+		wantErr     string
+	}{
+		{"from inputs", `[{name: "{{ .owner }}", permission: maintain}, {name: sre, permission: pull}]`,
+			map[string]any{"owner": "payments"},
+			[]TeamAccess{{"payments", "maintain"}, {"sre", "pull"}}, ""},
+		{"empty name dropped", `[{name: "{{ .reviewers }}", permission: push}, {name: sre, permission: pull}]`,
+			map[string]any{}, []TeamAccess{{"sre", "pull"}}, ""},
+		{"not a slug", `[{name: "{{ .owner }}", permission: push}]`,
+			map[string]any{"owner": "Payments Team"}, nil, "not a GitHub team slug"},
+		{"listed twice", `[{name: "{{ .owner }}", permission: push}, {name: payments, permission: admin}]`,
+			map[string]any{"owner": "payments"}, nil, "listed twice"},
+	} {
+		tpl, err := Load(manifest(tc.teams))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		r, err := Render(tpl, tc.inputs, nil)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("%s: want error %q, got %v", tc.name, tc.wantErr, err)
+			}
+			continue
+		}
+		if err != nil || !slices.Equal(r.Repo.Teams, tc.want) {
+			t.Errorf("%s: teams = %v, %v; want %v", tc.name, r.Repo.Teams, err, tc.want)
+		}
+	}
+	// A bad permission fails at load, naming the allowed roles.
+	if _, err := Load(manifest(`[{name: sre, permission: write}]`)); err == nil || !strings.Contains(err.Error(), "pull, triage, push, maintain, admin") {
+		t.Errorf("bad permission: %v", err)
+	}
+	// templates validate (Check) catches a team that renders to a bad slug.
+	tpl, err := Load(fstest.MapFS{
+		"feanor.yaml": {Data: []byte("name: svc\nversion: 1.0.0\ninputs:\n  - {name: owner, required: true, example: payments}\nrepo:\n  name: x\n  teams: [{name: \"{{ .owner }} team\", permission: push}]\n")},
+		"files/a.txt": {Data: []byte("a")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Check(tpl, nil); err == nil || !strings.Contains(err.Error(), "not a GitHub team slug") {
+		t.Errorf("Check: %v", err)
+	}
+}
+
+func TestTeamList(t *testing.T) {
+	tests := []struct {
+		name  string
+		teams []TeamAccess
+		want  string
+	}{
+		{"none", nil, ""},
+		{"one", []TeamAccess{{Name: "payments", Permission: "maintain"}}, "payments:maintain"},
+		{"several keep order", []TeamAccess{{Name: "sre", Permission: "push"}, {Name: "payments", Permission: "admin"}}, "sre:push, payments:admin"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := TeamList(tt.teams); got != tt.want {
+				t.Errorf("TeamList = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

@@ -15,10 +15,17 @@ import (
 // ErrRepoExists is returned when the target repository already exists.
 var ErrRepoExists = errors.New("repository already exists")
 
+// ErrTeamNotFound is returned, before anything is created, when a team the
+// template gives access to doesn't exist.
+var ErrTeamNotFound = errors.New("no such GitHub team")
+
 // Repository is a created repository.
 type Repository struct {
 	FullName string `json:"full_name"`
 	URL      string `json:"url"`
+	// Warnings are parts of the spec that weren't applied, for the agent
+	// to pass on (teams for a repository in a user account, say).
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // Provider creates a repository and pushes the initial commit.
@@ -57,6 +64,9 @@ func (l Local) CreateRepository(_ context.Context, spec templates.RepoSpec, file
 	}
 	// From here on dir exists, so errors return repo to report a half-written project.
 	repo := Repository{FullName: spec.Name, URL: "file://" + filepath.ToSlash(dir)}
+	if len(spec.Teams) > 0 {
+		repo.Warnings = append(repo.Warnings, "team access ("+templates.TeamList(spec.Teams)+") is not applied by the local provider; it only writes files")
+	}
 	project, err := root.OpenRoot(spec.Name)
 	if err != nil {
 		return repo, err

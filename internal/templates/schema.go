@@ -56,6 +56,12 @@ func ManifestSchema() ([]byte, error) {
 	s.Properties["version"].Pattern = semverPattern
 	// The loader trims repo.name before requiring it.
 	s.Properties["repo"].Properties["name"].Pattern = `\S`
+	team := s.Properties["repo"].Properties["teams"].Items
+	team.Properties["name"].Pattern = `\S`
+	team.Properties["permission"].Enum = make([]any, 0, len(teamPermissions))
+	for _, perm := range teamPermissions {
+		team.Properties["permission"].Enum = append(team.Properties["permission"].Enum, perm)
+	}
 	in.Properties["name"].Pattern = identRe.String()
 	// "" and null both mean string, as in validate().
 	in.Properties["type"].Enum = []any{string(TypeString), string(TypeInt), string(TypeBool), "", nil}

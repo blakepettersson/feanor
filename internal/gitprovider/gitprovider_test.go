@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -42,9 +43,26 @@ func TestLocal(t *testing.T) {
 // fakeGitHub records calls and answers the minimum the provider needs.
 func fakeGitHub(t *testing.T) (*httptest.Server, *[]string, *map[string]any) {
 	t.Helper()
+	f := fakeGitHubWithGrants(t)
+	return f.srv, f.calls, f.tree
+}
+
+// fakeGH is a fake GitHub API and what it recorded.
+type fakeGH struct {
+	srv    *httptest.Server
+	calls  *[]string
+	tree   *map[string]any
+	grants map[string]string // team slug -> granted permission
+}
+
+// fakeGitHubWithGrants also knows the teams payments and sre in org acme,
+// and records each team's granted permission (a grant to sre fails).
+func fakeGitHubWithGrants(t *testing.T) fakeGH {
+	t.Helper()
 	var mu sync.Mutex
 	calls := []string{}
 	var lastTree map[string]any
+	grants := map[string]string{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -77,12 +95,20 @@ func fakeGitHub(t *testing.T) (*httptest.Server, *[]string, *map[string]any) {
 			_, _ = w.Write([]byte(`{}`))
 		case r.Method == http.MethodPut && r.URL.Path == "/repos/acme/demo/topics":
 			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodGet && (r.URL.Path == "/orgs/acme/teams/payments" || r.URL.Path == "/orgs/acme/teams/sre"):
+			_, _ = w.Write([]byte(`{"slug":"x"}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/orgs/acme/teams/payments/repos/acme/demo":
+			grants["payments"], _ = body["permission"].(string)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPut && r.URL.Path == "/orgs/acme/teams/sre/repos/acme/demo":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"Must have admin rights to Repository."}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	t.Cleanup(srv.Close)
-	return srv, &calls, &lastTree
+	return fakeGH{srv: srv, calls: &calls, tree: &lastTree, grants: grants}
 }
 
 func TestGitHubCreate(t *testing.T) {
@@ -164,5 +190,90 @@ func TestLocalStaysInsideRoot(t *testing.T) {
 	entries, err := os.ReadDir(outside)
 	if err != nil || len(entries) != 0 {
 		t.Errorf("wrote outside the root: %v %v", entries, err)
+	}
+}
+
+func TestGitHubTeams(t *testing.T) {
+	spec := func(teams ...templates.TeamAccess) templates.RepoSpec {
+		return templates.RepoSpec{Name: "demo", Private: true, Teams: teams}
+	}
+	t.Run("granted after the files are in", func(t *testing.T) {
+		f := fakeGitHubWithGrants(t)
+		srv, calls, grants := f.srv, f.calls, f.grants
+		g := GitHub{BaseURL: srv.URL, Token: "tok", Org: "acme", Client: srv.Client()}
+		if _, err := g.CreateRepository(t.Context(), spec(templates.TeamAccess{Name: "payments", Permission: "maintain"}), testFiles); err != nil {
+			t.Fatalf("create: %v (calls %v)", err, *calls)
+		}
+		if grants["payments"] != "maintain" {
+			t.Errorf("grants = %v", grants)
+		}
+		grant := slices.Index(*calls, "PUT /orgs/acme/teams/payments/repos/acme/demo")
+		branch := slices.Index(*calls, "PATCH /repos/acme/demo/git/refs/heads/main")
+		if grant < branch {
+			t.Errorf("granted before the files were committed: %v", *calls)
+		}
+	})
+	t.Run("unknown team: nothing created", func(t *testing.T) {
+		f := fakeGitHubWithGrants(t)
+		srv, calls := f.srv, f.calls
+		g := GitHub{BaseURL: srv.URL, Token: "tok", Org: "acme", Client: srv.Client()}
+		_, err := g.CreateRepository(t.Context(), spec(templates.TeamAccess{Name: "payments", Permission: "push"}, templates.TeamAccess{Name: "paymnets", Permission: "push"}), testFiles)
+		if !errors.Is(err, ErrTeamNotFound) || !strings.Contains(err.Error(), `"paymnets"`) {
+			t.Fatalf("want ErrTeamNotFound naming paymnets, got %v", err)
+		}
+		if slices.Contains(*calls, "POST /orgs/acme/repos") {
+			t.Errorf("created a repo despite an unknown team: %v", *calls)
+		}
+	})
+	t.Run("no org: created without teams, with a warning", func(t *testing.T) {
+		gh := fakeGitHubWithGrants(t)
+		var userCalls []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			userCalls = append(userCalls, r.Method+" "+r.URL.Path)
+			// A user account: repos are created under /user/repos.
+			if r.URL.Path == "/user/repos" {
+				r.URL.Path = "/orgs/acme/repos"
+			}
+			gh.srv.Config.Handler.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		g := GitHub{BaseURL: srv.URL, Token: "tok", Client: srv.Client()}
+		repo, err := g.CreateRepository(t.Context(), spec(templates.TeamAccess{Name: "payments", Permission: "maintain"}), testFiles)
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if len(repo.Warnings) != 1 || !strings.Contains(repo.Warnings[0], "payments:maintain") || !strings.Contains(repo.Warnings[0], "user account") {
+			t.Errorf("warnings = %v", repo.Warnings)
+		}
+		for _, c := range userCalls {
+			if strings.Contains(c, "/teams/") {
+				t.Errorf("a team call without an org: %s", c)
+			}
+		}
+	})
+	t.Run("a failed grant leaves an unfinished repo", func(t *testing.T) {
+		srv := fakeGitHubWithGrants(t).srv
+		g := GitHub{BaseURL: srv.URL, Token: "tok", Org: "acme", Client: srv.Client()}
+		repo, err := g.CreateRepository(t.Context(), spec(templates.TeamAccess{Name: "sre", Permission: "admin"}), testFiles)
+		if err == nil || repo.URL == "" || !strings.Contains(err.Error(), "admin rights") {
+			t.Errorf("repo %+v, err %v: want the repo reported with the grant's error", repo, err)
+		}
+	})
+}
+
+// The local provider writes files only; it says so instead of pretending to
+// have given teams access.
+func TestLocalWarnsAboutTeams(t *testing.T) {
+	repo, err := Local{Root: t.TempDir()}.CreateRepository(t.Context(),
+		templates.RepoSpec{Name: "demo", Teams: []templates.TeamAccess{{Name: "payments", Permission: "push"}}}, testFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repo.Warnings) != 1 || !strings.Contains(repo.Warnings[0], "payments:push") {
+		t.Errorf("warnings = %v", repo.Warnings)
+	}
+	repo, err = Local{Root: t.TempDir()}.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles)
+	if err != nil || len(repo.Warnings) != 0 {
+		t.Errorf("no teams: warnings %v, %v", repo.Warnings, err)
 	}
 }

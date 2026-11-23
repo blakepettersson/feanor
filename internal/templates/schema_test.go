@@ -51,6 +51,10 @@ func TestSchemaAgreesWithLoader(t *testing.T) {
 	}{
 		{"bundled go-service", string(goService), true},
 		{"minimal", head, true},
+		{"teams", "name: svc\nversion: 1.0.0\nrepo: {name: x, teams: [{name: \"{{ .owner }}\", permission: maintain}, {name: sre, permission: pull}]}\n", true},
+		{"team with an unknown permission", "name: svc\nversion: 1.0.0\nrepo: {name: x, teams: [{name: sre, permission: write}]}\n", false},
+		{"team without a permission", "name: svc\nversion: 1.0.0\nrepo: {name: x, teams: [{name: sre}]}\n", false},
+		{"team with an empty name", "name: svc\nversion: 1.0.0\nrepo: {name: x, teams: [{name: \" \", permission: pull}]}\n", false},
 		{"v-prefixed version", "name: svc\nversion: v1.2.3\nrepo: {name: x}\n", true},
 		{"shorthand version", "name: svc\nversion: \"1\"\nrepo: {name: x}\n", true},
 		{"pre-release and build", "name: svc\nversion: 2.0.0-rc.1+build.5\nrepo: {name: x}\n", true},

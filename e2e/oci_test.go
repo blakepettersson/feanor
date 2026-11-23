@@ -36,7 +36,7 @@ func TestOCITemplatePackageFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("templates push: %v\n%s", err, out)
 	}
-	// "pushed go-service@0.2.0  sha256:<content>\n<repo>:0.1@sha256:<manifest>"
+	// "pushed go-service@0.3.0  sha256:<content>\n<repo>:0.1@sha256:<manifest>"
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	fields := strings.Fields(lines[0])
 	if len(lines) != 2 || len(fields) != 3 || !strings.HasPrefix(lines[1], host+"/feanor/go-service:0.1@sha256:") {
