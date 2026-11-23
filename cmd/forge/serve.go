@@ -23,17 +23,23 @@ import (
 	"github.com/blakepettersson/forge/internal/principal"
 	"github.com/blakepettersson/forge/internal/scaffold"
 	"github.com/blakepettersson/forge/internal/templates"
+	"github.com/blakepettersson/forge/internal/templates/oci"
 )
 
 type serveOptions struct {
 	transport    string
 	addr         string
 	templatesDir string
-	allowed      []string
-	provider     string
-	outDir       string
-	githubOrg    string
-	githubAPI    string
+	// templatesSet is whether --templates was given, since it has a default.
+	templatesSet    bool
+	templateRefs    []string
+	allowUnsigned   bool
+	resolveInterval time.Duration
+	allowed         []string
+	provider        string
+	outDir          string
+	githubOrg       string
+	githubAPI       string
 }
 
 func newServeCmd() *cobra.Command {
@@ -43,10 +49,15 @@ func newServeCmd() *cobra.Command {
 		Short: "Run the MCP server",
 		Long: `Run the MCP server over stdio (for a local MCP client) or Streamable HTTP at /mcp.
 
+Templates come from a directory (--templates) or from OCI template packages
+(--template-ref, with registry credentials from the Docker config, as written
+by "docker login" or "oras login").
+
 DATABASE_URL selects the Postgres catalog; unset, the catalog is in memory.
 GITHUB_TOKEN is the token for --provider github.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			o.templatesSet = cmd.Flags().Changed("templates")
 			if err := o.validate(); err != nil {
 				return err
 			}
@@ -57,6 +68,9 @@ GITHUB_TOKEN is the token for --provider github.`,
 	f.StringVar(&o.transport, "transport", "stdio", "stdio or http")
 	f.StringVar(&o.addr, "addr", "127.0.0.1:8080", "listen address for --transport http (use :8080 to listen on all interfaces, e.g. in a container)")
 	f.StringVar(&o.templatesDir, "templates", "./templates", "directory of templates (one per subdirectory)")
+	f.StringArrayVar(&o.templateRefs, "template-ref", nil, "OCI template package to serve instead of --templates, e.g. ghcr.io/acme/templates/go-service:1.0 (repeat for more; pin with @sha256:…)")
+	f.BoolVar(&o.allowUnsigned, "allow-unsigned", false, "load --template-ref packages without signature verification (required until verification lands)")
+	f.DurationVar(&o.resolveInterval, "template-resolve-interval", oci.DefaultResolveInterval, "how often --template-ref tags are re-resolved")
 	f.StringSliceVar(&o.allowed, "allow", nil, "template allow-list, comma-separated or repeated (empty allows all)")
 	f.StringVar(&o.provider, "provider", "local", "local or github")
 	f.StringVar(&o.outDir, "out", "./out", "output directory for --provider local")
@@ -67,6 +81,15 @@ GITHUB_TOKEN is the token for --provider github.`,
 
 // validate checks flags before anything connects, so a typo fails fast.
 func (o *serveOptions) validate() error {
+	if len(o.templateRefs) > 0 && o.templatesSet {
+		return errors.New("use --templates or --template-ref, not both")
+	}
+	if len(o.templateRefs) > 0 && !o.allowUnsigned {
+		return errors.New("--template-ref packages can't be signature-verified yet; pass --allow-unsigned to load them anyway")
+	}
+	if len(o.templateRefs) > 0 && o.resolveInterval <= 0 {
+		return fmt.Errorf("--template-resolve-interval %s must be positive", o.resolveInterval)
+	}
 	switch o.transport {
 	case "stdio", "http":
 	default:
@@ -127,8 +150,20 @@ func (o *serveOptions) run(ctx context.Context) error {
 		log.Info("provider: local", "out", o.outDir)
 	}
 
+	var src templates.Source = templates.DirSource{Root: o.templatesDir}
+	if len(o.templateRefs) > 0 {
+		s, err := oci.New(oci.Options{Refs: o.templateRefs, AllowUnsigned: o.allowUnsigned, ResolveInterval: o.resolveInterval})
+		if err != nil {
+			return err
+		}
+		src = s
+		log.Warn("templates: OCI packages, unsigned (signature verification is not implemented yet)", "refs", len(o.templateRefs))
+	} else {
+		log.Info("templates: directory", "dir", o.templatesDir)
+	}
+
 	svc := &scaffold.Service{
-		Templates: templates.DirSource{Root: o.templatesDir},
+		Templates: src,
 		Catalog:   store,
 		Provider:  gp,
 		// Hermetic: no time, randomness or env lookups, so renders are

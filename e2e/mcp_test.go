@@ -40,6 +40,7 @@ type projectOut struct {
 	RepoURL         string         `json:"repo_url"`
 	TemplateName    string         `json:"template_name"`
 	TemplateVersion string         `json:"template_version"`
+	TemplateDigest  string         `json:"template_digest"`
 	Inputs          map[string]any `json:"inputs"`
 	CreatedBy       string         `json:"created_by"`
 }
@@ -48,8 +49,15 @@ type projectOut struct {
 // local client (Claude Code, Cursor) does.
 func startStdio(t *testing.T, dbURL, outDir string) *mcp.ClientSession {
 	t.Helper()
-	cmd := exec.CommandContext(t.Context(), forgeBin, "serve", "--transport", "stdio",
-		"--templates", filepath.Join(repoRoot, "templates"), "--out", outDir)
+	return startStdioWith(t, dbURL, outDir, "--templates", filepath.Join(repoRoot, "templates"))
+}
+
+// startStdioWith runs the forge binary over stdio with the given template
+// source flags and environment additions.
+func startStdioWith(t *testing.T, dbURL, outDir string, sourceArgs ...string) *mcp.ClientSession {
+	t.Helper()
+	args := append([]string{"serve", "--transport", "stdio", "--out", outDir}, sourceArgs...)
+	cmd := exec.CommandContext(t.Context(), forgeBin, args...)
 	cmd.Env = append(os.Environ(), "DATABASE_URL="+dbURL, "USER=e2e-user")
 	cmd.Stderr = os.Stderr
 	return connect(t, &mcp.CommandTransport{Command: cmd})

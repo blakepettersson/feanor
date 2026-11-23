@@ -47,8 +47,8 @@ var ErrTemplateNotFound = errors.New("template not found")
 // from a version ref: semver versions can't contain a colon.
 const DigestPrefix = "sha256:"
 
-// Source lists and fetches templates. DirSource is the MVP implementation;
-// an OCI source (oras-go, cosign verification) is the next one.
+// Source lists and fetches templates: DirSource from a directory, oci.Source
+// from OCI registries.
 type Source interface {
 	List(ctx context.Context) ([]*Template, error)
 	// Get resolves "name" (latest, preferring stable releases), "name@version", or "name@sha256:…",
@@ -167,19 +167,7 @@ func (s DirSource) load() ([]*Template, []error, error) {
 		}
 		out = append(out, t)
 	}
-	// Name ascending, then stable before pre-release, then newest first, so
-	// Get("name") finds the latest release. Stable: ties keep directory order.
-	sort.SliceStable(out, func(i, j int) bool {
-		a, b := out[i].Manifest, out[j].Manifest
-		if a.Name != b.Name {
-			return a.Name < b.Name
-		}
-		va, vb := semverOf(a.Version), semverOf(b.Version)
-		if pa, pb := semver.Prerelease(va) != "", semver.Prerelease(vb) != ""; pa != pb {
-			return pb
-		}
-		return semver.Compare(va, vb) > 0
-	})
+	Sort(out)
 	return out, errs, nil
 }
 
@@ -225,6 +213,23 @@ func LoadDir(dir string) (*Template, error) {
 	return Load(snap)
 }
 
+// Sort orders templates the way Find expects: name ascending, then stable
+// before pre-release, then newest first, so a bare name finds the latest
+// release. Stable: ties keep their order.
+func Sort(ts []*Template) {
+	sort.SliceStable(ts, func(i, j int) bool {
+		a, b := ts[i].Manifest, ts[j].Manifest
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		va, vb := semverOf(a.Version), semverOf(b.Version)
+		if pa, pb := semver.Prerelease(va) != "", semver.Prerelease(vb) != ""; pa != pb {
+			return pb
+		}
+		return semver.Compare(va, vb) > 0
+	})
+}
+
 // matches reports whether t is what the part of a ref after "@" names: a
 // digest must be exact, a version is compared as semver ("v1.0.0" = "1.0.0").
 func (t *Template) matches(v string) bool {
@@ -234,14 +239,12 @@ func (t *Template) matches(v string) bool {
 	return semver.Compare(semverOf(t.Manifest.Version), semverOf(v)) == 0
 }
 
-func (s DirSource) Get(ctx context.Context, ref string) (*Template, error) {
+// Find resolves ref, as Source.Get documents it, among ts, which must be in
+// Sort order. loadErrs are the templates the source failed to load.
+func Find(ts []*Template, ref string, loadErrs []error) (*Template, error) {
 	name, version, _ := strings.Cut(ref, "@")
-	all, loadErrs, err := s.load()
-	if err != nil {
-		return nil, err
-	}
 	var available []string
-	for _, t := range all {
+	for _, t := range ts {
 		if t.Manifest.Name != name {
 			continue
 		}
@@ -265,4 +268,12 @@ func (s DirSource) Get(ctx context.Context, ref string) (*Template, error) {
 		msg += "; templates that failed to load: " + errors.Join(loadErrs...).Error()
 	}
 	return nil, fmt.Errorf("%w: %s", ErrTemplateNotFound, strings.ReplaceAll(msg, "\n", "; "))
+}
+
+func (s DirSource) Get(ctx context.Context, ref string) (*Template, error) {
+	all, loadErrs, err := s.load()
+	if err != nil {
+		return nil, err
+	}
+	return Find(all, ref, loadErrs)
 }

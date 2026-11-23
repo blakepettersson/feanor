@@ -12,15 +12,16 @@ import (
 
 	"github.com/blakepettersson/forge/internal/gitprovider"
 	"github.com/blakepettersson/forge/internal/templates"
+	"github.com/blakepettersson/forge/internal/templates/oci"
 )
 
 func newTemplatesCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "templates",
-		Short: "Validate and render project templates locally",
+		Short: "Validate, render and publish project templates",
 		Long:  "Tools for template authors. See docs/templates.md.",
 	}
-	cmd.AddCommand(newTemplatesValidateCmd(), newTemplatesRenderCmd(), newTemplatesSchemaCmd())
+	cmd.AddCommand(newTemplatesValidateCmd(), newTemplatesRenderCmd(), newTemplatesSchemaCmd(), newTemplatesPushCmd())
 	return cmd
 }
 
@@ -207,4 +208,43 @@ and files. With --out, also write the project to <out>/<repo name>, the way
 	cmd.Flags().StringArrayVar(&sets, "set", nil, "input value as key=value (repeatable)")
 	cmd.Flags().StringVar(&outDir, "out", "", "also write the project to <out>/<repo name>")
 	return cmd
+}
+
+func newTemplatesPushCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "push DIR REF",
+		Short: "Validate a template and publish it as an OCI template package",
+		Long: `Validate the template in DIR as "forge templates validate" does, then push it
+to REF (registry/path/name[:tag]) as an OCI template package. The tag defaults
+to the template's version, and the last path segment of REF must be the
+template's name. Prints the pinned reference, ready for "forge serve
+--template-ref".
+
+Registry credentials come from the Docker config ("docker login" or
+"oras login"). Registries on localhost are reached over plain HTTP.
+
+The package is not signed; sign it with cosign separately.`,
+		Example: `  forge templates push templates/go-service ghcr.io/acme/forge-templates/go-service
+  forge templates push templates/go-service localhost:5000/templates/go-service:0.1`,
+		Args: cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			t, err := templates.LoadDir(args[0])
+			if err != nil {
+				return err
+			}
+			if err := templates.Check(t, sprig.HermeticTxtFuncMap()); err != nil {
+				return fmt.Errorf("%s does not validate:\n%w", args[0], err)
+			}
+			open, err := oci.Remote()
+			if err != nil {
+				return err
+			}
+			pushed, err := oci.PushRef(cmd.Context(), t, args[1], open)
+			if err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "pushed %s  %s\n%s\n", t.Ref(), t.Digest, pushed.Ref)
+			return nil
+		},
+	}
 }

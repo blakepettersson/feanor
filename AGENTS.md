@@ -14,8 +14,9 @@ The developer starting a project. Success = from "I need a new service" to a wor
 ## Layout
 
 ```
-cmd/forge/                 cobra CLI: `serve` (flags, wiring, stdio or Streamable HTTP), `templates validate|render`, `version`
+cmd/forge/                 cobra CLI: `serve` (flags, wiring, stdio or Streamable HTTP), `templates validate|render|schema|push`, `version`
 internal/templates/        manifest parsing (YAML), input validation, deterministic rendering, Check, template sources
+internal/templates/oci/    OCI template packages: Source (resolve, pull, unpack with limits, cache by digest), Push
 internal/scaffold/         the use case: ListTemplates, Preview, Create
 internal/catalog/          Project, Store interface, MemoryStore, audit events
 internal/catalog/postgres/ Postgres Store (pgx); goose migrations in migrations/, embedded and applied on start
@@ -50,7 +51,7 @@ make build && claude mcp add --transport stdio forge -- "$PWD/bin/forge" serve -
 - Every generated project gets `.forge/answers.json` (template, version, digest, inputs). It powers upgrades and rediscovery.
 - **Storage**: Postgres (CloudNativePG in-cluster). `DATABASE_URL` unset → in-memory store for local dev.
 - **Migrations**: goose v3, SQL files in `internal/catalog/postgres/migrations/` (`NNNNN_name.sql`), applied by every replica on start under a Postgres advisory lock. Forward-only: no `-- +goose Down`, and never edit an applied migration; add a new one. `TestMigrationFiles` enforces the naming and Up-only rules.
-- **OCI for anything authored** (templates, later policies/prompts). `templates.Source` is the seam; `DirSource` is the MVP, an OCI source is next. In-cluster, a `Package` custom resource (a reference, optionally pinned by digest, promoted by GitOps) installs each package. The server watches them, resolves each reference to a digest once, and verifies and pulls that same digest itself; templates are not mounted as image volumes, because a pod's volumes are fixed at start and one failed pull blocks the pod.
+- **OCI for anything authored** (templates, later policies/prompts). `templates.Source` is the seam: `DirSource` reads a directory, `oci.Source` pulls packages (signature verification and the `Package` resource are next). In-cluster, a `Package` custom resource (a reference, optionally pinned by digest, promoted by GitOps) installs each package. The server watches them, resolves each reference to a digest once, and verifies and pulls that same digest itself; templates are not mounted as image volumes, because a pod's volumes are fixed at start and one failed pull blocks the pod.
 - **Template identity**: `Template.Digest` is the content digest and stays the same whatever source served the files. A package's manifest digest (what cosign signs) is recorded beside it, never in its place. A package's manifest `name` must match its `Package` name.
 - **No authn/authz in the MVP.** All identity goes through `principal.Resolver`; tools never read credentials. The HTTP endpoint must not be exposed publicly; it listens on loopback by default and rejects cross-origin browser requests. Repos are created with one configured token (personal locally, bot in-cluster).
 - **Out of scope for v1**: operational actions (restart, scale, provision DBs), approvals, policy engine, scorecards.
@@ -151,7 +152,7 @@ When a task produced a diff, ask the user once, briefly, whether to run a code r
 
 ## Next steps (in build-plan order)
 
-1. **OCI template source** (design doc: "Template packages in the server"): first the interface changes (manifest digest beside the content digest, `Get` by digest, manifest name checked against the package). Then a `templates.Source` backed by oras-go that watches `Package` resources, resolves tags to digests once (re-resolving on an interval), pulls that same digest into a cache keyed by digest, unpacks with size and path limits, and verifies cosign signatures against signer identities from server config, never from the `Package`. One replica, holding a lease, writes `Package` status.
+1. **OCI template source** (design doc: "Template packages in the server"): `oci.Source` already resolves `--template-ref` tags to digests, pulls by digest into a cache, unpacks with limits and checks the package name. Still to do: record the manifest digest beside the content digest; verify cosign signatures against signer identities from server config, never from the `Package`; and watch `Package` resources instead of flags, with one replica, holding a lease, writing `Package` status.
 2. **GitHub polish**: branch protection, team permissions from the `owner` input, a GitHub App token source.
 3. **Discovery**: a GitHub/GitLab connector that imports existing repos (read `.forge/answers.json` when present), the claims model (source, observed_at, confidence), `search`, richer `get_context_for`.
 4. **Drift and upgrades**: `propose_upgrade` (re-render old and new versions with stored inputs, open the diff as a PR).

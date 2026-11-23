@@ -76,6 +76,7 @@ forge serve [flags]                     # run the MCP server
 forge templates validate [DIR...]       # check templates (see docs/templates.md)
 forge templates render DIR --set k=v    # render one with inputs
 forge templates schema                  # JSON Schema for forge.yaml (editor completion)
+forge templates push DIR REF            # publish one as an OCI template package
 forge version
 ```
 
@@ -86,13 +87,16 @@ forge version
 | `--transport` | `stdio` | `stdio` or `http` (Streamable HTTP at `/mcp`) |
 | `--addr` | `127.0.0.1:8080` | listen address for `http`; `:8080` listens on all interfaces (as in the container image) |
 | `--templates` | `./templates` | template directory |
+| `--template-ref` | | OCI template package to serve instead of `--templates` (repeatable), e.g. `ghcr.io/acme/templates/go-service:1.0`; pin with `@sha256:…` |
+| `--allow-unsigned` | `false` | required with `--template-ref` until signature verification lands |
+| `--template-resolve-interval` | `5m` | how often `--template-ref` tags are re-resolved to digests |
 | `--allow` | | template allow-list, comma-separated or repeated |
 | `--provider` | `local` | `local` (writes to `--out`) or `github` |
 | `--out` | `./out` | output directory for `local` |
 | `--github-org` | | org for `github`; empty uses the token's user |
 | `--github-api` | `https://api.github.com` | set for GitHub Enterprise; must be `https` (`http` only for localhost) |
 
-Environment: `DATABASE_URL` (Postgres catalog; unset keeps it in memory) and `GITHUB_TOKEN` (for `--provider github`).
+Environment: `DATABASE_URL` (Postgres catalog; unset keeps it in memory), `GITHUB_TOKEN` (for `--provider github`) and `DOCKER_CONFIG` (where registry credentials for `--template-ref` are read; default `~/.docker`).
 
 ## Development
 

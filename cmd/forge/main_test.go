@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // These cases never reach a running server: they stop at flag parsing or
@@ -228,6 +229,43 @@ func TestTemplatesRender(t *testing.T) {
 	} {
 		if _, err := run(t, append([]string{"templates", "render", tpl}, tc.args...)...); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%v: error %v, want %q", tc.args, err, tc.want)
+		}
+	}
+}
+
+func TestTemplateRefFlags(t *testing.T) {
+	ref := []string{"ghcr.io/acme/templates/svc:1"}
+	for _, tc := range []struct {
+		name string
+		o    serveOptions
+		want string // "" = valid
+	}{
+		{"refs need --allow-unsigned", serveOptions{templateRefs: ref, resolveInterval: time.Minute}, "--allow-unsigned"},
+		{"refs with --allow-unsigned", serveOptions{templateRefs: ref, allowUnsigned: true, resolveInterval: time.Minute}, ""},
+		{"not both sources", serveOptions{templateRefs: ref, allowUnsigned: true, resolveInterval: time.Minute, templatesSet: true}, "not both"},
+		{"interval must be positive", serveOptions{templateRefs: ref, allowUnsigned: true}, "must be positive"},
+	} {
+		tc.o.transport, tc.o.provider = "stdio", "local"
+		err := tc.o.validate()
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: err = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+func TestTemplatesPushChecksBeforeContactingARegistry(t *testing.T) {
+	t.Setenv("DOCKER_CONFIG", t.TempDir()) // not the developer's credentials
+	// Port 9 (discard) on loopback: a push that got as far as the registry
+	// would fail with a connection error instead of these.
+	for _, tc := range []struct {
+		ref, want string
+	}{
+		{"127.0.0.1:9/acme/other", `the repository is named "other" but the template is "go-service"`},
+		{"127.0.0.1:9/acme/go-service@sha256:" + strings.Repeat("0", 64), "push to a tag, not a digest"},
+	} {
+		_, err := run(t, "templates", "push", filepath.Join("..", "..", "templates", "go-service"), tc.ref)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", tc.ref, err, tc.want)
 		}
 	}
 }

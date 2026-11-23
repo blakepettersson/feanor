@@ -1,0 +1,80 @@
+package e2e
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/testcontainers/testcontainers-go"
+	tcregistry "github.com/testcontainers/testcontainers-go/modules/registry"
+)
+
+// TestOCITemplatePackageFlow publishes a bundled template to a real registry
+// with `forge templates push`, serves it with --template-ref, and creates a
+// project from it.
+func TestOCITemplatePackageFlow(t *testing.T) {
+	ctx := t.Context()
+	reg, err := tcregistry.Run(ctx, tcregistry.DefaultImage)
+	t.Cleanup(func() { _ = testcontainers.TerminateContainer(reg) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := reg.HostAddress(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The registry has no auth; an empty Docker config keeps the
+	// developer's credentials out of it.
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	push := exec.CommandContext(ctx, forgeBin, "templates", "push",
+		filepath.Join(repoRoot, "templates", "go-service"), host+"/forge/go-service:0.1")
+	out, err := push.CombinedOutput()
+	if err != nil {
+		t.Fatalf("templates push: %v\n%s", err, out)
+	}
+	// "pushed go-service@0.1.2  sha256:<content>\n<repo>:0.1@sha256:<manifest>"
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	fields := strings.Fields(lines[0])
+	if len(lines) != 2 || len(fields) != 3 || !strings.HasPrefix(lines[1], host+"/forge/go-service:0.1@sha256:") {
+		t.Fatalf("templates push output:\n%s", out)
+	}
+	contentDigest, pinned := fields[2], lines[1]
+
+	dbURL, outDir := newDB(t), t.TempDir()
+	for _, ref := range []string{host + "/forge/go-service:0.1", pinned} {
+		cs := startStdioWith(t, dbURL, outDir, "--template-ref", ref, "--allow-unsigned")
+		ts := call[struct {
+			Templates []templateOut `json:"templates"`
+		}](t, cs, "list_templates", nil).Templates
+		// The content digest is the same as from the directory, so previews
+		// and answers.json don't depend on where the template came from.
+		if len(ts) != 1 || ts[0].Name != "go-service" || ts[0].Digest != contentDigest {
+			t.Fatalf("%s: list_templates = %+v, want go-service at %s", ref, ts, contentDigest)
+		}
+	}
+
+	cs := startStdioWith(t, dbURL, outDir, "--template-ref", pinned, "--allow-unsigned")
+	inputs := map[string]any{"name": "from-oci", "owner": "platform"}
+	pv := call[previewOut](t, cs, "preview_project", map[string]any{"template": "go-service", "inputs": inputs})
+	created := call[struct {
+		Project projectOut `json:"project"`
+	}](t, cs, "create_project", map[string]any{"preview_id": pv.PreviewID}).Project
+	if created.Name != "from-oci" || created.TemplateDigest != contentDigest {
+		t.Errorf("create_project: %+v", created)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "from-oci", ".forge", "answers.json")); err != nil {
+		t.Errorf("answers.json: %v", err)
+	}
+}
+
+// Without --allow-unsigned, serve refuses to start rather than load
+// packages it can't verify.
+func TestTemplateRefRequiresAllowUnsigned(t *testing.T) {
+	out, err := exec.CommandContext(t.Context(), forgeBin, "serve", "--template-ref", "localhost:1/forge/go-service:0.1").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "--allow-unsigned") {
+		t.Errorf("serve without --allow-unsigned: %v\n%s", err, out)
+	}
+}

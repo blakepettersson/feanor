@@ -249,9 +249,27 @@ Ask: *"Preview a python-service called demo owned by platform."* Then check how 
 
 ## Publishing
 
-Today Forge serves templates from a directory (`--templates`). In-cluster that's `/templates`, copied into the image from this repository's `templates/` directory, so publishing a template means adding it there and rolling out a new image (or mounting your own directory over `/templates`). `forge serve --allow python-service,go-service` limits which templates are offered.
+Forge serves templates from a directory (`--templates`) or from OCI template packages (`--template-ref`), not both.
 
-Publishing templates as signed OCI artifacts, independent of Forge releases, is next on the roadmap.
+**A directory.** In-cluster that's `/templates`, copied into the image from this repository's `templates/` directory, so publishing a template means adding it there and rolling out a new image (or mounting your own directory over `/templates`).
+
+**OCI template packages** are published independently of Forge releases:
+
+```sh
+forge templates push templates/python-service ghcr.io/acme/forge-templates/python-service
+# pushed python-service@1.4.0  sha256:…           (the content digest)
+# ghcr.io/acme/forge-templates/python-service:1.4.0@sha256:…
+```
+
+`push` validates the template first, tags it with its `version` unless the reference names a tag, and prints a pinned reference. Plain oras produces the same package: `oras push --artifact-type application/vnd.forge.template.v1 REF python-service/`, run from the directory that contains `python-service/`. Either way:
+
+- **The repository's last path segment must be the template's `name`.** A package that declares another name is refused, so one repository can't stand in for another template.
+- **Serve it** with `forge serve --template-ref REF --allow-unsigned`, once per package. A tag is re-resolved every `--template-resolve-interval` (5 minutes); a reference pinned with `@sha256:…` never is. A preview made before a tag moved can still be created while Forge has the old build cached.
+- **Credentials** come from the Docker config (`docker login`, `oras login`). Registries on `localhost` are reached over plain HTTP.
+- **Limits:** one gzipped tar layer of at most 16 MiB, unpacking to at most 64 MiB and 10,000 entries, holding only regular files and directories.
+- **Signatures are not verified yet**, which is why `--allow-unsigned` is required. Cosign verification is next; until then, serve only packages from registries you control.
+
+`forge serve --allow python-service,go-service` limits which templates are offered, from either source.
 
 ## Not supported yet
 
