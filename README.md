@@ -48,7 +48,7 @@ With it, Forge applies any pending schema migrations on start ([goose](https://g
 | Tool | Purpose |
 | --- | --- |
 | `list_templates` | Standard templates and their inputs |
-| `preview_project` | Render a template; returns repo settings, files, key files and a `preview_id`. Writes nothing |
+| `preview_project` | Render a template (`name`, `name@version`, or `name@sha256:…` with the digest from `list_templates`); returns repo settings, files, key files and a `preview_id`. Writes nothing |
 | `create_project` | Create the repo from a `preview_id` and register it |
 | `list_projects` | Filter the catalog by owner, template, template version or name |
 | `get_project` | One project, with the template version and inputs it came from |

@@ -31,8 +31,9 @@ type Template struct {
 	// FS is rooted at the template directory (it contains forge.yaml and files/).
 	FS fs.FS
 	// Digest is a content digest over every file in the template, so a project
-	// can record exactly what it was generated from. When templates come from
-	// OCI this becomes the artifact's manifest digest.
+	// can record exactly what it was generated from. It depends only on the
+	// files, never on the source that served them, so the same files have the
+	// same digest wherever they come from.
 	Digest string
 }
 
@@ -42,11 +43,18 @@ func (t *Template) Ref() string { return t.Manifest.Name + "@" + t.Manifest.Vers
 // ErrTemplateNotFound is returned when no template matches a ref.
 var ErrTemplateNotFound = errors.New("template not found")
 
+// DigestPrefix starts every Template.Digest, and tells a digest ref apart
+// from a version ref: semver versions can't contain a colon.
+const DigestPrefix = "sha256:"
+
 // Source lists and fetches templates. DirSource is the MVP implementation;
 // an OCI source (oras-go, cosign verification) is the next one.
 type Source interface {
 	List(ctx context.Context) ([]*Template, error)
-	// Get resolves "name" (latest available) or "name@version".
+	// Get resolves "name" (latest, preferring stable releases), "name@version", or "name@sha256:…",
+	// which matches only the template whose Digest is exactly that. Create uses
+	// the digest form, so it gets the files that were previewed even when a
+	// source serves several builds of one version.
 	Get(ctx context.Context, ref string) (*Template, error)
 }
 
@@ -112,7 +120,7 @@ func digest(fsys fs.FS) (string, error) {
 		_, _ = fmt.Fprintf(h, "%s\x00%s\x00%d\x00", p, exec, len(b))
 		h.Write(b)
 	}
-	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+	return DigestPrefix + hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // DirSource serves templates from subdirectories of Root, one template per
@@ -217,6 +225,15 @@ func LoadDir(dir string) (*Template, error) {
 	return Load(snap)
 }
 
+// matches reports whether t is what the part of a ref after "@" names: a
+// digest must be exact, a version is compared as semver ("v1.0.0" = "1.0.0").
+func (t *Template) matches(v string) bool {
+	if strings.HasPrefix(v, DigestPrefix) {
+		return t.Digest == v
+	}
+	return semver.Compare(semverOf(t.Manifest.Version), semverOf(v)) == 0
+}
+
 func (s DirSource) Get(ctx context.Context, ref string) (*Template, error) {
 	name, version, _ := strings.Cut(ref, "@")
 	all, loadErrs, err := s.load()
@@ -228,8 +245,13 @@ func (s DirSource) Get(ctx context.Context, ref string) (*Template, error) {
 		if t.Manifest.Name != name {
 			continue
 		}
-		if version != "" && semver.Compare(semverOf(t.Manifest.Version), semverOf(version)) != 0 {
-			available = append(available, t.Ref())
+		if version != "" && !t.matches(version) {
+			a := t.Ref()
+			// A digest ref missed even if its version is listed; show what each holds.
+			if strings.HasPrefix(version, DigestPrefix) {
+				a += " (" + t.Digest + ")"
+			}
+			available = append(available, a)
 			continue
 		}
 		return t, nil

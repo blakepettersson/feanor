@@ -273,6 +273,56 @@ func TestDirSourceMultipleVersions(t *testing.T) {
 	}
 }
 
+func TestDirSourceGetByDigest(t *testing.T) {
+	root := t.TempDir()
+	for dir, mf := range map[string]string{
+		"svc1":  `{"name":"svc","version":"1.0.0","repo":{"name":"x"}}`,
+		"svc2":  `{"name":"svc","version":"2.0.0","repo":{"name":"x"}}`,
+		"other": `{"name":"other","version":"1.0.0","repo":{"name":"x"}}`,
+	} {
+		if err := os.MkdirAll(filepath.Join(root, dir, FilesDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, dir, ManifestFile), []byte(mf), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := DirSource{Root: root}
+	ctx := context.Background()
+	old, err := src.Get(ctx, "svc@1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := src.Get(ctx, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		ref, wantVersion string // wantVersion "" = not found
+	}{
+		{"svc@" + old.Digest, "1.0.0"}, // not the latest
+		{"svc@sha256:" + strings.Repeat("0", 64), ""},
+		{"svc@" + other.Digest, ""}, // a digest only matches under its own name
+		{"svc@" + strings.TrimPrefix(old.Digest, "sha256:"), ""},
+	} {
+		tpl, err := src.Get(ctx, tc.ref)
+		if tc.wantVersion == "" {
+			if !errors.Is(err, ErrTemplateNotFound) {
+				t.Errorf("%s: want not found, got %v %v", tc.ref, tpl, err)
+			}
+			continue
+		}
+		if err != nil || tpl.Manifest.Version != tc.wantVersion || tpl.Digest != old.Digest {
+			t.Errorf("%s: want %s, got %v %v", tc.ref, tc.wantVersion, tpl, err)
+		}
+	}
+	// A digest miss lists each build's digest, not just its version.
+	_, err = src.Get(ctx, "svc@sha256:"+strings.Repeat("1", 64))
+	if err == nil || !strings.Contains(err.Error(), "svc@1.0.0 ("+old.Digest+")") {
+		t.Errorf("digest miss should list digests, got %v", err)
+	}
+}
+
 func TestDirSourceReportsLoadErrors(t *testing.T) {
 	root := t.TempDir()
 	for dir, ver := range map[string]string{"good": "1.0.0", "bad": "2024.06"} {

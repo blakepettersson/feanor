@@ -125,7 +125,7 @@ func (h *handlers) listTemplates(ctx context.Context, _ *mcp.CallToolRequest, _ 
 // --- preview_project ---
 
 type previewIn struct {
-	Template string         `json:"template" jsonschema:"template name from list_templates, optionally pinned as name@version"`
+	Template string         `json:"template" jsonschema:"template name from list_templates, optionally pinned as name@version or name@digest (the digest from list_templates)"`
 	Inputs   map[string]any `json:"inputs,omitempty" jsonschema:"values for the template's inputs, keyed by input name"`
 }
 

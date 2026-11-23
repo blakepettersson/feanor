@@ -3,8 +3,11 @@ package scaffold
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -15,23 +18,35 @@ import (
 	"github.com/blakepettersson/forge/internal/templates"
 )
 
-// mapSource serves one in-memory template; swap it to simulate an update.
-type mapSource struct{ fsys fstest.MapFS }
+// mapSource serves in-memory builds of one template, newest last. Editing a
+// build simulates changing a template in place; appending one simulates
+// publishing a new build while the source still holds the old one.
+type mapSource struct{ builds []fstest.MapFS }
 
 func (m *mapSource) List(context.Context) ([]*templates.Template, error) {
-	t, err := templates.Load(m.fsys)
-	if err != nil {
-		return nil, err
+	var out []*templates.Template
+	for _, b := range slices.Backward(m.builds) {
+		t, err := templates.Load(b)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
 	}
-	return []*templates.Template{t}, nil
+	return out, nil
 }
 
 func (m *mapSource) Get(ctx context.Context, ref string) (*templates.Template, error) {
+	name, v, _ := strings.Cut(ref, "@")
 	all, err := m.List(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return all[0], nil
+	for _, t := range all {
+		if t.Manifest.Name == name && (v == "" || v == t.Digest || v == t.Manifest.Version) {
+			return t, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: %s", templates.ErrTemplateNotFound, ref)
 }
 
 func newFS() fstest.MapFS {
@@ -50,7 +65,7 @@ func newFS() fstest.MapFS {
 
 func newService(t *testing.T) (*Service, *mapSource, *catalog.MemoryStore, string) {
 	t.Helper()
-	src := &mapSource{fsys: newFS()}
+	src := &mapSource{builds: []fstest.MapFS{newFS()}}
 	store := catalog.NewMemoryStore()
 	out := t.TempDir()
 	return &Service{
@@ -111,9 +126,95 @@ func TestCreateRefusesChangedTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	src.fsys["files/README.md.tmpl"] = &fstest.MapFile{Data: []byte("changed")}
+	src.builds[0]["files/README.md.tmpl"] = &fstest.MapFile{Data: []byte("changed")}
 	if _, err := svc.Create(ctx, who, pv.PreviewID); !errors.Is(err, ErrTemplateChanged) {
 		t.Fatalf("want ErrTemplateChanged, got %v", err)
+	}
+}
+
+// A preview ID is caller-supplied: one whose digest is missing or is really a
+// version must not resolve to whatever the source serves for it.
+func TestCreateRefusesForgedDigest(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _, out := newService(t)
+	for _, tc := range []struct {
+		digest string
+		want   error
+	}{
+		{"", ErrBadPreview},
+		{"1.0.0", ErrBadPreview},
+		{"sha256:" + strings.Repeat("0", 64), ErrTemplateChanged},
+	} {
+		id, err := encodePreview(previewToken{V: 1, Template: "svc", Version: "1.0.0", Digest: tc.digest, Inputs: map[string]any{"name": "forged", "owner": "o"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Create(ctx, who, id); !errors.Is(err, tc.want) {
+			t.Errorf("digest %q: want %v, got %v", tc.digest, tc.want, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(out, "forged")); !os.IsNotExist(err) {
+		t.Error("a forged preview must not create anything")
+	}
+}
+
+// A new build of the same version must not stop a preview of the old build
+// from being created, as long as the source still has it.
+func TestCreateUsesPreviewedBuild(t *testing.T) {
+	ctx := context.Background()
+	svc, src, _, out := newService(t)
+	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuilt := newFS()
+	rebuilt["files/README.md.tmpl"] = &fstest.MapFile{Data: []byte("rebuilt")}
+	src.builds = append(src.builds, rebuilt)
+
+	p, err := svc.Create(ctx, who, pv.PreviewID)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if p.TemplateDigest != pv.Digest {
+		t.Errorf("registered digest %s, previewed %s", p.TemplateDigest, pv.Digest)
+	}
+	if b, err := os.ReadFile(filepath.Join(out, "a", "README.md")); err != nil || string(b) != "# a\n" {
+		t.Errorf("README = %q, %v; want the previewed build", b, err)
+	}
+	// A fresh preview picks up the new build.
+	if pv2, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "b", "owner": "o"}); err != nil || pv2.Digest == pv.Digest {
+		t.Errorf("second preview digest %v, %v; want the new build", pv2, err)
+	}
+}
+
+// looseSource ignores the part of a ref after "@", like a Source that
+// resolves digests by tag would, and serves the newest build.
+type looseSource struct{ *mapSource }
+
+func (l looseSource) Get(ctx context.Context, ref string) (*templates.Template, error) {
+	name, _, _ := strings.Cut(ref, "@")
+	return l.mapSource.Get(ctx, name)
+}
+
+// Create checks the digest itself, so a Source that hands back a different
+// build for a digest ref cannot get it created.
+func TestCreateRefusesLooselyResolvedDigest(t *testing.T) {
+	ctx := context.Background()
+	svc, src, _, out := newService(t)
+	svc.Templates = looseSource{src}
+	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuilt := newFS()
+	rebuilt["files/README.md.tmpl"] = &fstest.MapFile{Data: []byte("rebuilt")}
+	src.builds = append(src.builds, rebuilt)
+
+	if _, err := svc.Create(ctx, who, pv.PreviewID); !errors.Is(err, ErrTemplateChanged) {
+		t.Fatalf("want ErrTemplateChanged, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "a")); !os.IsNotExist(err) {
+		t.Error("a mismatched build must not create anything")
 	}
 }
 

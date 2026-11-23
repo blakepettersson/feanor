@@ -160,7 +160,8 @@ func decodePreview(id string) (previewToken, error) {
 	if err != nil {
 		return t, ErrBadPreview
 	}
-	if err := json.Unmarshal(b, &t); err != nil || t.V != 1 || t.Template == "" {
+	// Without a digest, Create could not pin the previewed files.
+	if err := json.Unmarshal(b, &t); err != nil || t.V != 1 || t.Template == "" || !strings.HasPrefix(t.Digest, templates.DigestPrefix) {
 		return t, ErrBadPreview
 	}
 	return t, nil
@@ -206,10 +207,19 @@ func (s *Service) Create(ctx context.Context, who principal.Principal, previewID
 	if err != nil {
 		return catalog.Project{}, err
 	}
-	t, err := s.template(ctx, tok.Template+"@"+tok.Version)
+	// Fetch by digest, not version: the digest pins exactly the files that
+	// were previewed, so a source still holding them can serve them even if
+	// the version now points elsewhere.
+	t, err := s.template(ctx, tok.Template+"@"+tok.Digest)
+	if errors.Is(err, templates.ErrTemplateNotFound) {
+		// Keep the source's error: it says why, e.g. a template that failed to load.
+		return catalog.Project{}, fmt.Errorf("%w: the previewed build of %s@%s is no longer available (%w)", ErrTemplateChanged, tok.Template, tok.Version, err)
+	}
 	if err != nil {
 		return catalog.Project{}, err
 	}
+	// The preview ID comes from the caller, and a Source may resolve refs
+	// more loosely than DirSource does, so check the digest itself.
 	if t.Digest != tok.Digest {
 		return catalog.Project{}, ErrTemplateChanged
 	}

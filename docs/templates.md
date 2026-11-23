@@ -236,7 +236,7 @@ Ask: *"Preview a python-service called demo owned by platform."* Then check how 
 
 ## Versions
 
-- **Bump `version` on every change.** Previews record the template's digest, and a preview made against older content can't be created; the agent is told to preview again.
+- **Bump `version` on every change.** Previews record the template's digest, and `create_project` uses exactly that build. A directory holds only its current content, so once you edit it, earlier previews can't be created; the agent is told to preview again.
 - **Several versions can live side by side**, one per directory with the same `name`:
 
   ```
@@ -244,7 +244,7 @@ Ask: *"Preview a python-service called demo owned by platform."* Then check how 
   templates/python-service-v2/forge.yaml    name: python-service, version: 2.0.0
   ```
 
-  `python-service` picks the highest stable version; `python-service@1.4.0` pins one.
+  `python-service` picks the highest stable version; `python-service@1.4.0` pins one, and `python-service@sha256:…` (the `digest` from `list_templates`) pins exact content.
 - **Pre-releases are opt-in while a stable version exists.** With `2.0.0` and `2.1.0-rc.1` side by side, a bare `python-service` gets `2.0.0`, and only `python-service@2.1.0-rc.1` gets the rc, so a few teams can try it first. A template that only has pre-releases is served for a bare name too.
 
 ## Publishing

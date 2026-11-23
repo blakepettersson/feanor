@@ -26,6 +26,7 @@ type templateOut struct {
 
 type previewOut struct {
 	PreviewID string `json:"preview_id"`
+	Digest    string `json:"digest"`
 	Files     []struct {
 		Path string `json:"path"`
 	} `json:"files"`
@@ -186,9 +187,20 @@ func TestCreateProjectFlow(t *testing.T) {
 		}
 	}
 
-	// 3. Preview: writes nothing, honours conditions, always adds answers.json.
+	// An unknown digest is refused, not resolved to some other build.
+	if msg := toolError(t, cs, "preview_project", map[string]any{
+		"template": "go-service@sha256:" + strings.Repeat("0", 64), "inputs": map[string]any{"name": "orders", "owner": "payments"},
+	}); !strings.Contains(msg, "template not found") {
+		t.Errorf("preview with an unknown digest: %q", msg)
+	}
+
+	// 3. Preview, pinned to the listed digest: writes nothing, honours
+	// conditions, always adds answers.json.
 	inputs := map[string]any{"name": "orders", "owner": "payments", "with_docker": false}
-	pv := call[previewOut](t, cs, "preview_project", map[string]any{"template": "go-service", "inputs": inputs})
+	pv := call[previewOut](t, cs, "preview_project", map[string]any{"template": "go-service@" + ts[0].Digest, "inputs": inputs})
+	if pv.Digest != ts[0].Digest {
+		t.Errorf("preview digest %s, want the pinned %s", pv.Digest, ts[0].Digest)
+	}
 	paths := map[string]bool{}
 	for _, f := range pv.Files {
 		paths[f.Path] = true
