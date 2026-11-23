@@ -112,4 +112,14 @@ Environment: `DATABASE_URL` (Postgres catalog; unset keeps it in memory), `GITHU
 
 The e2e tests live in `e2e/`, a separate Go module, so testcontainers stays out of the main `go.mod`.
 
+### Local harness
+
+`make dev` (`tilt up`, needs [Tilt](https://tilt.dev)) runs Feanor the way it runs in a cluster, but as local processes and without Docker:
+
+- **Your local cluster** (the current kube context, which must be local: k3d, kind, OrbStack, Docker Desktop, minikube, or any context whose API server is on loopback, such as plain k3s; `FEANOR_DEV_CONTEXT=<name>` picks another) gets the `Package` CRD, a `feanor-dev` namespace and one `Package` per bundled template.
+- **An in-memory OCI registry** on `localhost:5001` holds the bundled templates as packages tagged `dev`.
+- **Feanor** runs as a local binary with `--watch-packages`, serving MCP at `http://127.0.0.1:8090/mcp` and writing projects to `.dev/out`. The catalog is in memory unless `DATABASE_URL` is set.
+
+Editing Go code rebuilds and restarts Feanor; editing a template re-pushes it, and Feanor serves the new build within seconds. Point an MCP client at it with `claude mcp add --transport http feanor-dev http://127.0.0.1:8090/mcp`. `FEANOR_DEV_ADDR` and `FEANOR_DEV_REGISTRY_PORT` move the ports. `make dev-down` stops it; the CRD and the `feanor-dev` namespace stay in the cluster until you delete them.
+
 Schema changes go in a new file in `internal/catalog/postgres/migrations/` (`00002_<name>.sql`, starting with `-- +goose Up`). Migrations are forward-only: no Down sections, and never edit one that has been applied.

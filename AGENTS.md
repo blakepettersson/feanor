@@ -41,6 +41,7 @@ make lint                   # golangci-lint (.golangci.yml) over both modules; `
 make schema                 # regenerate templates/feanor.schema.json from templates.Manifest
 make run                    # stdio server with local provider and in-memory catalog
 make run-http               # Streamable HTTP on :8080/mcp
+make dev                    # Tilt harness: Package CRD + Packages in your local cluster, in-memory registry, feanor at :8090/mcp (Tiltfile)
 make build && claude mcp add --transport stdio feanor -- "$PWD/bin/feanor" serve --templates "$PWD/templates" --out "$PWD/out"
 ```
 
