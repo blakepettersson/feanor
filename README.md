@@ -75,6 +75,7 @@ forge templates render templates/go-service --set name=demo --set owner=platform
 forge serve [flags]                     # run the MCP server
 forge templates validate [DIR...]       # check templates (see docs/templates.md)
 forge templates render DIR --set k=v    # render one with inputs
+forge templates schema                  # JSON Schema for forge.yaml (editor completion)
 forge version
 ```
 

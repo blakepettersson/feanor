@@ -15,6 +15,7 @@ package templates
 import (
 	"bytes"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -62,6 +63,10 @@ const (
 )
 
 // Input describes one value the template needs from the user.
+//
+// Input is also part of list_templates' output, whose schema the MCP SDK
+// derives from these tags, so it has no author-facing jsonschema tags: the
+// descriptions editors show for forge.yaml are set in ManifestSchema.
 type Input struct {
 	Name        string    `json:"name"`
 	Type        InputType `json:"type"`
@@ -80,23 +85,23 @@ type Input struct {
 
 // RepoTemplate holds repository settings. String fields may use template syntax.
 type RepoTemplate struct {
-	Name        string   `json:"name"`
-	Description string   `json:"description,omitempty"`
-	Private     *bool    `json:"private,omitempty"`
-	Topics      []string `json:"topics,omitempty"`
+	Name        string   `json:"name" jsonschema:"The repository name, usually \"{{ .name }}\". Letters, digits, . _ and -; at most 100 characters."`
+	Description string   `json:"description,omitempty" jsonschema:"One line; GitHub allows up to 350 characters."`
+	Private     *bool    `json:"private,omitempty" jsonschema:"Defaults to true."`
+	Topics      []string `json:"topics,omitempty" jsonschema:"GitHub topics. A topic that renders empty is dropped."`
 }
 
 // Manifest is the parsed forge.yaml.
 type Manifest struct {
-	Name        string       `json:"name"`
-	Version     string       `json:"version"`
-	Title       string       `json:"title,omitempty"`
-	Description string       `json:"description,omitempty"`
-	Inputs      []Input      `json:"inputs"`
-	Repo        RepoTemplate `json:"repo"`
+	Name        string       `json:"name" jsonschema:"The template name developers and agents ask for. Lowercase letters, digits and dashes."`
+	Version     string       `json:"version" jsonschema:"Semver, such as 1.2.0 (a leading v is optional). Bump it on every change."`
+	Title       string       `json:"title,omitempty" jsonschema:"Shown by list_templates."`
+	Description string       `json:"description,omitempty" jsonschema:"Shown by list_templates: write it for the developer choosing a template."`
+	Inputs      []Input      `json:"inputs,omitempty" jsonschema:"What the developer provides."`
+	Repo        RepoTemplate `json:"repo" jsonschema:"The repository's settings. Fields may use template expressions."`
 	// Conditions maps a path under files/ to a template expression. The file is
 	// included only when the expression renders to "true".
-	Conditions map[string]string `json:"conditions,omitempty"`
+	Conditions map[string]string `json:"conditions,omitempty" jsonschema:"Maps a path under files/ to an expression; the file is included only when it renders to true."`
 }
 
 var (
@@ -136,17 +141,33 @@ func ParseManifest(b []byte) (*Manifest, error) {
 			return nil, fmt.Errorf("parse manifest: %w", err)
 		}
 	}
-	dec := json.NewDecoder(bytes.NewReader(j))
-	dec.DisallowUnknownFields()
+	// json/v2 matches keys exactly (v1 ignores case, so Title: would load)
+	// and rejects duplicate keys, in JSON as in YAML.
 	var m Manifest
-	if err := dec.Decode(&m); err != nil {
-		if te, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
-			field := te.Field
-			if field == "" {
-				field = "the manifest"
+	if err := jsonv2.Unmarshal(j, &m, jsonv2.RejectUnknownMembers(true)); err != nil {
+		se, ok := errors.AsType[*jsonv2.SemanticError](err)
+		if !ok {
+			return nil, fmt.Errorf("parse manifest: %w", err)
+		}
+		field := strings.TrimPrefix(strings.ReplaceAll(string(se.JSONPointer), "/", "."), ".")
+		if errors.Is(err, jsonv2.ErrUnknownName) {
+			return nil, fmt.Errorf("parse manifest: unknown key %q (keys are lowercase, as documented)", field)
+		}
+		if field == "" {
+			field = "the manifest"
+		}
+		if se.GoType != nil && se.JSONKind != 0 {
+			got := se.JSONKind.String()
+			switch se.JSONKind {
+			case 't', 'f':
+				got = "boolean"
+			case '[':
+				got = "array"
+			case '{':
+				got = "object"
 			}
-			msg := fmt.Sprintf("parse manifest: %s: want %s, got %s", field, te.Type, te.Value)
-			if te.Type.Kind() == reflect.String {
+			msg := fmt.Sprintf("parse manifest: %s: want %s, got %s", field, se.GoType, got)
+			if se.GoType.Kind() == reflect.String {
 				msg += "; quote the value (YAML reads 1.10 as a number and true/false as booleans)"
 			}
 			return nil, errors.New(msg)

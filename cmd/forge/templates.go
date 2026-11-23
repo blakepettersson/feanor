@@ -20,8 +20,31 @@ func newTemplatesCmd() *cobra.Command {
 		Short: "Validate and render project templates locally",
 		Long:  "Tools for template authors. See docs/templates.md.",
 	}
-	cmd.AddCommand(newTemplatesValidateCmd(), newTemplatesRenderCmd())
+	cmd.AddCommand(newTemplatesValidateCmd(), newTemplatesRenderCmd(), newTemplatesSchemaCmd())
 	return cmd
+}
+
+func newTemplatesSchemaCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "schema",
+		Short: "Print the JSON Schema for forge.yaml",
+		Long: `Print the JSON Schema for forge.yaml, for editor completion and inline
+errors. Save it in your templates directory and point your editor at it, e.g.
+with a first line in each forge.yaml of
+"# yaml-language-server: $schema=../forge.schema.json" (relative to forge.yaml).
+
+The schema is a guide: "forge templates validate" checks more.`,
+		Example: `  forge templates schema > forge.schema.json`,
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			b, err := templates.ManifestSchema()
+			if err != nil {
+				return err
+			}
+			_, err = cmd.OutOrStdout().Write(b)
+			return err
+		},
+	}
 }
 
 func newTemplatesValidateCmd() *cobra.Command {

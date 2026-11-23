@@ -1,5 +1,6 @@
+# yaml-language-server: $schema=../forge.schema.json
 name: go-service
-version: 0.1.1
+version: 0.1.2
 title: Go HTTP service
 description: A minimal Go HTTP service with a health endpoint, CI and an optional Dockerfile.
 

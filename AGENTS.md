@@ -22,7 +22,7 @@ internal/catalog/postgres/ Postgres Store (pgx); goose migrations in migrations/
 internal/gitprovider/      Provider interface; Local (writes to ./out) and GitHub (REST, stdlib only)
 internal/principal/        identity seam; StubResolver for the MVP
 internal/mcpserver/        the ONLY package importing the MCP SDK; tool definitions and DTOs
-templates/                 bundled example templates (one per directory)
+templates/                 bundled example templates (one per directory), and forge.schema.json generated from templates.Manifest (`make schema`)
 deploy/k8s/                minimal in-cluster manifests
 e2e/                       separate Go module: Docker-backed tests (testcontainers Postgres, the forge binary over MCP stdio and HTTP)
 ```
@@ -36,6 +36,7 @@ go mod tidy                 # first run: resolves and verifies deps, writes go.s
 make test                   # go test ./... (hermetic: no Docker, network or Postgres)
 make test-e2e               # needs Docker: Postgres store tests and the full create flow through bin/forge
 make lint                   # golangci-lint (.golangci.yml) over both modules; `make fmt` applies gofmt + goimports
+make schema                 # regenerate templates/forge.schema.json from templates.Manifest
 make run                    # stdio server with local provider and in-memory catalog
 make run-http               # Streamable HTTP on :8080/mcp
 make build && claude mcp add --transport stdio forge -- "$PWD/bin/forge" serve --templates "$PWD/templates" --out "$PWD/out"
@@ -130,7 +131,7 @@ All changes need tests, and tests must be able to fail: use distinct values per 
 | The schema | Add a new `NNNNN_name.sql` migration (never edit an applied one); `make test-e2e` |
 | SQL queries in `catalog/postgres` | Same behaviour in `MemoryStore` (`catalog.Filter.Matches`); `make test-e2e` |
 | A tool, its inputs or outputs | The README tools table; the e2e decode structs in `e2e/mcp_test.go` |
-| The manifest format or template rules | `docs/templates.md`, and `templates.Check` if `validate` should catch it |
+| The manifest format or template rules | `docs/templates.md`; `templates.Check` if `validate` should catch it; `make schema` if `templates.Manifest` (fields, `jsonschema` tags or `inputDescriptions`) changed, plus a case in `TestSchemaAgreesWithLoader` |
 | A flag or env var | The README flags table, the doc comment at the top of `cmd/forge/main.go` and `forge serve`'s help text; `deploy/k8s/forge.yaml` and the `Dockerfile` CMD if in-cluster needs it |
 | A bundled template | Bump its `version` (semver); the digest changes, so earlier previews stop being creatable. `forge templates validate` (also run by `TestTemplatesValidate`) |
 | Dependencies | `make tidy` (both modules) |

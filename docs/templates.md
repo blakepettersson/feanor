@@ -6,6 +6,7 @@ A template is what Forge turns into a new repository. Developers never see it di
 
 ```sh
 cp -r templates/go-service my-templates/python-service   # start from the example
+forge templates schema > my-templates/forge.schema.json  # editor completion (see Editor support)
 $EDITOR my-templates/python-service/forge.yaml
 forge templates validate my-templates                      # catches mistakes without inputs
 forge templates render my-templates/python-service \
@@ -67,7 +68,22 @@ conditions:
   Dockerfile.tmpl: "{{ .with_docker }}"
 ```
 
-A `forge.json` with the same fields also works (YAML is a superset of JSON), but not both in one template. Forge reads YAML 1.2, so `on`, `off`, `yes` and `no` are plain text. Unknown keys are errors, and so are duplicate keys in YAML, so a misspelt or repeated key fails loudly instead of being ignored. One manifest is one YAML document: a second, non-empty `---` document is an error.
+A `forge.json` with the same fields also works (YAML is a superset of JSON), but not both in one template. Forge reads YAML 1.2, so `on`, `off`, `yes` and `no` are plain text. Unknown keys are errors (keys are lowercase, exactly as shown, so `Title:` is unknown too), and so are duplicate keys, so a misspelt or repeated key fails loudly instead of being ignored. One manifest is one YAML document: a second, non-empty `---` document is an error.
+
+### Editor support
+
+A JSON Schema for `forge.yaml` gives you completion, descriptions on hover and errors as you type. It lives next to the bundled templates at [`templates/forge.schema.json`](../templates/forge.schema.json); `forge templates schema > forge.schema.json` writes a copy into your own templates directory, so the same `../forge.schema.json` reference works there.
+
+- **VS Code** (with the Red Hat YAML extension) and other editors using `yaml-language-server`: put this on the first line of `forge.yaml`, with the path relative to the file:
+
+  ```yaml
+  # yaml-language-server: $schema=../forge.schema.json
+  ```
+
+  or map it once in your workspace settings, with the path relative to the workspace root: `"yaml.schemas": {"./templates/forge.schema.json": "**/forge.yaml"}`.
+- **JetBrains IDEs**: Settings → Languages & Frameworks → Schemas and DTDs → JSON Schema Mappings, add the file and the pattern `forge.yaml`.
+
+The schema catches most mistakes, but `forge templates validate` is the final word: it also checks that defaults and examples match their `pattern` and `enum`, that patterns are valid regular expressions, that input names are unique, that `int` values fit, and everything about the files.
 
 ### Top-level fields
 
@@ -89,7 +105,7 @@ A `forge.json` with the same fields also works (YAML is a superset of JSON), but
 | `description` | The agent shows this to the developer, so say what the input is for and what a good value looks like. |
 | `required` | The developer must give a value. An empty string doesn't count. |
 | `default` | Used when no value is given. It must itself satisfy `pattern` and `enum`. |
-| `example` | A realistic value. It is never filled in for the developer; agents see it in `list_templates`. Every required input without a default needs one: `forge templates validate` renders with it. Like `default`, it must satisfy `type`, `pattern` and `enum`. |
+| `example` | A realistic value. It is never filled in for the developer; agents see it in `list_templates`. Every required input without a default or `enum` needs one: `forge templates validate` renders with it. Like `default`, it must satisfy `type`, `pattern` and `enum`. |
 | `pattern` | A Go regular expression the value must match. Anchor it (`^…$`): unanchored patterns match any value containing a match. Not applied to an empty optional value. |
 | `enum` | The allowed values (strings). Not applied to an empty optional value. |
 

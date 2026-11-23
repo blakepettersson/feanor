@@ -1,0 +1,337 @@
+{
+  "type": "object",
+  "properties": {
+    "name": {
+      "type": "string",
+      "description": "The template name developers and agents ask for. Lowercase letters, digits and dashes.",
+      "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "version": {
+      "type": "string",
+      "description": "Semver, such as 1.2.0 (a leading v is optional). Bump it on every change.",
+      "pattern": "^v?(0|[1-9][0-9]*)(\\.(0|[1-9][0-9]*)|\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?)?$"
+    },
+    "title": {
+      "type": [
+        "null",
+        "string"
+      ],
+      "description": "Shown by list_templates."
+    },
+    "description": {
+      "type": [
+        "null",
+        "string"
+      ],
+      "description": "Shown by list_templates: write it for the developer choosing a template."
+    },
+    "inputs": {
+      "type": [
+        "null",
+        "array"
+      ],
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The name templates use: {{ .name }}. Lowercase letters, digits and _.",
+            "pattern": "^[a-z][a-z0-9_]*$"
+          },
+          "type": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "description": "string (the default), int or bool. Values are converted, so \"8080\" works for an int.",
+            "enum": [
+              "string",
+              "int",
+              "bool",
+              "",
+              null
+            ]
+          },
+          "description": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "description": "Shown to the developer by the agent: say what the input is for and what a good value looks like."
+          },
+          "required": {
+            "type": [
+              "null",
+              "boolean"
+            ],
+            "description": "The developer must give a value; an empty string doesn't count."
+          },
+          "default": {
+            "description": "Used when no value is given. Must satisfy type, pattern and enum."
+          },
+          "example": {
+            "description": "A realistic value, shown to developers and used by forge templates validate. Never filled in for the developer. Required inputs without a default or enum need one."
+          },
+          "pattern": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "description": "A Go regular expression the value must match. Anchor it (^...$)."
+          },
+          "enum": {
+            "type": [
+              "null",
+              "array"
+            ],
+            "items": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "description": "The allowed values."
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "enum": [
+                    "string",
+                    "",
+                    null
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "default": {
+                  "anyOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ]
+                },
+                "example": {
+                  "anyOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "int"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "properties": {
+                "default": {
+                  "anyOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "anyOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "string",
+                          "pattern": "^[+-]?[0-9]+$"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                "example": {
+                  "anyOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "anyOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "string",
+                          "pattern": "^[+-]?[0-9]+$"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "bool"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "properties": {
+                "default": {
+                  "anyOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "string",
+                          "enum": [
+                            "1",
+                            "t",
+                            "T",
+                            "TRUE",
+                            "true",
+                            "True",
+                            "0",
+                            "f",
+                            "F",
+                            "FALSE",
+                            "false",
+                            "False"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                "example": {
+                  "anyOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "string",
+                          "enum": [
+                            "1",
+                            "t",
+                            "T",
+                            "TRUE",
+                            "true",
+                            "True",
+                            "0",
+                            "f",
+                            "F",
+                            "FALSE",
+                            "false",
+                            "False"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      },
+      "description": "What the developer provides."
+    },
+    "repo": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "The repository name, usually \"{{ .name }}\". Letters, digits, . _ and -; at most 100 characters.",
+          "pattern": "\\S"
+        },
+        "description": {
+          "type": [
+            "null",
+            "string"
+          ],
+          "description": "One line; GitHub allows up to 350 characters."
+        },
+        "private": {
+          "type": [
+            "null",
+            "boolean"
+          ],
+          "description": "Defaults to true."
+        },
+        "topics": {
+          "type": [
+            "null",
+            "array"
+          ],
+          "items": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "description": "GitHub topics. A topic that renders empty is dropped."
+        }
+      },
+      "description": "The repository's settings. Fields may use template expressions.",
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "conditions": {
+      "type": [
+        "null",
+        "object"
+      ],
+      "description": "Maps a path under files/ to an expression; the file is included only when it renders to true.",
+      "additionalProperties": {
+        "type": [
+          "null",
+          "string"
+        ]
+      }
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Forge template manifest (forge.yaml)",
+  "description": "Describes a Forge project template. See docs/templates.md.",
+  "required": [
+    "name",
+    "version",
+    "repo"
+  ],
+  "additionalProperties": false
+}

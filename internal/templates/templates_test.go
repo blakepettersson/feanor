@@ -442,7 +442,9 @@ conditions:
 
 func TestParseManifestErrors(t *testing.T) {
 	for _, tc := range []struct{ src, want string }{
-		{"name: x\nversion: 1.0.0\nrepo: {name: x}\ninptus: []\n", `unknown field "inptus"`},
+		{"name: x\nversion: 1.0.0\nrepo: {name: x}\ninptus: []\n", `unknown key "inptus"`},
+		{"name: x\nversion: 1.0.0\nTitle: T\nrepo: {name: x}\n", `unknown key "Title"`},
+		{"name: x\nversion: 1.0.0\nrepo: {name: x}\ninputs: [{name: p, Type: int}]\n", `unknown key "inputs.0.Type"`},
 		{"name: x\nversion: 1.0.0\nname: y\nrepo: {name: x}\n", `mapping key "name" already defined at line 1`},
 		{"name: x\nversion: 1.0.0\nrepo:\n  name: [x\n", "line 3"},
 	} {
@@ -661,11 +663,12 @@ func TestParseManifestFormats(t *testing.T) {
 		name, src, wantErr string // wantErr "" = loads
 	}{
 		{"JSON with an escaped slash", `{"name":"x","version":"1.0.0","description":"CI\/CD","repo":{"name":"x"}}`, ""},
-		{"JSON duplicate keys, last wins as before", `{"name":"x","name":"y","version":"1.0.0","repo":{"name":"x"}}`, ""},
+		{"JSON duplicate keys", `{"name":"x","name":"y","version":"1.0.0","repo":{"name":"x"}}`, `duplicate object member name "name"`},
+		{"JSON keys are case-sensitive", `{"Name":"x","version":"1.0.0","repo":{"name":"x"}}`, `unknown key "Name"`},
 		{"leading document marker", "---\nname: x\nversion: 1.0.0\nrepo: {name: x}\n", ""},
 		{"second YAML document", "name: x\nversion: 1.0.0\nrepo: {name: x}\n---\ninputs: []\n", "more than one YAML document"},
 		{"number where text belongs", "name: x\nversion: 1.10\nrepo: {name: x}\n", "version: want string, got number; quote the value"},
-		{"true where text belongs", "name: x\nversion: 1.0.0\nrepo: {name: x}\ninputs: [{name: a, enum: [true]}]\n", "inputs.0.enum.0: want string, got bool; quote"},
+		{"true where text belongs", "name: x\nversion: 1.0.0\nrepo: {name: x}\ninputs: [{name: a, enum: [true]}]\n", "inputs.0.enum.0: want string, got boolean; quote"},
 		{"on/off/yes/no are text (YAML 1.2)", "name: x\nversion: 1.0.0\nrepo: {name: x}\ninputs: [{name: a, enum: [on, off, yes, no, y, n]}]\n", ""},
 		{"trailing document marker", "name: x\nversion: 1.0.0\nrepo: {name: x}\n---\n", ""},
 		{"trailing marker and comment", "name: x\nversion: 1.0.0\nrepo: {name: x}\n---\n# old section\n", ""},

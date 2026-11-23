@@ -1,4 +1,4 @@
-.PHONY: tidy test test-e2e vet lint fmt run run-http build docker
+.PHONY: tidy test test-e2e vet lint fmt schema run run-http build docker
 
 VERSION ?= dev
 
@@ -21,6 +21,13 @@ vet:
 lint:
 	golangci-lint run ./...
 	cd e2e && golangci-lint run ./...
+
+# Regenerate the forge.yaml JSON Schema after changing templates.Manifest
+# (TestSchemaFileIsCurrent fails until you do).
+schema:
+	go run ./cmd/forge templates schema > templates/forge.schema.json.tmp \
+		&& mv templates/forge.schema.json.tmp templates/forge.schema.json \
+		|| { rm -f templates/forge.schema.json.tmp; exit 1; }
 
 fmt:
 	golangci-lint fmt ./...
