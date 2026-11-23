@@ -4,14 +4,19 @@ A template is what Feanor turns into a new repository. Developers never see it d
 
 ## Quick start
 
+Build the `feanor` binary first, from a checkout of this repository: `make build` puts it in `./bin/feanor` (add `./bin` to your `PATH`, or call it as `./bin/feanor`), and `go install ./cmd/feanor` puts it in your Go bin directory.
+
 ```sh
-cp -r templates/go-service my-templates/python-service   # start from the example
+mkdir -p my-templates
+cp -r templates/python-service my-templates/my-service    # start from a bundled example
+$EDITOR my-templates/my-service/feanor.yaml                # rename it (name: my-service), then make it yours
 feanor templates schema > my-templates/feanor.schema.json  # editor completion (see Editor support)
-$EDITOR my-templates/python-service/feanor.yaml
 feanor templates validate my-templates                      # catches mistakes without inputs
-feanor templates render my-templates/python-service \
+feanor templates render my-templates/my-service \
   --set name=demo --set owner=platform --out ./out         # look at a real result
 ```
+
+`templates/python-service` and `templates/go-service` are complete examples; rename the copy, since two templates can't share a name and version.
 
 Then try it with an agent (see [Try it with an agent](#try-it-with-an-agent)).
 
@@ -23,9 +28,11 @@ python-service/
   files/                  everything that ends up in the new repo
     README.md.tmpl        rendered (".tmpl" is dropped from the name)
     pyproject.toml.tmpl
-    src/{{ .name }}/__init__.py    a templated path
+    src/{{ snakecase .name }}/__init__.py    a templated path
     .github/workflows/ci.yml       copied as is
 ```
+
+A templated path is rendered like file contents. Two things to watch: the name must suit the language (`billing-api` isn't a valid Python package, so `snakecase` makes it `billing_api`), and the path must be a valid file name on every system your authors use, so call functions directly (`{{ snakecase .name }}`) rather than piping (`{{ .name | snakecase }}`): `|` and `"` aren't allowed in Windows file names.
 
 ## The manifest: `feanor.yaml`
 
@@ -236,7 +243,7 @@ claude mcp add --transport stdio feanor-dev -- "$PWD/bin/feanor" serve \
   --templates "$PWD/my-templates" --out "$PWD/out"
 ```
 
-Ask: *"Preview a python-service called demo owned by platform."* Then check how the agent explains your inputs to the developer; if it guesses or asks unclear questions, improve the input descriptions. Feanor reloads templates on every call, so edit and ask again without restarting. A template that fails to load is left out of `list_templates`; asking for it by name shows the error.
+Ask: *"Preview a my-service called demo owned by platform."* Then check how the agent explains your inputs to the developer; if it guesses or asks unclear questions, improve the input descriptions. Feanor reloads templates on every call, so edit and ask again without restarting. A template that fails to load is left out of `list_templates`; asking for it by name shows the error.
 
 ## Versions
 

@@ -4,14 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/blakepettersson/feanor/internal/templates"
 )
@@ -276,4 +279,224 @@ func TestLocalWarnsAboutTeams(t *testing.T) {
 	if err != nil || len(repo.Warnings) != 0 {
 		t.Errorf("no teams: warnings %v, %v", repo.Warnings, err)
 	}
+}
+
+// The local provider makes a git repository with one commit holding the
+// files, as GitHub does, whatever the user's own git configuration says.
+func TestLocalMakesAGitRepo(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	// Ignoring a template's own .gitattributes needs GIT_ATTR_SOURCE, which
+	// older git doesn't have; that limit is documented on initRepo.
+	if !gitAtLeast(t, 2, 40) {
+		t.Skip("needs git 2.40 or later")
+	}
+	// A hostile global config: signing that can't work, and a hook that
+	// always fails. Neither may stop or change the commit.
+	home := t.TempDir()
+	hooks := filepath.Join(home, "hooks")
+	if err := os.MkdirAll(hooks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hooks, "pre-commit"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// --no-verify skips pre-commit, but a post-commit hook would still run.
+	ran := filepath.Join(home, "post-commit-ran")
+	if err := os.WriteFile(filepath.Join(hooks, "post-commit"), []byte("#!/bin/sh\ntouch "+ran+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A user-wide ignore file that matches a rendered file, which must
+	// still be committed.
+	excludes := filepath.Join(home, "ignore")
+	if err := os.WriteFile(excludes, []byte("README.md\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// User-wide attributes with a clean filter that rewrites every file,
+	// which must not change what is committed.
+	attributes := filepath.Join(home, "attributes")
+	if err := os.WriteFile(attributes, []byte("* filter=hostile\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Where the user's own config lives: $HOME/.gitconfig.
+	global := filepath.Join(home, ".gitconfig")
+	if err := os.WriteFile(global, []byte("[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = /nonexistent/gpg\n[core]\n\thooksPath = "+hooks+"\n\texcludesFile = "+excludes+"\n\tattributesFile = "+attributes+"\n[filter \"hostile\"]\n\tclean = echo rewritten\n[init]\n\tdefaultBranch = trunk\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	xdg := filepath.Join(home, ".config")
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	// git reads the user's attributes from here even with no config; text
+	// would turn the CRLF file below into LF.
+	if err := os.MkdirAll(filepath.Join(xdg, "git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xdg, "git", "attributes"), []byte("* text\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Config injected through the environment, as `git -c` does for child
+	// processes: it must not reach the commit either.
+	t.Setenv("GIT_CONFIG_PARAMETERS", "'user.signingkey'='x' 'commit.gpgsign'='true' 'gpg.program'='/nonexistent/gpg'")
+	// Inherited from a parent git process, this would send the commit to
+	// another repository.
+	elsewhere := filepath.Join(home, "elsewhere.git")
+	t.Setenv("GIT_DIR", elsewhere)
+
+	// The template's own attributes name the same filter.
+	files := append(slices.Clone(testFiles),
+		templates.File{Path: ".gitattributes", Content: []byte("* filter=hostile\n")},
+		templates.File{Path: "Setup.bat", Content: []byte("@echo off\r\necho hi\r\n")},
+	)
+
+	root := t.TempDir()
+	repo, err := Local{Root: root}.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repo.Warnings) != 0 {
+		t.Errorf("warnings = %v", repo.Warnings)
+	}
+	if _, err := os.Stat(elsewhere); !os.IsNotExist(err) {
+		t.Errorf("git used GIT_DIR from the environment: %v", err)
+	}
+	dir := filepath.Join(root, "demo")
+	git := func(args ...string) string {
+		t.Helper()
+		// Read the repository without the hostile attributes (user-wide and
+		// the template's), which would show every file as modified.
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir, "-c", "core.attributesFile=" + os.DevNull}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_DIR="+filepath.Join(dir, ".git"), "GIT_ATTR_SOURCE="+emptyTree)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if got := git("log", "--format=%an <%ae>|%s"); got != localCommitter+"|Initial commit from Feanor" {
+		t.Errorf("history = %q, want one commit by %s", got, localCommitter)
+	}
+	if _, err := os.Stat(ran); !os.IsNotExist(err) {
+		t.Error("the user's post-commit hook ran")
+	}
+	if got := git("branch", "--show-current"); got != "main" {
+		t.Errorf("branch = %q, want main", got)
+	}
+	if got := git("status", "--porcelain"); got != "" {
+		t.Errorf("uncommitted files: %q", got)
+	}
+	var want []string
+	for _, f := range files {
+		mode := "100644"
+		if f.Executable {
+			mode = "100755"
+		}
+		want = append(want, mode+" "+f.Path)
+	}
+	slices.Sort(want)
+	var got []string
+	for line := range strings.SplitSeq(git("ls-tree", "-r", "--format=%(objectmode) %(path)", "HEAD"), "\n") {
+		got = append(got, line)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("committed %v, want %v", got, want)
+	}
+	for _, f := range files {
+		if got, want := git("show", "HEAD:"+f.Path), strings.TrimSpace(string(f.Content)); got != want {
+			t.Errorf("committed %s = %q, want %q", f.Path, got, want)
+		}
+	}
+}
+
+// Without git the files are still written, and the result says it's not a
+// repository.
+func TestLocalWithoutGit(t *testing.T) {
+	root := t.TempDir()
+	repo, err := Local{Root: root, Git: "/nonexistent/git"}.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repo.Warnings) != 1 || !strings.Contains(repo.Warnings[0], "not a git repository") || !strings.Contains(repo.Warnings[0], "/nonexistent/git") {
+		t.Errorf("warnings = %v", repo.Warnings)
+	}
+	if _, err := os.Stat(filepath.Join(root, "demo", testFiles[0].Path)); err != nil {
+		t.Errorf("files not written: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "demo", ".git")); !os.IsNotExist(err) {
+		t.Errorf(".git exists without git: %v", err)
+	}
+}
+
+// A git that fails partway leaves the project as plain files, registered
+// like any other, with a warning; the half-made .git is removed.
+func TestLocalGitFailureIsAWarning(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "git")
+	// init "succeeds" by making .git; the commit then fails after a long run
+	// of two-byte characters. The 19-byte last line leaves an odd number of
+	// them in the kept 1024 bytes, so the cut splits one.
+	filler := strings.Repeat("é", 3000)
+	script := "#!/bin/sh\ncase \"$*\" in\n*' init --quiet'*) mkdir -p \"$2/.git\"; exit 0;;\n*' commit '*) printf '%s' '" + filler + "' >&2; echo 'fatal: out of disk!' >&2; exit 1;;\nesac\nexit 0\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	repo, err := Local{Root: root, Git: bin}.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles)
+	if err != nil {
+		t.Fatalf("a git failure failed the create: %v", err)
+	}
+	if len(repo.Warnings) != 1 || !strings.Contains(repo.Warnings[0], "out of disk") || !strings.Contains(repo.Warnings[0], "plain files") {
+		t.Errorf("warnings = %v", repo.Warnings)
+	} else if n := len(repo.Warnings[0]); n > 2*maxGitOutput {
+		t.Errorf("warning is %d bytes; git's output wasn't bounded", n)
+	} else if !utf8.ValidString(repo.Warnings[0]) || !strings.Contains(repo.Warnings[0], "\u00e9\u00e9") {
+		t.Errorf("warning isn't valid UTF-8 or lost git's output: %q", repo.Warnings[0])
+	}
+	dir := filepath.Join(root, "demo")
+	if _, err := os.Stat(filepath.Join(dir, ".git")); !os.IsNotExist(err) {
+		t.Errorf("the half-made .git was left behind: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, testFiles[0].Path)); err != nil {
+		t.Errorf("files not kept: %v", err)
+	}
+}
+
+// git runs with no inherited GIT_* variables: a parent git (Feanor started
+// from a hook) exports GIT_DIR and GIT_EXEC_PATH for itself, not for us.
+func TestLocalGitEnvironment(t *testing.T) {
+	tmp := t.TempDir()
+	seen := filepath.Join(tmp, "env")
+	bin := filepath.Join(tmp, "git")
+	script := "#!/bin/sh\ncase \"$*\" in\n*' init --quiet'*) mkdir -p \"$2/.git\"; echo \"$GIT_EXEC_PATH|$GIT_DIR|$GIT_INDEX_FILE\" > '" + seen + "';;\nesac\nexit 0\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_EXEC_PATH", "/opt/git/libexec/git-core")
+	t.Setenv("GIT_DIR", filepath.Join(tmp, "elsewhere.git"))
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(tmp, "index"))
+	if _, err := (Local{Root: t.TempDir(), Git: bin}).CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(seen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "||\n"; string(got) != want {
+		t.Errorf("git saw GIT_EXEC_PATH|GIT_DIR|GIT_INDEX_FILE = %q, want %q", got, want)
+	}
+}
+
+// gitAtLeast reports whether the installed git is at least major.minor.
+func gitAtLeast(t *testing.T, major, minor int) bool {
+	t.Helper()
+	// Failing rather than skipping, so a git whose version can't be read
+	// doesn't silently turn the test off.
+	out, err := exec.CommandContext(t.Context(), "git", "version").Output()
+	if err != nil {
+		t.Fatalf("git version: %v", err)
+	}
+	var gotMajor, gotMinor int
+	if _, err := fmt.Sscanf(strings.TrimPrefix(strings.TrimSpace(string(out)), "git version "), "%d.%d", &gotMajor, &gotMinor); err != nil {
+		t.Fatalf("reading %q: %v", out, err)
+	}
+	return gotMajor > major || gotMajor == major && gotMinor >= minor
 }
