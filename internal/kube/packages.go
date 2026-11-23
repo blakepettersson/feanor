@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -23,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
+	coordinationv1 "k8s.io/client-go/kubernetes/typed/coordination/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
 
@@ -52,7 +54,9 @@ var PackagesGVR = schema.GroupVersionResource{Group: Group, Version: Version, Re
 
 // Connection is a client and the namespace whose Packages it reads.
 type Connection struct {
-	Client    dynamic.Interface
+	Client dynamic.Interface
+	// Leases holds the Lease that elects the replica writing status.
+	Leases    coordinationv1.LeasesGetter
 	Namespace string
 }
 
@@ -74,7 +78,12 @@ func Connect(namespace string) (*Connection, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Connection{Client: client, Namespace: namespace}, nil
+	// Only the coordination API group, not the whole typed clientset.
+	leases, err := coordinationv1.NewForConfig(rest)
+	if err != nil {
+		return nil, err
+	}
+	return &Connection{Client: client, Leases: leases, Namespace: namespace}, nil
 }
 
 // Check lists Packages once, so a missing CRD or missing permission fails at
@@ -90,11 +99,42 @@ func Check(ctx context.Context, c *Connection) error {
 	return nil
 }
 
-// WatchPackages calls set with the template refs of every Package in the
-// namespace: once when the initial list has loaded, then whenever a Package
-// is added, changed or removed. It returns when ctx ends, or with an error
-// if the initial list can't be loaded.
-func WatchPackages(ctx context.Context, c *Connection, set func([]oci.Ref) error) error {
+// Packages follows the Package resources in one namespace: Watch feeds
+// their refs to the template source, and WriteStatus reports back what each
+// one resolved to.
+type Packages struct {
+	conn *Connection
+
+	synced chan struct{} // closed once the initial list has loaded
+	lister cache.GenericNamespaceLister
+
+	mu     sync.Mutex
+	latest map[string]oci.RefStatus // by Package name, from Publish
+	kick   chan struct{}            // wakes the status writer
+}
+
+// NewPackages prepares to follow the Packages in conn's namespace.
+func NewPackages(conn *Connection) *Packages {
+	return &Packages{
+		conn:   conn,
+		synced: make(chan struct{}),
+		latest: map[string]oci.RefStatus{},
+		kick:   make(chan struct{}, 1),
+	}
+}
+
+func (p *Packages) wake() {
+	select {
+	case p.kick <- struct{}{}:
+	default: // a check is already pending; it reads the latest state
+	}
+}
+
+// Watch calls set with the template refs of every Package in the namespace:
+// once when the initial list has loaded, then whenever they change. It
+// returns when ctx ends, or with an error if the initial list can't load.
+func (p *Packages) Watch(ctx context.Context, set func([]oci.Ref) error) error {
+	c := p.conn
 	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(c.Client, 0, c.Namespace, nil)
 	informer := factory.ForResource(PackagesGVR)
 	changed := make(chan struct{}, 1)
@@ -103,6 +143,9 @@ func WatchPackages(ctx context.Context, c *Connection, set func([]oci.Ref) error
 		case changed <- struct{}{}:
 		default: // a publish is already pending; it reads the latest state
 		}
+		// Any change, a spec edit that keeps the ref included, may need new
+		// status (observedGeneration).
+		p.wake()
 	}
 	if _, err := informer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    notify,
@@ -125,17 +168,25 @@ func WatchPackages(ctx context.Context, c *Connection, set func([]oci.Ref) error
 		}
 		return fmt.Errorf("the Package resources in namespace %q didn't load within %s; check the API server and that this identity may list and watch packages.%s", c.Namespace, initialSyncTimeout, Group)
 	}
+	p.lister = informer.Lister().ByNamespace(c.Namespace)
+	close(p.synced)
 	slog.Info("watching Package resources", "namespace", c.Namespace)
+	var last []oci.Ref
+	first := true
 	for {
-		objs, err := informer.Lister().ByNamespace(c.Namespace).List(labels.Everything())
+		objs, err := p.lister.List(labels.Everything())
 		if err != nil {
 			return err
 		}
-		refs := templateRefs(objs)
-		// SetRefs reports bad references, but keeps them so that tool calls
-		// can say what is wrong; log and carry on.
-		if err := set(refs); err != nil {
-			slog.Warn("Package resources with unusable references", "err", err)
+		// Status writes are Package updates too; only a change to the refs
+		// themselves needs the source to refresh.
+		if refs := templateRefs(objs); first || !slices.Equal(refs, last) {
+			first, last = false, refs
+			// SetRefs reports bad references, but keeps them so that tool
+			// calls can say what is wrong; log and carry on.
+			if err := set(refs); err != nil {
+				slog.Warn("Package resources with unusable references", "err", err)
+			}
 		}
 		select {
 		case <-ctx.Done():

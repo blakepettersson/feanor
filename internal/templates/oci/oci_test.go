@@ -1076,3 +1076,138 @@ func TestRefChangeKeepsServingDuringFetch(t *testing.T) {
 		t.Errorf("after the fetch: %v, %v", got, err)
 	}
 }
+
+// OnPublish reports each reference's state: loading, then the build, then
+// the build with the latest error when the registry fails, and a bad ref as
+// an error from the start.
+func TestOnPublishReportsEachRef(t *testing.T) {
+	reg, clk := &registryFake{}, newClock()
+	reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0.0")
+	var got [][]RefStatus
+	s, err := New(Options{AllowUnsigned: true, Open: reg.open, Now: clk.now, ResolveInterval: time.Minute,
+		OnPublish: func(st []RefStatus) { got = append(got, st) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	good, bad := Ref{Ref: repo + ":1.0.0", Name: "svc", ID: "u1"}, Ref{Ref: "registry.test/acme/x", Name: "x", ID: "u2"}
+	_ = s.SetRefs([]Ref{good, bad})
+	s.refresh(t.Context())
+	last := got[len(got)-1]
+	if len(last) != 2 || last[0].Ref != good || last[0].Template == nil || last[0].Err != nil {
+		t.Fatalf("after loading: %+v", last)
+	}
+	if last[1].Ref != bad || last[1].Template != nil || last[1].Err == nil {
+		t.Errorf("bad ref: %+v", last[1])
+	}
+
+	reg.down = true
+	clk.advance(time.Hour)
+	s.refresh(t.Context())
+	last = got[len(got)-1]
+	if last[0].Template == nil || last[0].Err == nil {
+		t.Errorf("registry down: want the last good build and the error, got %+v", last[0])
+	}
+}
+
+// With several packages, an earlier one's publish in the same refresh must
+// not drop a package whose ref just changed: until the new ref's first fetch
+// finishes, the installation's previous build is served, and reported as
+// pending.
+func TestRefChangeAmongOthersKeepsServing(t *testing.T) {
+	reg, clk := &registryFake{}, newClock()
+	reg.push(t, "registry.test/acme/other", otherFS(), "2.0.0")
+	reg.push(t, repo, templateFS("1.0.0", "a\n"), "1.0.0")
+	reg.push(t, "registry.test/moved/svc", templateFS("1.0.1", "b\n"), "1.0.1")
+	var s *Source
+	var during []string
+	var pending []bool
+	open := func(repository string) (oras.Target, error) {
+		if repository == "registry.test/moved/svc" {
+			if got, err := s.Get(context.Background(), "svc"); err != nil {
+				during = append(during, err.Error())
+			} else {
+				during = append(during, got.Manifest.Version)
+			}
+		}
+		return reg.open(repository)
+	}
+	var last []RefStatus
+	var err error
+	s, err = New(Options{AllowUnsigned: true, Open: open, Now: clk.now, ResolveInterval: time.Minute,
+		OnPublish: func(st []RefStatus) {
+			last = st
+			for _, r := range st {
+				if r.Ref.Name == "svc" {
+					pending = append(pending, r.Pending)
+				}
+			}
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := Ref{Ref: "registry.test/acme/other:2.0.0", Name: "other", ID: "u-other"}
+	_ = s.SetRefs([]Ref{other, {Ref: repo + ":1.0.0", Name: "svc", ID: "u-svc"}})
+	s.refresh(t.Context())
+
+	clk.advance(time.Hour) // other is due again, so it's fetched (and published) first
+	_ = s.SetRefs([]Ref{other, {Ref: "registry.test/moved/svc:1.0.1", Name: "svc", ID: "u-svc"}})
+	pending = nil
+	s.refresh(t.Context())
+	if !slices.Equal(during, []string{"1.0.0"}) {
+		t.Errorf("svc while its new ref was fetched = %v, want [1.0.0]", during)
+	}
+	if len(pending) < 2 || !pending[0] || pending[len(pending)-1] {
+		t.Errorf("svc pending across publishes = %v, want true then false", pending)
+	}
+	if got, err := s.Get(t.Context(), "svc"); err != nil || got.Manifest.Version != "1.0.1" {
+		t.Errorf("after the fetch: %v, %v", got, err)
+	}
+	for _, r := range last {
+		if r.Ref.Name == "svc" && (r.Pending || r.Template == nil || r.Template.Manifest.Version != "1.0.1") {
+			t.Errorf("final status for svc: %+v", r)
+		}
+	}
+}
+
+// A promotion whose new ref fails reports the failure, and a later move of
+// the ref doesn't fall back to the build from before the failure.
+func TestFailedPromotionDropsTheFallback(t *testing.T) {
+	reg, clk := &registryFake{}, newClock()
+	reg.push(t, "registry.test/acme/other", otherFS(), "2.0.0")
+	reg.push(t, repo, templateFS("1.0.0", "a\n"), "1.0.0")
+	reg.push(t, "registry.test/next/svc", templateFS("1.2.0", "c\n"), "1.2.0")
+	var s *Source
+	var during []string
+	open := func(repository string) (oras.Target, error) {
+		if repository == "registry.test/next/svc" {
+			if got, err := s.Get(context.Background(), "svc"); err != nil {
+				during = append(during, "error")
+			} else {
+				during = append(during, got.Manifest.Version)
+			}
+		}
+		return reg.open(repository)
+	}
+	var err error
+	if s, err = New(Options{AllowUnsigned: true, Open: open, Now: clk.now, ResolveInterval: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	other := Ref{Ref: "registry.test/acme/other:2.0.0", Name: "other", ID: "u-other"}
+	set := func(ref string) {
+		t.Helper()
+		// other comes first and is due each time, so a publish happens
+		// before svc's new ref is fetched.
+		clk.advance(time.Hour)
+		_ = s.SetRefs([]Ref{other, {Ref: ref, Name: "svc", ID: "u"}})
+		s.refresh(t.Context())
+	}
+	set(repo + ":1.0.0")
+	set(repo + ":9.9.9") // no such tag: the promotion fails
+	if _, err := s.Get(t.Context(), "svc"); err == nil {
+		t.Error("a failed promotion still serves the old build")
+	}
+	set("registry.test/next/svc:1.2.0")
+	if !slices.Equal(during, []string{"error"}) {
+		t.Errorf("svc while the next ref was fetched = %v, want [error]: no fallback to 1.0.0", during)
+	}
+}

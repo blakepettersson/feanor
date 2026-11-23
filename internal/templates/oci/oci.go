@@ -85,6 +85,23 @@ type Options struct {
 	Open Opener
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
+	// OnPublish, if set, receives every reference's state each time List and
+	// Get see a new view: for writing Package status. It is called from Run
+	// and must not block.
+	OnPublish func([]RefStatus)
+}
+
+// RefStatus is what one reference resolves to, as of the last publish.
+type RefStatus struct {
+	Ref Ref
+	// Template is the build being served; nil until one has loaded.
+	Template *templates.Template
+	// Err is the latest attempt's error. With a Template, that last good
+	// build is still served; with neither set, the first fetch is pending.
+	Err error
+	// Pending means Ref changed and its first fetch hasn't finished: the
+	// Template is the build this installation served under its previous ref.
+	Pending bool
 }
 
 // Ref is one template package to serve.
@@ -111,6 +128,12 @@ type reference struct {
 	nameFrom   string // what name comes from, for the mismatch message
 	id         string // Ref.ID
 	parseErr   error  // set if raw isn't a usable reference
+	in         Ref    // as given, for RefStatus
+}
+
+type installedBuild struct {
+	id  string
+	tpl *templates.Template
 }
 
 // key identifies a reference's entry. The name is part of it: a Package
@@ -141,6 +164,11 @@ type Source struct {
 	// refreshMu serializes refreshes, and so registry calls, and guards current.
 	refreshMu sync.Mutex
 	current   map[string]*entry // by reference.key
+	// previous is the build each installation (template name, Ref.ID) last
+	// served, so a ref change keeps serving it until the new ref's first
+	// fetch finishes: a promotion doesn't hide the template while it loads.
+	// If that fetch fails, the template is reported as failed instead.
+	previous map[string]installedBuild
 
 	// mu guards everything below and is never held across a registry call,
 	// so reads never wait on a refresh.
@@ -164,6 +192,7 @@ type Source struct {
 	readyOnce sync.Once
 	kick      chan struct{} // wakes Run when refs change
 	readyWait time.Duration // maxReadyWait; shorter in tests
+	onPublish func([]RefStatus)
 }
 
 var _ templates.Source = (*Source)(nil)
@@ -184,10 +213,12 @@ func New(o Options) (*Source, error) {
 		interval:  cmp.Or(o.ResolveInterval, DefaultResolveInterval),
 		now:       o.Now,
 		current:   map[string]*entry{},
+		previous:  map[string]installedBuild{},
 		builds:    map[digest.Digest]*build{},
 		ready:     make(chan struct{}),
 		kick:      make(chan struct{}, 1),
 		readyWait: maxReadyWait,
+		onPublish: o.OnPublish,
 	}
 	if s.open == nil {
 		var err error
@@ -235,7 +266,7 @@ func (s *Source) SetRefs(refs []Ref) error {
 }
 
 func parseRef(in Ref) reference {
-	out := reference{raw: in.Ref, name: in.Name, id: in.ID, nameFrom: "its Package is named"}
+	out := reference{raw: in.Ref, name: in.Name, id: in.ID, in: in, nameFrom: "its Package is named"}
 	r, err := registry.ParseReference(in.Ref)
 	switch {
 	case err != nil:
@@ -458,6 +489,7 @@ func (s *Source) revoke(refs []reference) (revoked bool) {
 			continue
 		}
 		revoked = true
+		delete(s.previous, name)
 		for d, b := range s.builds {
 			if b.tpl.Manifest.Name == name {
 				delete(s.builds, d)
@@ -474,24 +506,41 @@ func (s *Source) revoke(refs []reference) (revoked bool) {
 func (s *Source) publish(refs []reference) {
 	var out []*templates.Template
 	var errs []error
+	statuses := make([]RefStatus, 0, len(refs))
 	served := map[string]bool{}
 	for _, r := range refs {
 		if r.parseErr != nil {
 			errs = append(errs, r.parseErr)
+			statuses = append(statuses, RefStatus{Ref: r.in, Err: r.parseErr})
 			continue
 		}
 		served[r.name] = true
-		e := s.current[r.key()]
+		st := RefStatus{Ref: r.in}
+		if e := s.current[r.key()]; e != nil {
+			st.Template, st.Err = e.tpl, e.err
+		}
+		switch prev, ok := s.previous[r.name]; {
+		case st.Template != nil:
+			s.previous[r.name] = installedBuild{id: r.id, tpl: st.Template}
+		case st.Err != nil:
+			// The new ref failed: the promotion is reported as failed, and
+			// moving the ref again must not bring the old build back.
+			delete(s.previous, r.name)
+		case ok && prev.id == r.id:
+			// Same installation, new ref not fetched yet: keep serving.
+			st.Template, st.Pending = prev.tpl, true
+		}
+		statuses = append(statuses, st)
 		switch {
-		case e == nil || e.tpl == nil && e.err == nil:
+		case st.Template == nil && st.Err == nil:
 			errs = append(errs, fmt.Errorf("%s: still loading; try again shortly", r.raw))
-		case e.tpl == nil:
-			errs = append(errs, e.err)
-		case !slices.ContainsFunc(out, func(t *templates.Template) bool { return t.Digest == e.tpl.Digest }):
+		case st.Template == nil:
+			errs = append(errs, st.Err)
+		case !slices.ContainsFunc(out, func(t *templates.Template) bool { return t.Digest == st.Template.Digest }):
 			// References to the same files list them once: a tag and its pinned
 			// digest, one ref repeated, or two manifests packing the same files
 			// (each push stamps its own creation time, so its own digest).
-			out = append(out, e.tpl)
+			out = append(out, st.Template)
 		}
 	}
 	templates.Sort(out)
@@ -499,6 +548,9 @@ func (s *Source) publish(refs []reference) {
 	s.view, s.viewErrs, s.served = out, errs, served
 	s.published = true
 	s.mu.Unlock()
+	if s.onPublish != nil {
+		s.onPublish(statuses)
+	}
 }
 
 // fetch resolves r and returns its build, from the cache when the digest is

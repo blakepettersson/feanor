@@ -22,6 +22,8 @@ spec:
       additionalPrinterColumns:
         - { name: Type, type: string, jsonPath: .spec.type }
         - { name: Ref, type: string, jsonPath: .spec.ref }
+        - { name: Version, type: string, jsonPath: .status.version }
+        - { name: Ready, type: string, jsonPath: '.status.conditions[?(@.type=="Ready")].reason' }
       schema:
         openAPIV3Schema:
           type: object
@@ -44,6 +46,6 @@ spec:
                     :tag@sha256:... A tag is re-resolved periodically; a pinned
                     reference never is.
             status:
-              # Written by the server in a later release.
+              # Written by the server replica holding the feanor-package-status Lease.
               type: object
               x-kubernetes-preserve-unknown-fields: true

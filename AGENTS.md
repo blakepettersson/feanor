@@ -17,7 +17,7 @@ The developer starting a project. Success = from "I need a new service" to a wor
 cmd/feanor/                 cobra CLI: `serve` (flags, wiring, stdio or Streamable HTTP), `templates validate|render|schema|push`, `version`
 internal/templates/        manifest parsing (YAML), input validation, deterministic rendering, Check, template sources
 internal/templates/oci/    OCI template packages: Source (background refresh, resolve, verify, pull, unpack with limits, cache by digest), Push
-internal/kube/             the ONLY package importing client-go: watches Package resources and feeds their refs to oci.Source
+internal/kube/             the ONLY package importing client-go: watches Package resources, feeds their refs to oci.Source, writes their status under a Lease
 internal/scaffold/         the use case: ListTemplates, Preview, Create
 internal/catalog/          Project, Store interface, MemoryStore, audit events
 internal/catalog/postgres/ Postgres Store (pgx); goose migrations in migrations/, embedded and applied on start
@@ -154,7 +154,7 @@ When a task produced a diff, ask the user once, briefly, whether to run a code r
 
 ## Next steps (in build-plan order)
 
-1. **OCI template source** (design doc: "Template packages in the server"): done except `Package` status. `oci.Source` refreshes in the background (tool calls never wait on a registry), resolves tags to digests, verifies keyless Sigstore bundles with `--trust-policy` (`--allow-unsigned` stays a permanent mode), and records the package in the create audit event. Packages come from `--template-ref` or from `Package` resources (`--watch-packages`, group `feanor.blakepettersson.github.io`, the server's own namespace only, via client-go). Still to do: one replica, holding a Lease, writes `Package` status (resolved digest, content digest, signer, Ready). Possibly later: key-based signatures; the overlay `base` field.
+1. **OCI template source** (design doc: "Template packages in the server"): done. `oci.Source` refreshes in the background, resolves tags to digests, verifies keyless Sigstore bundles with `--trust-policy` (`--allow-unsigned` stays a permanent mode), and records the package in the create audit event. Packages come from `--template-ref` or from `Package` resources (`--watch-packages`, group `feanor.blakepettersson.github.io`, the server's own namespace only); the replica holding the `feanor-package-status` Lease writes each Package's status. Possibly later: key-based signatures; the overlay `base` field; a signed CI run proving keyless verification end to end.
 2. **GitHub polish**: branch protection, team permissions from the `owner` input, a GitHub App token source.
 3. **Discovery**: a GitHub/GitLab connector that imports existing repos (read `.feanor/answers.json` when present), the claims model (source, observed_at, confidence), `search`, richer `get_context_for`.
 4. **Drift and upgrades**: `propose_upgrade` (re-render old and new versions with stored inputs, open the diff as a PR). Re-rendering the old version needs its exact package: store the package repository and manifest digest per project (a catalog column and/or `.feanor/answers.json`, keeping previews deterministic) so the build can be fetched again.

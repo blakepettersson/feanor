@@ -12,8 +12,8 @@ stringData:
   # e.g. the app secret from a CloudNativePG Cluster named feanor-db.
   DATABASE_URL: "postgres://feanor:replace-me@feanor-db-rw:5432/feanor"
 ---
-# Reads Package resources (crd-package.yaml) for --watch-packages, in this
-# namespace only: other namespaces can't add templates.
+# Reads Package resources (crd-package.yaml) for --watch-packages and writes
+# their status, in this namespace only: other namespaces can't add templates.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -27,6 +27,13 @@ rules:
   - apiGroups: [feanor.blakepettersson.github.io]
     resources: [packages]
     verbs: [get, list, watch]
+  # The replica holding the Lease below reports what each Package resolved to.
+  - apiGroups: [feanor.blakepettersson.github.io]
+    resources: [packages/status]
+    verbs: [patch]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

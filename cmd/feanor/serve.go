@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -76,7 +78,7 @@ GITHUB_TOKEN is the token for --provider github.`,
 	f.StringVar(&o.addr, "addr", "127.0.0.1:8080", "listen address for --transport http (use :8080 to listen on all interfaces, e.g. in a container)")
 	f.StringVar(&o.templatesDir, "templates", "./templates", "directory of templates (one per subdirectory)")
 	f.StringArrayVar(&o.templateRefs, "template-ref", nil, "OCI template package to serve instead of --templates, e.g. ghcr.io/acme/templates/go-service:1.0 (repeat for more; pin with @sha256:…)")
-	f.BoolVar(&o.watchPackages, "watch-packages", false, "serve the template packages named by Package resources (in-cluster, or via kubeconfig), instead of --templates")
+	f.BoolVar(&o.watchPackages, "watch-packages", false, "serve the template packages named by Package resources (in-cluster, or via kubeconfig), instead of --templates, and report each one's status")
 	f.StringVar(&o.packagesNS, "packages-namespace", "", "namespace to read Package resources from (default: the pod's own, or the kubeconfig context's)")
 	f.StringVar(&o.trustPolicy, "trust-policy", "", "YAML file of signers whose Sigstore signatures template packages (--template-ref or --watch-packages) must carry")
 	f.BoolVar(&o.allowUnsigned, "allow-unsigned", false, "serve template packages (--template-ref or --watch-packages) without checking signatures (instead of --trust-policy)")
@@ -184,15 +186,17 @@ func (o *serveOptions) run(ctx context.Context) (err error) {
 	var src templates.Source = templates.DirSource{Root: o.templatesDir}
 	if len(o.templateRefs) > 0 || o.watchPackages {
 		opts := oci.Options{Refs: o.templateRefs, AllowUnsigned: o.allowUnsigned, ResolveInterval: o.resolveInterval}
-		var conn *kube.Connection
+		var pkgs *kube.Packages
 		if o.watchPackages {
-			var err error
-			if conn, err = kube.Connect(o.packagesNS); err != nil {
+			conn, err := kube.Connect(o.packagesNS)
+			if err != nil {
 				return err
 			}
 			if err := kube.Check(ctx, conn); err != nil {
 				return err
 			}
+			pkgs = kube.NewPackages(conn)
+			opts.OnPublish = pkgs.Publish
 		}
 		if o.trustPolicy != "" {
 			p, err := oci.LoadPolicy(o.trustPolicy)
@@ -210,12 +214,24 @@ func (o *serveOptions) run(ctx context.Context) (err error) {
 		if err != nil {
 			return err
 		}
+		var identity string
+		if pkgs != nil {
+			// Before any goroutine starts, so failing here leaves none behind.
+			if identity, err = leaseIdentity(); err != nil {
+				return err
+			}
+		}
 		// Registry calls happen here, in the background, until shutdown.
 		go s.Run(ctx)
-		if conn != nil {
+		if pkgs != nil {
 			go func() {
-				if err := kube.WatchPackages(ctx, conn, s.SetRefs); err != nil {
+				if err := pkgs.Watch(ctx, s.SetRefs); err != nil {
 					stop(fmt.Errorf("watching Package resources: %w", err))
+				}
+			}()
+			go func() {
+				if err := pkgs.WriteStatus(ctx, identity); err != nil {
+					stop(fmt.Errorf("writing Package status: %w", err))
 				}
 			}()
 		}
@@ -306,4 +322,21 @@ func serveHTTP(ctx context.Context, log *slog.Logger, server *mcp.Server, addr s
 	// ListenAndServe returns as soon as Shutdown starts; wait for in-flight
 	// requests before the caller closes the catalog.
 	return <-shutdownDone
+}
+
+// leaseIdentity names this replica in the status Lease: the pod name (the
+// hostname in-cluster) plus a random suffix, so a restarted pod with the same
+// name doesn't inherit the old process's leadership.
+func leaseIdentity() (string, error) {
+	host, err := os.Hostname()
+	if err != nil {
+		return "", err
+	}
+	// 32 random bits: only needs to differ between restarts of one pod.
+	const suffixBytes = 4
+	b := make([]byte, suffixBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return host + "_" + hex.EncodeToString(b), nil
 }

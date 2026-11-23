@@ -61,7 +61,7 @@ func (r *recorder) waitFor(t *testing.T, want []oci.Ref) {
 	}
 }
 
-func TestWatchPackages(t *testing.T) {
+func TestWatch(t *testing.T) {
 	scheme := runtime.NewScheme()
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme,
 		map[schema.GroupVersionResource]string{PackagesGVR: "PackageList"},
@@ -72,7 +72,7 @@ func TestWatchPackages(t *testing.T) {
 	rec := &recorder{}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- WatchPackages(ctx, &Connection{Client: client, Namespace: "feanor"}, rec.set) }()
+	go func() { done <- NewPackages(&Connection{Client: client, Namespace: "feanor"}).Watch(ctx, rec.set) }()
 
 	// The initial list: only templates, only this namespace.
 	rec.waitFor(t, []oci.Ref{{Ref: "reg.test/t/go-service:1", Name: "go-service"}})
@@ -110,23 +110,23 @@ func TestWatchPackages(t *testing.T) {
 	select {
 	case err := <-done:
 		if err != nil {
-			t.Errorf("WatchPackages after cancel: %v", err)
+			t.Errorf("Watch after cancel: %v", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("WatchPackages did not return after its context ended")
+		t.Fatal("Watch did not return after its context ended")
 	}
 }
 
 // With no Packages at all, the watch still publishes once, so the template
 // source knows the (empty) set is complete instead of waiting forever.
-func TestWatchPackagesPublishesAnEmptySet(t *testing.T) {
+func TestWatchPublishesAnEmptySet(t *testing.T) {
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
 		map[schema.GroupVersionResource]string{PackagesGVR: "PackageList"})
 	published := make(chan []oci.Ref, 1)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	go func() {
-		_ = WatchPackages(ctx, &Connection{Client: client, Namespace: "feanor"}, func(refs []oci.Ref) error {
+		_ = NewPackages(&Connection{Client: client, Namespace: "feanor"}).Watch(ctx, func(refs []oci.Ref) error {
 			select {
 			case published <- refs:
 			default:
@@ -145,7 +145,7 @@ func TestWatchPackagesPublishesAnEmptySet(t *testing.T) {
 }
 
 // SetRefs errors (a Package with a bad ref) don't stop the watch.
-func TestWatchPackagesContinuesAfterSetError(t *testing.T) {
+func TestWatchContinuesAfterSetError(t *testing.T) {
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
 		map[schema.GroupVersionResource]string{PackagesGVR: "PackageList"},
 		pkg("feanor", "bad", TypeTemplate, "no tag"))
@@ -153,7 +153,7 @@ func TestWatchPackagesContinuesAfterSetError(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	go func() {
-		_ = WatchPackages(ctx, &Connection{Client: client, Namespace: "feanor"}, func(refs []oci.Ref) error {
+		_ = NewPackages(&Connection{Client: client, Namespace: "feanor"}).Watch(ctx, func(refs []oci.Ref) error {
 			_ = rec.set(refs)
 			return fmt.Errorf("bad ref")
 		})

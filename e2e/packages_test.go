@@ -24,7 +24,7 @@ const k3sImage = "rancher/k3s:v1.34.1-k3s1"
 
 // kubectl runs kubectl inside the k3s container; a manifest is copied in
 // first and passed with -f.
-func kubectl(t *testing.T, c *k3s.K3sContainer, manifest string, args ...string) {
+func kubectl(t *testing.T, c *k3s.K3sContainer, manifest string, args ...string) string {
 	t.Helper()
 	ctx := t.Context()
 	if manifest != "" {
@@ -38,6 +38,23 @@ func kubectl(t *testing.T, c *k3s.K3sContainer, manifest string, args ...string)
 	if err != nil || code != 0 {
 		t.Fatalf("kubectl %v: exit %d, %v\n%s", args, code, err, b)
 	}
+	return string(b)
+}
+
+// waitForStatus polls a Package's status (a jsonpath under .status) until
+// it equals want, as the leader writes it asynchronously.
+func waitForStatus(t *testing.T, c *k3s.K3sContainer, name, jsonpath, want string) {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	var got string
+	for time.Now().Before(deadline) {
+		got = strings.TrimSpace(kubectl(t, c, "", "get", "package", name, "-n", "default", "-o", "jsonpath={.status"+jsonpath+"}"))
+		if got == want {
+			return
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	t.Fatalf("package %s status%s = %q, want %q", name, jsonpath, got, want)
 }
 
 // TestWatchPackages serves templates from Package resources in a real
@@ -72,6 +89,7 @@ func TestWatchPackages(t *testing.T) {
 	}
 	kubectl(t, cluster, string(crd), "apply")
 	kubectl(t, cluster, "", "wait", "--for=condition=established", "--timeout=60s", "crd/packages.feanor.blakepettersson.github.io")
+	checkRBAC(t, cluster)
 
 	reg, err := tcregistry.Run(ctx, tcregistry.DefaultImage)
 	t.Cleanup(func() { _ = testcontainers.TerminateContainer(reg) })
@@ -96,6 +114,20 @@ func TestWatchPackages(t *testing.T) {
 	pkg := "apiVersion: feanor.blakepettersson.github.io/v1alpha1\nkind: Package\nmetadata:\n  name: go-service\n  namespace: default\nspec:\n  type: template\n  ref: " + ref + "\n"
 	kubectl(t, cluster, pkg, "apply")
 	waitForTemplates(t, cs, []string{"go-service"})
+
+	// The replica holding the Lease (this one) reports what it resolved.
+	waitForStatus(t, cluster, "go-service", `.conditions[?(@.type=="Ready")].reason`, "Loaded")
+	waitForStatus(t, cluster, "go-service", ".version", "0.2.0")
+	waitForStatus(t, cluster, "go-service", ".observedGeneration", "1")
+	digest := strings.TrimSpace(kubectl(t, cluster, "", "get", "package", "go-service", "-n", "default", "-o", "jsonpath={.status.manifestDigest}"))
+	if !strings.HasPrefix(digest, "sha256:") {
+		t.Errorf("status.manifestDigest = %q", digest)
+	}
+	// A Package whose package can't be loaded says why.
+	broken := "apiVersion: feanor.blakepettersson.github.io/v1alpha1\nkind: Package\nmetadata:\n  name: broken\n  namespace: default\nspec:\n  type: template\n  ref: " + host + "/feanor/missing:1\n"
+	kubectl(t, cluster, broken, "apply")
+	waitForStatus(t, cluster, "broken", `.conditions[?(@.type=="Ready")].status`, "False")
+	kubectl(t, cluster, "", "delete", "package", "broken", "-n", "default")
 
 	kubectl(t, cluster, "", "delete", "package", "go-service", "-n", "default")
 	waitForTemplates(t, cs, []string{})
@@ -159,5 +191,56 @@ func waitForTemplates(t *testing.T, cs *mcp.ClientSession, want []string) {
 			t.Fatalf("templates %v, want %v", got, want)
 		case <-time.After(200 * time.Millisecond):
 		}
+	}
+}
+
+// checkRBAC applies deploy/k8s/feanor.yaml in its own namespace and asks the
+// API server whether its service account may do what the server does: the
+// rest of this test runs as cluster admin, which would hide a missing verb.
+func checkRBAC(t *testing.T, c *k3s.K3sContainer) {
+	t.Helper()
+	manifest, err := os.ReadFile(filepath.Join(repoRoot, "deploy", "k8s", "feanor.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only the RBAC documents: the Deployment would start a pod nobody uses.
+	var rbac []string
+	for doc := range strings.SplitSeq(string(manifest), "\n---\n") {
+		for _, kind := range []string{"kind: ServiceAccount", "kind: Role\n", "kind: RoleBinding"} {
+			if strings.Contains(doc, kind) {
+				rbac = append(rbac, doc)
+				break
+			}
+		}
+	}
+	if len(rbac) != 3 {
+		t.Fatalf("found %d of the 3 RBAC documents in feanor.yaml", len(rbac))
+	}
+	kubectl(t, c, "", "create", "namespace", "rbac-check")
+	kubectl(t, c, strings.Join(rbac, "\n---\n"), "apply", "-n", "rbac-check")
+	as := "--as=system:serviceaccount:rbac-check:feanor"
+	for _, verb := range [][]string{
+		{"get", "packages.feanor.blakepettersson.github.io"},
+		{"list", "packages.feanor.blakepettersson.github.io"},
+		{"watch", "packages.feanor.blakepettersson.github.io"},
+		{"patch", "packages.feanor.blakepettersson.github.io", "--subresource=status"},
+		{"get", "leases.coordination.k8s.io"},
+		{"create", "leases.coordination.k8s.io"},
+		{"update", "leases.coordination.k8s.io"},
+	} {
+		args := append([]string{"auth", "can-i", "-n", "rbac-check", as}, verb...)
+		if got := strings.TrimSpace(kubectl(t, c, "", args...)); got != "yes" {
+			t.Errorf("service account can't %v: %s", verb, got)
+		}
+	}
+	// And nothing in another namespace.
+	// can-i exits 1 for "no"; any other failure must not pass as a denial.
+	code, out, err := c.Exec(t.Context(), []string{"kubectl", "auth", "can-i", "-n", "default", as, "list", "packages.feanor.blakepettersson.github.io"}, tcexec.Multiplexed())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(out)
+	if got := strings.TrimSpace(string(b)); code == 0 || got != "no" {
+		t.Errorf("service account outside its namespace: can-i = %q (exit %d), want no", got, code)
 	}
 }
