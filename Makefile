@@ -1,4 +1,4 @@
-.PHONY: tidy test test-e2e vet lint fmt schema run run-http build docker
+.PHONY: dev dev-down tidy test test-e2e vet lint fmt schema run run-http build docker
 
 VERSION ?= dev
 
@@ -38,6 +38,15 @@ run:
 
 run-http:
 	go run ./cmd/feanor serve --transport http
+
+# Local harness, all local processes: an in-memory OCI registry, the Package
+# CRD and one Package per bundled template in your local cluster, and feanor
+# as a local binary serving MCP at http://127.0.0.1:8090/mcp. See the Tiltfile.
+dev:
+	tilt up
+
+dev-down:
+	tilt down
 
 build:
 	CGO_ENABLED=0 go build -ldflags "-X main.version=$(VERSION)" -o bin/feanor ./cmd/feanor
