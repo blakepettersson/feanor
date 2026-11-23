@@ -65,10 +65,11 @@ linters:
     presets:
       - std-error-handling
     rules:
-      # Tests build files and run binaries from paths they control.
+      # Tests build files and run binaries from paths they control; the
+      # signed-package test's inputs come from its own CI workflow.
       - path: _test\.go
         linters: [gosec]
-        text: "G(204|301|304|306)"
+        text: "G(204|301|304|306|702|703)"
 
 formatters:
   enable:
