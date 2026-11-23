@@ -1,0 +1,244 @@
+# Writing templates
+
+A template is what Forge turns into a new repository. Developers never see it directly: they ask their agent for "a new Go service called billing-api", the agent previews it from your template, and Forge creates the repo when they confirm. Your job as a template author is to make that one conversation produce a repo your organisation is happy with.
+
+## Quick start
+
+```sh
+cp -r templates/go-service my-templates/python-service   # start from the example
+$EDITOR my-templates/python-service/forge.yaml
+forge templates validate my-templates                      # catches mistakes without inputs
+forge templates render my-templates/python-service \
+  --set name=demo --set owner=platform --out ./out         # look at a real result
+```
+
+Then try it with an agent (see [Try it with an agent](#try-it-with-an-agent)).
+
+## Layout
+
+```
+python-service/
+  forge.yaml              the manifest: name, version, inputs, repo settings, conditions
+  files/                  everything that ends up in the new repo
+    README.md.tmpl        rendered (".tmpl" is dropped from the name)
+    pyproject.toml.tmpl
+    src/{{ .name }}/__init__.py    a templated path
+    .github/workflows/ci.yml       copied as is
+```
+
+## The manifest: `forge.yaml`
+
+```yaml
+name: python-service
+version: 1.0.0
+title: Python service
+description: FastAPI service with CI and an optional Dockerfile.
+
+inputs:
+  - name: name
+    type: string
+    description: "Repository and service name: lowercase letters, digits and dashes."
+    required: true
+    pattern: "^[a-z][a-z0-9-]{1,38}[a-z0-9]$"
+    example: billing-api
+  - name: owner
+    type: string
+    description: Owning team, as a GitHub team slug such as platform or payments.
+    required: true
+    pattern: "^[a-z0-9][a-z0-9-]*$"
+    example: payments
+  - name: tier
+    type: string
+    description: Support tier.
+    enum: ["1", "2", "3"]
+    default: "3"
+  - name: with_docker
+    type: bool
+    description: Include a Dockerfile.
+    default: true
+
+repo:
+  name: "{{ .name }}"
+  description: "{{ .name }}, owned by {{ .owner }}"
+  private: true
+  topics: [python, "team-{{ .owner }}"]
+
+conditions:
+  Dockerfile.tmpl: "{{ .with_docker }}"
+```
+
+A `forge.json` with the same fields also works (YAML is a superset of JSON), but not both in one template. Forge reads YAML 1.2, so `on`, `off`, `yes` and `no` are plain text. Unknown keys are errors, and so are duplicate keys in YAML, so a misspelt or repeated key fails loudly instead of being ignored. One manifest is one YAML document: a second, non-empty `---` document is an error.
+
+### Top-level fields
+
+| Field | Required | |
+| --- | --- | --- |
+| `name` | yes | Lowercase letters, digits and dashes. What developers and agents ask for. |
+| `version` | yes | Semver (`1.2.0`; a leading `v` is optional). See [Versions](#versions). |
+| `title`, `description` | no | Shown by `list_templates`; write them for the developer choosing a template. |
+| `inputs` | no | What the developer provides. |
+| `repo` | yes | The repository's settings. `repo.name` is required. |
+| `conditions` | no | Files to include only sometimes. |
+
+### Inputs
+
+| Field | |
+| --- | --- |
+| `name` | Lowercase letters, digits and `_`, starting with a letter (`module_prefix`, not `module-prefix`). This is the name you use in templates: `{{ .module_prefix }}`. |
+| `type` | `string` (the default), `int` or `bool`. Values are converted, so `"8080"` works for an `int` and `"false"` for a `bool`. |
+| `description` | The agent shows this to the developer, so say what the input is for and what a good value looks like. |
+| `required` | The developer must give a value. An empty string doesn't count. |
+| `default` | Used when no value is given. It must itself satisfy `pattern` and `enum`. |
+| `example` | A realistic value. It is never filled in for the developer; agents see it in `list_templates`. Every required input without a default needs one: `forge templates validate` renders with it. Like `default`, it must satisfy `type`, `pattern` and `enum`. |
+| `pattern` | A Go regular expression the value must match. Anchor it (`^…$`): unanchored patterns match any value containing a match. Not applied to an empty optional value. |
+| `enum` | The allowed values (strings). Not applied to an empty optional value. |
+
+Every problem with the inputs is reported at once, so the agent can fix them all in one go.
+
+Things to know:
+
+- **Declare an `owner` input.** It becomes the project's owner in the catalog, which is what `list_projects` filters on and `get_context_for` reports. Without it, the owner is whoever created the project.
+- **Inputs end up in the repo and the catalog.** They're recorded in `.forge/answers.json` (committed to every generated repo) and stored in the catalog. Never declare an input for a password, token or other secret.
+- **String inputs are single-line and at most 1 KiB.** Control characters such as newlines are rejected, so a value can't add lines of its own to `go.mod`, `CODEOWNERS` or a workflow.
+
+### `repo`
+
+| Field | Default | |
+| --- | --- | --- |
+| `name` | | The repository name. Usually `"{{ .name }}"`. Must be a valid GitHub name (letters, digits, `.`, `_`, `-`; at most 100 characters) and not already in the catalog. |
+| `description` | | One line. GitHub limits it to 350 characters. |
+| `private` | `true` | Repositories are private unless you say otherwise. |
+| `topics` | | GitHub topics. A topic that renders empty is dropped. |
+
+All of these except `private` can use template expressions.
+
+### `conditions`
+
+Maps a path under `files/` to an expression. The file is included only when the expression renders to `true`; `false` or an empty result skips it, anything else is an error.
+
+```yaml
+conditions:
+  Dockerfile.tmpl: "{{ .with_docker }}"
+  .github/workflows/deploy.yml: '{{ eq .tier "1" }}'
+```
+
+### YAML pitfalls
+
+- **Quote anything that starts with `{{`.** Unquoted, YAML reads `{` as the start of a map: `name: {{ .name }}` is a parse error; `name: "{{ .name }}"` works.
+- **Quote numbers and `true`/`false` when you mean text.** `1.10` is a number and `true` is a boolean. Where Forge expects text, that's an error naming the field (`version: want string, got number; quote the value`), never a silent `"1.1"`. Write `version: "1.10"` and `enum: ["true", "false"]`; `version: 1.10.0` is fine as it is. A `default` has no fixed type, so quote it when it's text that looks like a number or boolean.
+- **Quote patterns** so backslashes and `:` survive: `pattern: "^[a-z]+\\d$"`.
+- **Quote text containing ` #`.** Unquoted, everything from ` #` on is a comment and silently dropped: `description: Port # to use` gives `Port`.
+
+## Files
+
+- **Files ending in `.tmpl` are rendered**, and the suffix is dropped (`main.go.tmpl` becomes `main.go`).
+- **Every other file is copied byte for byte.** GitHub Actions workflows with `${{ github.sha }}` need no escaping, as long as the file doesn't end in `.tmpl`.
+- **Paths can be templated:** `src/{{ .name }}/__init__.py`. A path that renders empty is skipped, which is another way to make a file optional.
+- **The executable bit is kept.** `chmod +x files/scripts/setup.sh` and the generated file is executable too.
+- **Not allowed:** symlinks, paths that escape the project (`../`), paths inside `.git`, and `.forge/answers.json` (Forge writes that one).
+
+## The template language
+
+Templates use Go's [`text/template`](https://pkg.go.dev/text/template) with the [Sprig](https://masterminds.github.io/sprig/) function library, limited to its deterministic ("hermetic") functions: nothing that reads the clock, the environment or the network, or generates random values or keys. The same inputs always give the same output, which is what lets Forge check at create time that the template hasn't changed since the developer saw the preview.
+
+Available data:
+
+| | |
+| --- | --- |
+| `{{ .name }}`, `{{ .owner }}`, ... | Every input, by name, converted to its type. |
+| `{{ ._template.name }}`, `{{ ._template.version }}`, `{{ ._template.digest }}` | The template itself. |
+
+Referring to something that doesn't exist (`{{ .nmae }}`) is an error, not an empty string.
+
+Some patterns:
+
+```
+module {{ .module_prefix }}/{{ .name }}
+
+{{- if .with_docker }}
+docker: true
+{{- end }}
+
+{{ .description | default "No description yet." }}
+{{ .name | upper }}   {{ .name | replace "-" "_" }}   {{ .owner | trimPrefix "team-" }}
+```
+
+`{{-` and `-}}` trim the whitespace (including newlines) before or after an action, which keeps conditionals from leaving blank lines.
+
+## Every project records where it came from
+
+Forge adds `.forge/answers.json` to every project:
+
+```json
+{
+  "template": "python-service",
+  "version": "1.0.0",
+  "digest": "sha256:…",
+  "inputs": {"name": "billing-api", "owner": "payments", "tier": "3", "with_docker": true}
+}
+```
+
+It's how Forge will recognise projects later (upgrades, discovery), so don't remove it from generated repos.
+
+## Validate and render
+
+```sh
+forge templates validate [DIR...]
+```
+
+Each DIR is a template or a directory of templates (default `./templates`). It loads every template exactly as the server does, then renders it with the inputs a developer would most likely send: required inputs get their default or `example` (a required input with neither fails validation), and optional inputs are left out, as they usually are, so they get their default if they have one. The render uses values you wrote. That catches:
+
+- YAML and manifest errors, unknown keys, invalid defaults and examples
+- template syntax errors, unknown functions and misspelt input names (every template string is tried, and all problems are listed)
+- conditions that don't give `true` or `false`, duplicate output paths, paths inside `.git` or escaping the project, an invalid repository name
+- symlinks and other files that aren't allowed
+- two templates with the same name and version
+
+It only tries one set of values, so it can't catch a problem that shows up for other values (an optional input that is given, a condition that breaks for one tier, a path that escapes for some input). Files a render would skip with these values are still checked for syntax. Use `render` to try other values:
+
+```sh
+forge templates render DIR --set name=demo --set owner=platform [--set key=value ...] [--out ./out]
+```
+
+It shows the repo settings and file list. With `--out`, it also writes the project to `./out/demo` so you can open it, build it and run its tests. Nothing is registered in a catalog.
+
+Run `validate` in CI on your templates repository, with a `forge` binary built from this repository (`make build`):
+
+```yaml
+- run: ./bin/forge templates validate ./templates
+```
+
+## Try it with an agent
+
+```sh
+make build
+claude mcp add --transport stdio forge-dev -- "$PWD/bin/forge" serve \
+  --templates "$PWD/my-templates" --out "$PWD/out"
+```
+
+Ask: *"Preview a python-service called demo owned by platform."* Then check how the agent explains your inputs to the developer; if it guesses or asks unclear questions, improve the input descriptions. Forge reloads templates on every call, so edit and ask again without restarting. A template that fails to load is left out of `list_templates`; asking for it by name shows the error.
+
+## Versions
+
+- **Bump `version` on every change.** Previews record the template's digest, and a preview made against older content can't be created; the agent is told to preview again.
+- **Several versions can live side by side**, one per directory with the same `name`:
+
+  ```
+  templates/python-service-v1/forge.yaml    name: python-service, version: 1.4.0
+  templates/python-service-v2/forge.yaml    name: python-service, version: 2.0.0
+  ```
+
+  `python-service` picks the highest stable version; `python-service@1.4.0` pins one.
+- **Pre-releases are opt-in while a stable version exists.** With `2.0.0` and `2.1.0-rc.1` side by side, a bare `python-service` gets `2.0.0`, and only `python-service@2.1.0-rc.1` gets the rc, so a few teams can try it first. A template that only has pre-releases is served for a bare name too.
+
+## Publishing
+
+Today Forge serves templates from a directory (`--templates`). In-cluster that's `/templates`, copied into the image from this repository's `templates/` directory, so publishing a template means adding it there and rolling out a new image (or mounting your own directory over `/templates`). `forge serve --allow python-service,go-service` limits which templates are offered.
+
+Publishing templates as signed OCI artifacts, independent of Forge releases, is next on the roadmap.
+
+## Not supported yet
+
+- Multi-line inputs, list inputs and inputs that depend on other inputs.
+- Steps after the repo is created (branch protection, team access, secrets).
+- Updating projects when their template changes (planned as `propose_upgrade`).

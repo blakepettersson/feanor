@@ -2,7 +2,7 @@
 //
 // A template is a directory (later: an OCI artifact) containing:
 //
-//	forge.json     the manifest: name, version, inputs, repo settings, conditions
+//	forge.yaml     the manifest: name, version, inputs, repo settings, conditions
 //	files/         the project files. Files ending in .tmpl are rendered with
 //	               text/template and the suffix is stripped; all other files are
 //	               copied verbatim (so GitHub Actions' ${{ }} needs no escaping).
@@ -17,6 +17,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -24,6 +28,7 @@ import (
 	"strings"
 	"unicode"
 
+	"go.yaml.in/yaml/v3"
 	"golang.org/x/mod/semver"
 )
 
@@ -33,7 +38,10 @@ const MaxStringInput = 1024
 
 const (
 	// ManifestFile is the manifest's file name at the template root.
-	ManifestFile = "forge.json"
+	ManifestFile = "forge.yaml"
+	// LegacyManifestFile is still read when ManifestFile is absent. YAML is a
+	// superset of JSON, so it parses the same way.
+	LegacyManifestFile = "forge.json"
 	// FilesDir holds the files that make up a generated project.
 	FilesDir = "files"
 	// TemplateSuffix marks files whose content is rendered.
@@ -60,8 +68,12 @@ type Input struct {
 	Description string    `json:"description,omitempty"`
 	Required    bool      `json:"required,omitempty"`
 	Default     any       `json:"default,omitempty"`
-	Pattern     string    `json:"pattern,omitempty"`
-	Enum        []string  `json:"enum,omitempty"`
+	// Example illustrates a value for developers and agents; it is never a
+	// value to submit. `forge templates validate` renders required inputs
+	// with it when there is no default.
+	Example any      `json:"example,omitempty"`
+	Pattern string   `json:"pattern,omitempty"`
+	Enum    []string `json:"enum,omitempty"`
 
 	re *regexp.Regexp
 }
@@ -74,7 +86,7 @@ type RepoTemplate struct {
 	Topics      []string `json:"topics,omitempty"`
 }
 
-// Manifest is the parsed forge.json.
+// Manifest is the parsed forge.yaml.
 type Manifest struct {
 	Name        string       `json:"name"`
 	Version     string       `json:"version"`
@@ -92,18 +104,86 @@ var (
 	tmplNameRe = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
 )
 
-// ParseManifest decodes and validates a manifest.
+// ParseManifest decodes and validates a manifest, in YAML or JSON. Unknown
+// and duplicate keys are errors, so a misspelt key fails loudly.
 func ParseManifest(b []byte) (*Manifest, error) {
-	dec := json.NewDecoder(bytes.NewReader(b))
+	// Valid JSON is decoded as JSON: YAML rejects some valid JSON (the \/
+	// escape), and existing forge.json files must keep loading.
+	j := b
+	if !json.Valid(b) {
+		// yaml.v3 follows YAML 1.2: on/off/yes/no stay strings, and duplicate
+		// keys are errors.
+		docs := yaml.NewDecoder(bytes.NewReader(b))
+		var doc any
+		if err := docs.Decode(&doc); err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("parse manifest: %w", err)
+		}
+		for {
+			var extra any
+			err := docs.Decode(&extra)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return nil, fmt.Errorf("parse manifest: %w", err)
+			}
+			if extra != nil { // an empty document after a trailing --- is fine
+				return nil, errors.New("parse manifest: more than one YAML document (a --- line); a manifest is one document")
+			}
+		}
+		var err error
+		if j, err = json.Marshal(doc); err != nil {
+			return nil, fmt.Errorf("parse manifest: %w", err)
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(j))
 	dec.DisallowUnknownFields()
 	var m Manifest
 	if err := dec.Decode(&m); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", ManifestFile, err)
+		if te, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
+			field := te.Field
+			if field == "" {
+				field = "the manifest"
+			}
+			msg := fmt.Sprintf("parse manifest: %s: want %s, got %s", field, te.Type, te.Value)
+			if te.Type.Kind() == reflect.String {
+				msg += "; quote the value (YAML reads 1.10 as a number and true/false as booleans)"
+			}
+			return nil, errors.New(msg)
+		}
+		return nil, fmt.Errorf("parse manifest: %w", err)
 	}
 	if err := m.validate(); err != nil {
-		return nil, fmt.Errorf("invalid %s: %w", ManifestFile, err)
+		return nil, fmt.Errorf("invalid manifest: %w", err)
 	}
 	return &m, nil
+}
+
+// manifestPath returns which manifest file fsys has.
+func manifestPath(fsys fs.FS) (string, error) {
+	_, errYAML := fs.Stat(fsys, ManifestFile)
+	_, errJSON := fs.Stat(fsys, LegacyManifestFile)
+	if _, err := fs.Stat(fsys, "forge.yml"); err == nil && errYAML != nil && errJSON != nil {
+		return "", fmt.Errorf("found forge.yml; name it %s", ManifestFile)
+	}
+	switch {
+	case errYAML == nil && errJSON == nil:
+		return "", fmt.Errorf("both %s and %s exist; keep one", ManifestFile, LegacyManifestFile)
+	case errYAML == nil:
+		return ManifestFile, nil
+	case errJSON == nil:
+		return LegacyManifestFile, nil
+	}
+	return "", fmt.Errorf("no %s: %w", ManifestFile, fs.ErrNotExist)
+}
+
+// HasManifest reports whether dir looks like a template (it has a manifest).
+func HasManifest(dir string) bool {
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		return false
+	}
+	_, err := manifestPath(os.DirFS(dir))
+	return err == nil || !errors.Is(err, fs.ErrNotExist)
 }
 
 func (m *Manifest) validate() error {
@@ -143,16 +223,22 @@ func (m *Manifest) validate() error {
 			}
 			in.re = re
 		}
-		if in.Default != nil {
-			d, err := in.coerce(in.Default)
+		for _, v := range []struct {
+			field string
+			value any
+		}{{"default", in.Default}, {"example", in.Example}} {
+			if v.value == nil {
+				continue
+			}
+			c, err := in.coerce(v.value)
 			if err != nil {
-				errs = append(errs, fmt.Errorf("input %q: bad default: %w", in.Name, err))
-			} else if s, ok := d.(string); ok && s != "" {
+				errs = append(errs, fmt.Errorf("input %q: bad %s: %w", in.Name, v.field, err))
+			} else if s, ok := c.(string); ok && s != "" {
 				if len(in.Enum) > 0 && !slices.Contains(in.Enum, s) {
-					errs = append(errs, fmt.Errorf("input %q: default %q is not one of %s", in.Name, s, strings.Join(in.Enum, ", ")))
+					errs = append(errs, fmt.Errorf("input %q: %s %q is not one of %s", in.Name, v.field, s, strings.Join(in.Enum, ", ")))
 				}
 				if in.re != nil && !in.re.MatchString(s) {
-					errs = append(errs, fmt.Errorf("input %q: default %q does not match %s", in.Name, s, in.Pattern))
+					errs = append(errs, fmt.Errorf("input %q: %s %q does not match %s", in.Name, v.field, s, in.Pattern))
 				}
 			}
 		}

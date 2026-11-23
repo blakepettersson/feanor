@@ -28,7 +28,7 @@ func semverOf(v string) string {
 // Template is a loaded, validated template.
 type Template struct {
 	Manifest *Manifest
-	// FS is rooted at the template directory (it contains forge.json and files/).
+	// FS is rooted at the template directory (it contains forge.yaml and files/).
 	FS fs.FS
 	// Digest is a content digest over every file in the template, so a project
 	// can record exactly what it was generated from. When templates come from
@@ -52,7 +52,11 @@ type Source interface {
 
 // Load reads and validates a template from fsys.
 func Load(fsys fs.FS) (*Template, error) {
-	b, err := fs.ReadFile(fsys, ManifestFile)
+	name, err := manifestPath(fsys)
+	if err != nil {
+		return nil, err
+	}
+	b, err := fs.ReadFile(fsys, name)
 	if err != nil {
 		return nil, err
 	}
@@ -145,10 +149,10 @@ func (s DirSource) load() ([]*Template, []error, error) {
 			continue
 		}
 		dir := filepath.Join(s.Root, e.Name())
-		if _, err := os.Stat(filepath.Join(dir, ManifestFile)); err != nil {
+		if !HasManifest(dir) {
 			continue
 		}
-		t, err := loadDir(dir)
+		t, err := LoadDir(dir)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", e.Name(), err))
 			continue
@@ -171,10 +175,10 @@ func (s DirSource) load() ([]*Template, []error, error) {
 	return out, errs, nil
 }
 
-// loadDir reads a template directory once, through an os.Root so nothing
+// LoadDir reads a template directory once, through an os.Root so nothing
 // outside dir can be reached, into memory. The digest and every later render
 // then see the same bytes, even if the directory changes in between.
-func loadDir(dir string) (*Template, error) {
+func LoadDir(dir string) (*Template, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, err

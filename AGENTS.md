@@ -14,8 +14,8 @@ The developer starting a project. Success = from "I need a new service" to a wor
 ## Layout
 
 ```
-cmd/forge/                 cobra CLI: `serve` (flags, wiring, stdio or Streamable HTTP) and `version`
-internal/templates/        manifest parsing, input validation, deterministic rendering, template sources
+cmd/forge/                 cobra CLI: `serve` (flags, wiring, stdio or Streamable HTTP), `templates validate|render`, `version`
+internal/templates/        manifest parsing (YAML), input validation, deterministic rendering, Check, template sources
 internal/scaffold/         the use case: ListTemplates, Preview, Create
 internal/catalog/          Project, Store interface, MemoryStore, audit events
 internal/catalog/postgres/ Postgres Store (pgx); goose migrations in migrations/, embedded and applied on start
@@ -44,7 +44,7 @@ make build && claude mcp add --transport stdio forge -- "$PWD/bin/forge" serve -
 ## Decisions already made (don't relitigate without asking)
 
 - **Go**, MCP Go SDK v1.8.x (`github.com/modelcontextprotocol/go-sdk/mcp`). TypeScript only for future MCP Apps UI bundles.
-- **Templates**: Go `text/template` + **Sprig hermetic** functions (`sprig.HermeticTxtFuncMap()`). No Jinja. Only files ending `.tmpl` are rendered (suffix stripped); everything else is copied verbatim, so `${{ }}` in GitHub Actions needs no escaping. Paths may contain `{{ }}`. `conditions` in `forge.json` include or skip files.
+- **Templates**: Go `text/template` + **Sprig hermetic** functions (`sprig.HermeticTxtFuncMap()`). No Jinja. Only files ending `.tmpl` are rendered (suffix stripped); everything else is copied verbatim, so `${{ }}` in GitHub Actions needs no escaping. Paths may contain `{{ }}`. `conditions` in `forge.yaml` (`forge.json` still accepted) include or skip files. The author guide is `docs/templates.md`.
 - **Rendering must stay deterministic.** Previews are stateless: `preview_id` encodes template name, version, digest and inputs; `create_project` re-renders and refuses if the digest changed. Never add non-hermetic functions.
 - Every generated project gets `.forge/answers.json` (template, version, digest, inputs). It powers upgrades and rediscovery.
 - **Storage**: Postgres (CloudNativePG in-cluster). `DATABASE_URL` unset → in-memory store for local dev.
@@ -89,7 +89,7 @@ Comments are for a future reader who has only this repository.
 ### Security
 
 - Filesystem access goes through `os.Root` (`os.OpenRoot`) scoped to the directory being read or written, never string-prefix checks on joined paths.
-- Templates are read once into memory (`templates.loadDir`), so the digest covers exactly what gets rendered.
+- Templates are read once into memory (`templates.LoadDir`), so the digest covers exactly what gets rendered.
 - Validate every input at the boundary and bound its size (see `templates.MaxStringInput`). Inputs are data, never template code.
 - Never send `GITHUB_TOKEN` (or any credential) over plain HTTP to a non-loopback host.
 
@@ -130,8 +130,9 @@ All changes need tests, and tests must be able to fail: use distinct values per 
 | The schema | Add a new `NNNNN_name.sql` migration (never edit an applied one); `make test-e2e` |
 | SQL queries in `catalog/postgres` | Same behaviour in `MemoryStore` (`catalog.Filter.Matches`); `make test-e2e` |
 | A tool, its inputs or outputs | The README tools table; the e2e decode structs in `e2e/mcp_test.go` |
+| The manifest format or template rules | `docs/templates.md`, and `templates.Check` if `validate` should catch it |
 | A flag or env var | The README flags table, the doc comment at the top of `cmd/forge/main.go` and `forge serve`'s help text; `deploy/k8s/forge.yaml` and the `Dockerfile` CMD if in-cluster needs it |
-| A bundled template | Bump its `version` (semver); the digest changes, so earlier previews stop being creatable |
+| A bundled template | Bump its `version` (semver); the digest changes, so earlier previews stop being creatable. `forge templates validate` (also run by `TestTemplatesValidate`) |
 | Dependencies | `make tidy` (both modules) |
 | The Go version | `go.mod` in both modules, the `Dockerfile` base image, and the README |
 

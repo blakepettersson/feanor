@@ -87,7 +87,7 @@ func newRootCmd() *cobra.Command {
 		}
 		return err
 	})
-	root.AddCommand(newServeCmd(), newVersionCmd())
+	root.AddCommand(newServeCmd(), newTemplatesCmd(), newVersionCmd())
 	return root
 }
 

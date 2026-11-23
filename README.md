@@ -58,23 +58,23 @@ With it, Forge applies any pending schema migrations on start ([goose](https://g
 
 ```
 templates/my-template/
-  forge.json        name, version, inputs, repo settings, conditions
+  forge.yaml        name, version, inputs, repo settings, conditions
   files/            project files; *.tmpl files are rendered, others copied verbatim
 ```
 
-Templates use Go `text/template` with [Sprig](https://pkg.go.dev/github.com/Masterminds/sprig/v3)'s hermetic functions. See `templates/go-service` for a complete example.
+```sh
+forge templates validate ./templates                                  # check every template
+forge templates render templates/go-service --set name=demo --set owner=platform --out ./out
+```
 
-- `version` must be semver (`1.2.0`; a leading `v` is optional).
-- Several versions of a template can sit side by side in different directories. `name@version` picks one exactly; a bare `name` picks the highest stable version.
-- Symlinks under a template are rejected: the template digest must cover everything that gets rendered.
-- A template that fails to load is left out of `list_templates`; asking for it by name returns the load error.
-- String inputs are single-line and at most 1 KiB. Rendered paths may not enter `.git`.
-- Never declare an input for a secret: inputs are stored in the catalog and committed to `.forge/answers.json` in every generated repo.
+**[docs/templates.md](docs/templates.md)** is the full guide: the manifest reference, the template language, validating and rendering, versions and publishing. `templates/go-service` is a complete example.
 
 ## Commands and flags
 
 ```sh
-forge serve [flags]   # run the MCP server
+forge serve [flags]                     # run the MCP server
+forge templates validate [DIR...]       # check templates (see docs/templates.md)
+forge templates render DIR --set k=v    # render one with inputs
 forge version
 ```
 

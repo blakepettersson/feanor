@@ -204,7 +204,7 @@ func TestCreateProjectFlow(t *testing.T) {
 	created := call[struct {
 		Project projectOut `json:"project"`
 	}](t, cs, "create_project", map[string]any{"preview_id": pv.PreviewID}).Project
-	if created.Name != "orders" || created.Owner != "payments" || created.TemplateVersion != "0.1.0" || created.CreatedBy != "e2e-user" {
+	if created.Name != "orders" || created.Owner != "payments" || created.TemplateVersion != "0.1.1" || created.CreatedBy != "e2e-user" {
 		t.Errorf("create_project: %+v", created)
 	}
 	answers, err := os.ReadFile(filepath.Join(outDir, "orders", ".forge", "answers.json"))

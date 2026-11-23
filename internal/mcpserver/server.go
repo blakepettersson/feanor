@@ -32,6 +32,8 @@ To create a project:
 3. Show the user the repo name, file list and key files from the preview, and ask them to confirm.
 4. Only after the user confirms, call create_project with the preview_id.
 
+An input's "example" only illustrates a value. Never send an example as an input unless the user chose that value.
+
 Use list_projects / get_project to answer questions about existing projects, and get_context_for to map a repo URL or name to its project.`
 
 // New builds the MCP server with all v1 tools registered.

@@ -4,20 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
+
+	"github.com/Masterminds/sprig/v3"
 )
 
 const manifest = `{
   "name": "svc",
   "version": "1.0.0",
   "inputs": [
-    {"name": "name", "type": "string", "required": true, "pattern": "^[a-z][a-z0-9-]+$"},
-    {"name": "owner", "type": "string", "required": true},
+    {"name": "name", "type": "string", "required": true, "pattern": "^[a-z][a-z0-9-]+$", "example": "demo"},
+    {"name": "owner", "type": "string", "required": true, "example": "platform"},
     {"name": "port", "type": "int", "default": 8080},
     {"name": "with_docker", "type": "bool", "default": true},
     {"name": "tier", "type": "string", "default": "3", "enum": ["1", "2", "3"]}
@@ -401,5 +404,320 @@ func TestDirSourceSnapshot(t *testing.T) {
 		if f.Path == "README.md" && string(f.Content) != "original\n" {
 			t.Errorf("rendered %q from disk, want the loaded snapshot", f.Content)
 		}
+	}
+}
+
+func TestParseManifestYAMLMatchesJSON(t *testing.T) {
+	yamlManifest := `
+name: svc
+version: 1.0.0
+inputs:
+  - name: name
+    required: true
+    pattern: "^[a-z]+$"
+  - {name: port, type: int, default: 8080}
+  - {name: tier, enum: ["1", "2"], default: "2"}
+repo:
+  name: "{{ .name }}"
+  topics: [forge]
+conditions:
+  Dockerfile.tmpl: "true"
+`
+	jsonManifest := `{"name":"svc","version":"1.0.0","inputs":[{"name":"name","required":true,"pattern":"^[a-z]+$"},
+		{"name":"port","type":"int","default":8080},{"name":"tier","enum":["1","2"],"default":"2"}],
+		"repo":{"name":"{{ .name }}","topics":["forge"]},"conditions":{"Dockerfile.tmpl":"true"}}`
+	var got []string
+	for _, src := range []string{yamlManifest, jsonManifest} {
+		m, err := ParseManifest([]byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(m)
+		got = append(got, string(b))
+	}
+	if got[0] != got[1] {
+		t.Errorf("YAML and JSON parse differently:\n%s\n%s", got[0], got[1])
+	}
+}
+
+func TestParseManifestErrors(t *testing.T) {
+	for _, tc := range []struct{ src, want string }{
+		{"name: x\nversion: 1.0.0\nrepo: {name: x}\ninptus: []\n", `unknown field "inptus"`},
+		{"name: x\nversion: 1.0.0\nname: y\nrepo: {name: x}\n", `mapping key "name" already defined at line 1`},
+		{"name: x\nversion: 1.0.0\nrepo:\n  name: [x\n", "line 3"},
+	} {
+		if _, err := ParseManifest([]byte(tc.src)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%q: error %v, want %q", tc.src, err, tc.want)
+		}
+	}
+}
+
+func TestManifestFileNames(t *testing.T) {
+	const m = `{"name":"svc","version":"1.0.0","repo":{"name":"x"}}`
+	for _, tc := range []struct {
+		files   []string
+		wantErr string
+	}{
+		{[]string{ManifestFile}, ""},
+		{[]string{LegacyManifestFile}, ""},
+		{[]string{ManifestFile, LegacyManifestFile}, "keep one"},
+		{nil, "no forge.yaml"},
+	} {
+		fsys := fstest.MapFS{"files/README.md": {Data: []byte("x")}}
+		for _, f := range tc.files {
+			fsys[f] = &fstest.MapFile{Data: []byte(m)}
+		}
+		_, err := Load(fsys)
+		if (tc.wantErr == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
+			t.Errorf("%v: error %v, want %q", tc.files, err, tc.wantErr)
+		}
+	}
+}
+
+func TestCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files map[string]string // added to testFS
+		want  []string          // substrings of the joined error; nil = passes
+	}{
+		{"valid template", nil, nil},
+		{"misspelt input", map[string]string{"files/a.txt.tmpl": "{{ .naame }}"}, []string{`no entry for key "naame"`}},
+		{"unknown function", map[string]string{"files/a.txt.tmpl": "{{ shout .name }}"}, []string{`function "shout" not defined`}},
+		{"syntax error", map[string]string{"files/a.txt.tmpl": "{{ if .name }}"}, []string{"unexpected EOF"}},
+		{"templated path", map[string]string{"files/{{ .nope }}/x": "x"}, []string{`path {{ .nope }}/x`}},
+		{"non-tmpl files are not executed", map[string]string{"files/ci.yml": "${{ .naame }}"}, nil},
+		{"every problem is reported", map[string]string{"files/a.tmpl": "{{ .one }}", "files/b.tmpl": "{{ .two }}"},
+			[]string{`"one"`, `"two"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fsys := testFS()
+			for p, c := range tc.files {
+				fsys[p] = &fstest.MapFile{Data: []byte(c)}
+			}
+			err := Check(mustLoad(t, fsys), nil)
+			if tc.want == nil {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			for _, w := range tc.want {
+				if err == nil || !strings.Contains(err.Error(), w) {
+					t.Errorf("error %v, want it to contain %q", err, w)
+				}
+			}
+		})
+	}
+}
+
+// When every input has a default or enum, Check also runs the checks on the
+// rendered result, so validate catches what preview_project would reject.
+func TestCheckRendersWithAuthoredSamples(t *testing.T) {
+	const manifest = `name: svc
+version: 1.0.0
+inputs:
+  - {name: name, default: demo}
+  - {name: tier, enum: ["1", "2", "3"], default: "3"}
+repo: {name: "{{ .name }}"}
+`
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		extra string // appended to the manifest
+		want  string
+	}{
+		{"reserved answers file", map[string]string{"files/.forge/answers.json": "{}"}, "", "is reserved"},
+		{"condition not a bool", map[string]string{"files/a": "x"}, "conditions: {a: \"{{ .tier }}\"}\n", "want true or false"},
+		{"duplicate output path", map[string]string{"files/c": "x", "files/c.tmpl": "x"}, "", "duplicate output path"},
+		{"invalid repo name", map[string]string{"files/a": "x"}, "", ""}, // placeholder replaced below
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := manifest + tc.extra
+			if tc.name == "invalid repo name" {
+				m = strings.Replace(manifest, `"{{ .name }}"`, `"{{ .name }} service"`, 1)
+				tc.want = "not a valid repository name"
+			}
+			fsys := fstest.MapFS{ManifestFile: {Data: []byte(m)}}
+			for p, c := range tc.files {
+				fsys[p] = &fstest.MapFile{Data: []byte(c)}
+			}
+			if err := Check(mustLoad(t, fsys), nil); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRenderRejectsInvalidRepoName(t *testing.T) {
+	for _, name := range []string{"", "a/b", "a b", "..", strings.Repeat("a", 101)} {
+		fsys := fstest.MapFS{
+			ManifestFile: {Data: []byte("name: svc\nversion: 1.0.0\ninputs: [{name: repo_name}]\nrepo: {name: \"{{ .repo_name }}\"}\n")},
+			"files/a":    {Data: []byte("x")},
+		}
+		if _, err := Render(mustLoad(t, fsys), map[string]any{"repo_name": name}, nil); err == nil || !strings.Contains(err.Error(), "not a valid repository name") {
+			t.Errorf("%q: error %v", name, err)
+		}
+	}
+}
+
+func TestExamples(t *testing.T) {
+	// Examples are checked like defaults when the manifest loads.
+	for _, tc := range []struct{ input, want string }{
+		{`{name: port, type: int, example: lots}`, `bad example`},
+		{`{name: tier, enum: ["1", "2"], example: "3"}`, `example "3" is not one of 1, 2`},
+		{`{name: slug, pattern: "^[a-z]+$", example: Nope}`, `example "Nope" does not match`},
+	} {
+		src := "name: x\nversion: 1.0.0\nrepo: {name: x}\ninputs:\n  - " + tc.input + "\n"
+		if _, err := ParseManifest([]byte(src)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: error %v, want %q", tc.input, err, tc.want)
+		}
+	}
+
+	// Check needs a default or example for required inputs, uses the
+	// example as the sample, and then renders in full.
+	const base = "name: svc\nversion: 1.0.0\nrepo: {name: \"{{ .name }}\"}\ninputs:\n  - {name: name, required: true%s}\n  - {name: replicas, type: int, required: true%s}\n"
+	for _, tc := range []struct {
+		nameExample, replicasExample string
+		files                        map[string]string
+		want                         string // "" = passes
+	}{
+		{"", ", example: 3", nil, `input "name": required with no default; add an example`},
+		{", example: demo", ", example: 4", map[string]string{"files/a.tmpl": "{{ div 100 .replicas }}"}, ""},
+		{", example: demo", ", example: 4", map[string]string{"files/.forge/answers.json": "{}"}, "is reserved"},
+	} {
+		fsys := fstest.MapFS{ManifestFile: {Data: []byte(fmt.Sprintf(base, tc.nameExample, tc.replicasExample))}, "files/x": {Data: []byte("x")}}
+		for p, c := range tc.files {
+			fsys[p] = &fstest.MapFile{Data: []byte(c)}
+		}
+		err := Check(mustLoad(t, fsys), sprig.HermeticTxtFuncMap())
+		if tc.want == "" && err != nil {
+			t.Errorf("%v: unexpected error %v", tc.files, err)
+		}
+		if tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%v: error %v, want %q", tc.files, err, tc.want)
+		}
+	}
+}
+
+func TestCheckSamplesAreRealInputs(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		inputs string // YAML list items
+		conds  string
+		files  map[string]string
+		want   string // "" = passes
+	}{
+		{"int enum sample is converted",
+			`{name: replicas, type: int, enum: ["1", "3"]}`, "",
+			map[string]string{"files/a.tmpl": "{{ if gt .replicas 1 }}many{{ end }}"}, ""},
+		{"default with a newline is rejected like a real input",
+			`{name: d, default: "a\nb"}`, "", nil, "control character"},
+		{"empty default for a required input",
+			`{name: d, required: true, default: ""}`, "", nil, "d: required"},
+		{"excluded file is not executed",
+			`{name: db}`, "conditions: {db.yaml.tmpl: '{{ ne .db \"\" }}'}\n",
+			map[string]string{"files/db.yaml.tmpl": `{{ index (splitList "/" .db) 1 }}`}, ""},
+		{"excluded file is still parsed",
+			`{name: db}`, "conditions: {db.yaml.tmpl: '{{ ne .db \"\" }}'}\n",
+			map[string]string{"files/db.yaml.tmpl": "{{ if .db }}"}, "unexpected EOF"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fsys := fstest.MapFS{
+				ManifestFile: {Data: []byte("name: svc\nversion: 1.0.0\nrepo: {name: svc}\ninputs:\n  - " + tc.inputs + "\n" + tc.conds)},
+				"files/x":    {Data: []byte("x")},
+			}
+			for p, c := range tc.files {
+				fsys[p] = &fstest.MapFile{Data: []byte(c)}
+			}
+			err := Check(mustLoad(t, fsys), sprig.HermeticTxtFuncMap())
+			if tc.want == "" && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("error %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestForgeYmlIsReported(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "forge.yml"), []byte("name: x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !HasManifest(dir) {
+		t.Error("a directory with forge.yml should be treated as a (broken) template")
+	}
+	if _, err := LoadDir(dir); err == nil || !strings.Contains(err.Error(), "name it forge.yaml") {
+		t.Errorf("error %v", err)
+	}
+	if HasManifest(filepath.Join(dir, "forge.yml")) {
+		t.Error("a file is not a template directory")
+	}
+}
+
+func TestParseManifestFormats(t *testing.T) {
+	for _, tc := range []struct {
+		name, src, wantErr string // wantErr "" = loads
+	}{
+		{"JSON with an escaped slash", `{"name":"x","version":"1.0.0","description":"CI\/CD","repo":{"name":"x"}}`, ""},
+		{"JSON duplicate keys, last wins as before", `{"name":"x","name":"y","version":"1.0.0","repo":{"name":"x"}}`, ""},
+		{"leading document marker", "---\nname: x\nversion: 1.0.0\nrepo: {name: x}\n", ""},
+		{"second YAML document", "name: x\nversion: 1.0.0\nrepo: {name: x}\n---\ninputs: []\n", "more than one YAML document"},
+		{"number where text belongs", "name: x\nversion: 1.10\nrepo: {name: x}\n", "version: want string, got number; quote the value"},
+		{"true where text belongs", "name: x\nversion: 1.0.0\nrepo: {name: x}\ninputs: [{name: a, enum: [true]}]\n", "inputs.0.enum.0: want string, got bool; quote"},
+		{"on/off/yes/no are text (YAML 1.2)", "name: x\nversion: 1.0.0\nrepo: {name: x}\ninputs: [{name: a, enum: [on, off, yes, no, y, n]}]\n", ""},
+		{"trailing document marker", "name: x\nversion: 1.0.0\nrepo: {name: x}\n---\n", ""},
+		{"trailing marker and comment", "name: x\nversion: 1.0.0\nrepo: {name: x}\n---\n# old section\n", ""},
+		{"no quoting hint for a bool", "name: x\nversion: 1.0.0\nrepo: {name: x, private: \"yes\"}\n", "repo.private: want bool, got string"},
+		{"wrong shape for the whole manifest", "- a\n- b\n", "the manifest: want templates.Manifest, got array"},
+	} {
+		_, err := ParseManifest([]byte(tc.src))
+		if (tc.wantErr == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
+			t.Errorf("%s: error %v, want %q", tc.name, err, tc.wantErr)
+		}
+	}
+}
+
+func TestStrayForgeYmlBesideForgeJSON(t *testing.T) {
+	fsys := fstest.MapFS{
+		LegacyManifestFile: {Data: []byte(`{"name":"x","version":"1.0.0","repo":{"name":"x"}}`)},
+		"forge.yml":        {Data: []byte("unrelated: true\n")},
+		"files/a":          {Data: []byte("x")},
+	}
+	if _, err := Load(fsys); err != nil {
+		t.Errorf("forge.json template with a stray forge.yml: %v", err)
+	}
+}
+
+func TestCheckWithoutSamples(t *testing.T) {
+	// A missing example is reported, and every file is still parsed.
+	fsys := fstest.MapFS{
+		ManifestFile:   {Data: []byte("name: svc\nversion: 1.0.0\nrepo: {name: svc}\ninputs: [{name: name, required: true}]\n")},
+		"files/a.tmpl": {Data: []byte("{{ if .name }}")},
+	}
+	err := Check(mustLoad(t, fsys), nil)
+	for _, want := range []string{"add an example", "unexpected EOF"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error %v, want it to contain %q", err, want)
+		}
+	}
+}
+
+// Optional inputs are checked the way they are most often sent: left out.
+func TestCheckLeavesOptionalInputsOut(t *testing.T) {
+	fsys := fstest.MapFS{
+		ManifestFile:   {Data: []byte("name: svc\nversion: 1.0.0\nrepo: {name: svc}\ninputs: [{name: db, example: pg/main}]\n")},
+		"files/a.tmpl": {Data: []byte(`{{ index (splitList "/" .db) 1 }}`)},
+	}
+	if err := Check(mustLoad(t, fsys), sprig.HermeticTxtFuncMap()); err == nil || !strings.Contains(err.Error(), "index out of range") {
+		t.Errorf("error %v, want the failure a preview without db would hit", err)
+	}
+}
+
+func TestQuoteHintOnlyForText(t *testing.T) {
+	_, err := ParseManifest([]byte("name: x\nversion: 1.0.0\nrepo: {name: x, private: \"yes\"}\n"))
+	if err == nil || strings.Contains(err.Error(), "quote") {
+		t.Errorf("error %v: a bool field must not get the quoting hint", err)
 	}
 }

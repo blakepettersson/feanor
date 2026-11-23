@@ -3,10 +3,12 @@ package templates
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
 	"path"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -49,11 +51,19 @@ type Answers struct {
 // Render resolves inputs and renders the template. funcs is usually
 // sprig.HermeticTxtFuncMap(); it may be nil.
 func Render(t *Template, inputs map[string]any, funcs template.FuncMap) (*Rendered, error) {
-	m := t.Manifest
-	resolved, err := m.ResolveInputs(inputs)
+	resolved, err := t.Manifest.ResolveInputs(inputs)
 	if err != nil {
 		return nil, err
 	}
+	return renderResolved(t, resolved, funcs)
+}
+
+// repoNameRe is GitHub's rule for repository names.
+var repoNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
+
+// renderResolved renders with inputs that ResolveInputs has already checked.
+func renderResolved(t *Template, resolved map[string]any, funcs template.FuncMap) (*Rendered, error) {
+	m := t.Manifest
 	data := make(map[string]any, len(resolved)+1)
 	maps.Copy(data, resolved)
 	data["_template"] = map[string]any{"name": m.Name, "version": m.Version, "digest": t.Digest}
@@ -70,6 +80,9 @@ func Render(t *Template, inputs map[string]any, funcs template.FuncMap) (*Render
 		}
 	}
 	out.Repo.Name = strings.TrimSpace(out.Repo.Name)
+	if r.err == nil && !repoNameRe.MatchString(out.Repo.Name) {
+		r.fail(fmt.Errorf("repo.name renders to %q, which is not a valid repository name (letters, digits, . _ -; at most 100)", out.Repo.Name))
+	}
 
 	seen := map[string]bool{}
 	walkErr := fs.WalkDir(t.FS, FilesDir, func(p string, d fs.DirEntry, err error) error {
@@ -177,4 +190,115 @@ func (r *renderer) str(name, text string) string {
 		return ""
 	}
 	return buf.String()
+}
+
+// Check renders t with sample inputs, so mistakes show up without real
+// inputs. The samples are what a developer would most likely send: required
+// inputs get their default or example (one of them is required), and
+// optional inputs are left out, as they usually are (so they get their
+// default, if any). The samples go through ResolveInputs like real inputs, every
+// template string that a render would execute is executed, the rest are
+// parsed, and then t is rendered in full. Without samples, everything is
+// still parsed. It returns every problem, not just the first.
+func Check(t *Template, funcs template.FuncMap) error {
+	m := t.Manifest
+	var errs []error
+	given := map[string]any{}
+	for i := range m.Inputs {
+		in := &m.Inputs[i]
+		switch {
+		case in.Default != nil: // ResolveInputs applies it
+		case in.Required && in.Example != nil:
+			given[in.Name] = in.Example
+		case in.Required && len(in.Enum) > 0:
+			given[in.Name] = in.Enum[0]
+		case in.Required:
+			errs = append(errs, fmt.Errorf("input %q: required with no default; add an example (e.g. `example: ...`) so the template can be checked", in.Name))
+		}
+	}
+	var samples map[string]any
+	if len(errs) == 0 {
+		var err error
+		if samples, err = m.ResolveInputs(given); err != nil {
+			errs = append(errs, fmt.Errorf("defaults and examples: %w", err))
+		}
+	}
+	data := map[string]any{"_template": map[string]any{"name": m.Name, "version": m.Version, "digest": t.Digest}}
+	maps.Copy(data, samples)
+
+	// parse is defined first: exec falls back to it when there are no samples.
+	var parse func(name, text string)
+	exec := func(name, text string) string {
+		if samples == nil {
+			parse(name, text)
+			return ""
+		}
+		r := &renderer{funcs: funcs, data: data}
+		out := r.str(name, text)
+		if r.err != nil {
+			errs = append(errs, r.err)
+		}
+		return out
+	}
+	// Files the render would skip with these samples are only parsed: their
+	// code may rely on values that only exist when they are included.
+	parse = func(name, text string) {
+		tpl := template.New(name)
+		if funcs != nil {
+			tpl = tpl.Funcs(funcs)
+		}
+		if _, err := tpl.Parse(text); err != nil {
+			errs = append(errs, fmt.Errorf("parse %s: %w", name, err))
+		}
+	}
+
+	exec("repo.name", m.Repo.Name)
+	exec("repo.description", m.Repo.Description)
+	for i, topic := range m.Repo.Topics {
+		exec(fmt.Sprintf("repo.topics[%d]", i), topic)
+	}
+	included := map[string]bool{}
+	for _, p := range slices.Sorted(maps.Keys(m.Conditions)) {
+		included[p] = strings.TrimSpace(exec("condition "+p, m.Conditions[p])) == "true"
+	}
+	err := fs.WalkDir(t.FS, FilesDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel := strings.TrimPrefix(p, FilesDir+"/")
+		in := true
+		if _, conditional := m.Conditions[rel]; conditional {
+			in = included[rel]
+		}
+		if strings.Contains(rel, "{{") {
+			if in {
+				in = exec("path "+rel, rel) != ""
+			} else {
+				parse("path "+rel, rel)
+			}
+		}
+		if strings.HasSuffix(rel, TemplateSuffix) {
+			b, err := fs.ReadFile(t.FS, p)
+			if err != nil {
+				return err
+			}
+			if in {
+				exec(rel, string(b))
+			} else {
+				parse(rel, string(b))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		errs = append(errs, err)
+	}
+	// Render once in full for the checks on its results: condition values,
+	// reserved, duplicate and .git paths, the repo name.
+	if len(errs) == 0 && samples != nil {
+		if _, err := renderResolved(t, samples, funcs); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }

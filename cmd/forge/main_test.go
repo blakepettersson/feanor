@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -122,5 +124,110 @@ func TestGitHubAPIMustBeHTTPS(t *testing.T) {
 func TestServeAddrDefaultsToLoopback(t *testing.T) {
 	if got := newServeCmd().Flags().Lookup("addr").DefValue; got != "127.0.0.1:8080" {
 		t.Errorf("--addr default = %q", got)
+	}
+}
+
+// run executes the CLI and returns stdout and the error.
+func run(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	var out bytes.Buffer
+	cmd := newRootCmd()
+	cmd.SetArgs(args)
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	err := cmd.Execute()
+	return out.String(), err
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTemplatesValidate(t *testing.T) {
+	// The bundled templates must always validate.
+	if out, err := run(t, "templates", "validate", "../../templates"); err != nil || !strings.Contains(out, "ok   ../../templates/go-service") {
+		t.Fatalf("bundled templates: %v\n%s", err, out)
+	}
+
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "good", "forge.yaml"), "name: good\nversion: 1.0.0\nrepo: {name: x}\n")
+	writeFile(t, filepath.Join(root, "good", "files", "README.md.tmpl"), "# {{ ._template.name }}\n")
+	writeFile(t, filepath.Join(root, "typo", "forge.yaml"), "name: typo\nversion: 1.0.0\nrepo: {name: \"{{ .naame }}\"}\n")
+	writeFile(t, filepath.Join(root, "typo", "files", "x"), "x")
+	// A duplicate that also fails Check: the duplicate must still be reported.
+	writeFile(t, filepath.Join(root, "zz-dup", "forge.yaml"), "name: good\nversion: v1.0.0\nrepo: {name: \"{{ .naame }}\"}\n")
+	writeFile(t, filepath.Join(root, "zz-dup", "files", "x"), "x")
+	writeFile(t, filepath.Join(root, "not-a-template", "notes.txt"), "ignored")
+
+	out, err := run(t, "templates", "validate", root)
+	if err == nil || err.Error() != "2 of 3 templates failed validation" {
+		t.Errorf("error = %v", err)
+	}
+	for _, want := range []string{
+		"ok   " + filepath.Join(root, "good"),
+		"FAIL " + filepath.Join(root, "typo"), `no entry for key "naame"`,
+		"FAIL " + filepath.Join(root, "zz-dup"), "also defined in",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+
+	// A single template directory works too.
+	if _, err := run(t, "templates", "validate", filepath.Join(root, "good")); err != nil {
+		t.Errorf("single dir: %v", err)
+	}
+	if _, err := run(t, "templates", "validate", filepath.Join(root, "not-a-template")); err == nil || !strings.Contains(err.Error(), "no templates in") {
+		t.Errorf("empty dir: %v", err)
+	}
+	// Every argument must contribute templates, not just one of them.
+	if _, err := run(t, "templates", "validate", filepath.Join(root, "good"), filepath.Join(root, "not-a-template")); err == nil || !strings.Contains(err.Error(), "no templates in "+filepath.Join(root, "not-a-template")) {
+		t.Errorf("one empty argument among several: %v", err)
+	}
+	if _, err := run(t, "templates", "validate", filepath.Join(root, "good", "forge.yaml")); err == nil || !strings.Contains(err.Error(), "is a file: pass the template's directory") {
+		t.Errorf("file argument: %v", err)
+	}
+}
+
+func TestTemplatesRender(t *testing.T) {
+	tpl := "../../templates/go-service"
+	out, err := run(t, "templates", "render", tpl, "--set", "name=demo", "--set", "owner=platform", "--set", "with_docker=false")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"repo:   demo (private)", "team-platform", "main.go", ".forge/answers.json"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "Dockerfile") {
+		t.Errorf("condition ignored:\n%s", out)
+	}
+
+	dir := t.TempDir()
+	if _, err := run(t, "templates", "render", tpl, "--set", "name=demo", "--set", "owner=platform", "--set", "description=a, b and c", "--out", dir); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "demo", "go.mod")); err != nil || !strings.Contains(string(b), "module github.com/your-org/demo") {
+		t.Errorf("go.mod: %s %v", b, err)
+	}
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--set", "name"}, `--set "name": want key=value`},
+		{[]string{"--set", "name=Bad", "--set", "colour=red"}, `colour: unknown input`},
+		{[]string{"--set", "name=demo"}, "owner: required"},
+	} {
+		if _, err := run(t, append([]string{"templates", "render", tpl}, tc.args...)...); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: error %v, want %q", tc.args, err, tc.want)
+		}
 	}
 }

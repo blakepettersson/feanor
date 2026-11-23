@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"text/template"
@@ -32,8 +31,6 @@ var (
 	ErrTemplateChanged = errors.New("the template changed since the preview; preview again")
 	ErrBadPreview      = errors.New("invalid or outdated preview_id; call preview_project again")
 )
-
-var repoNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
 
 // Service wires templates, the catalog and a git provider together.
 type Service struct {
@@ -124,9 +121,6 @@ func (s *Service) template(ctx context.Context, ref string) (*templates.Template
 }
 
 func (s *Service) checkName(ctx context.Context, name string) error {
-	if !repoNameRe.MatchString(name) || name == "." || name == ".." {
-		return fmt.Errorf("repo name %q is not valid (letters, digits, . _ -; max 100)", name)
-	}
 	existing, err := s.Catalog.ListProjects(ctx, catalog.Filter{Name: name, Limit: 1})
 	if err != nil {
 		return err
