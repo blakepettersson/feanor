@@ -15,12 +15,12 @@ func TestSchemaFileIsCurrent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := os.ReadFile("../../templates/forge.schema.json")
+	got, err := os.ReadFile("../../templates/feanor.schema.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(got, want) {
-		t.Error("templates/forge.schema.json is out of date: run make schema")
+		t.Error("templates/feanor.schema.json is out of date: run make schema")
 	}
 }
 
@@ -39,7 +39,7 @@ func TestSchemaAgreesWithLoader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	goService, err := os.ReadFile("../../templates/go-service/forge.yaml")
+	goService, err := os.ReadFile("../../templates/go-service/feanor.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestSchemaAgreesWithLoader(t *testing.T) {
 		{"bool default not a bool", head + "inputs: [{name: d, type: bool, default: maybe}]\n", false},
 		{"string default as a number", head + "inputs: [{name: a, default: 5}]\n", false},
 		{"string example as a bool", head + "inputs: [{name: a, required: true, example: true}]\n", false},
-		{"topics not a list", "name: svc\nversion: 1.0.0\nrepo: {name: x, topics: forge}\n", false},
+		{"topics not a list", "name: svc\nversion: 1.0.0\nrepo: {name: x, topics: feanor}\n", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, loadErr := ParseManifest([]byte(tc.manifest))

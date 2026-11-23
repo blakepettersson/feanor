@@ -1,5 +1,5 @@
-// Package e2e runs Forge against real dependencies: Postgres in a container
-// (testcontainers) and the forge binary driven over MCP. It needs Docker.
+// Package e2e runs Feanor against real dependencies: Postgres in a container
+// (testcontainers) and the feanor binary driven over MCP. It needs Docker.
 package e2e
 
 import (
@@ -20,7 +20,7 @@ import (
 
 var (
 	adminURL  string // the container's default database; used to create one database per test
-	forgeBin  string // the forge binary built from this checkout
+	feanorBin string // the feanor binary built from this checkout
 	repoRoot  string
 	dbCounter atomic.Int64
 )
@@ -35,25 +35,25 @@ func run(m *testing.M) int {
 	_, file, _, _ := runtime.Caller(0)
 	repoRoot = filepath.Dir(filepath.Dir(file))
 
-	bin, err := os.MkdirTemp("", "forge-e2e-bin")
+	bin, err := os.MkdirTemp("", "feanor-e2e-bin")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	defer func() { _ = os.RemoveAll(bin) }()
-	forgeBin = filepath.Join(bin, "forge")
-	build := exec.CommandContext(ctx, "go", "build", "-o", forgeBin, "./cmd/forge")
+	feanorBin = filepath.Join(bin, "feanor")
+	build := exec.CommandContext(ctx, "go", "build", "-o", feanorBin, "./cmd/feanor")
 	build.Dir = repoRoot
 	build.Stdout, build.Stderr = os.Stderr, os.Stderr
 	if err := build.Run(); err != nil {
-		fmt.Fprintln(os.Stderr, "build forge:", err)
+		fmt.Fprintln(os.Stderr, "build feanor:", err)
 		return 1
 	}
 
 	pg, err := tcpostgres.Run(ctx, "postgres:17-alpine",
-		tcpostgres.WithDatabase("forge"),
-		tcpostgres.WithUsername("forge"),
-		tcpostgres.WithPassword("forge"),
+		tcpostgres.WithDatabase("feanor"),
+		tcpostgres.WithUsername("feanor"),
+		tcpostgres.WithPassword("feanor"),
 		tcpostgres.BasicWaitStrategies(),
 	)
 	defer func() {

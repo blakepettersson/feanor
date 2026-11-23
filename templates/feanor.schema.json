@@ -70,7 +70,7 @@
             "description": "Used when no value is given. Must satisfy type, pattern and enum."
           },
           "example": {
-            "description": "A realistic value, shown to developers and used by forge templates validate. Never filled in for the developer. Required inputs without a default or enum need one."
+            "description": "A realistic value, shown to developers and used by feanor templates validate. Never filled in for the developer. Required inputs without a default or enum need one."
           },
           "pattern": {
             "type": [
@@ -326,8 +326,8 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Forge template manifest (forge.yaml)",
-  "description": "Describes a Forge project template. See docs/templates.md.",
+  "title": "Feanor template manifest (feanor.yaml)",
+  "description": "Describes a Feanor project template. See docs/templates.md.",
   "required": [
     "name",
     "version",

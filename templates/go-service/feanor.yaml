@@ -1,6 +1,6 @@
-# yaml-language-server: $schema=../forge.schema.json
+# yaml-language-server: $schema=../feanor.schema.json
 name: go-service
-version: 0.1.2
+version: 0.2.0
 title: Go HTTP service
 description: A minimal Go HTTP service with a health endpoint, CI and an optional Dockerfile.
 
@@ -38,7 +38,7 @@ repo:
   name: "{{ .name }}"
   description: "{{ .description }}"
   private: true
-  topics: [forge, go, "team-{{ .owner }}"]
+  topics: [feanor, go, "team-{{ .owner }}"]
 
 conditions:
   Dockerfile.tmpl: "{{ .with_docker }}"

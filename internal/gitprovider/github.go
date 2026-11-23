@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/blakepettersson/forge/internal/templates"
+	"github.com/blakepettersson/feanor/internal/templates"
 )
 
 // GitHub creates repositories through the REST API using only the standard
@@ -117,7 +117,7 @@ func (g GitHub) CreateRepository(ctx context.Context, spec templates.RepoSpec, f
 		SHA string `json:"sha"`
 	}
 	if _, err := g.do(ctx, http.MethodPost, base+"/git/commits", map[string]any{
-		"message": "Initial commit from Forge",
+		"message": "Initial commit from Feanor",
 		"tree":    newTree.SHA,
 		"parents": []string{ref.Object.SHA},
 	}, &commit); err != nil {

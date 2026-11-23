@@ -16,14 +16,14 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 
-	"github.com/blakepettersson/forge/internal/catalog"
-	"github.com/blakepettersson/forge/internal/catalog/postgres"
-	"github.com/blakepettersson/forge/internal/gitprovider"
-	"github.com/blakepettersson/forge/internal/mcpserver"
-	"github.com/blakepettersson/forge/internal/principal"
-	"github.com/blakepettersson/forge/internal/scaffold"
-	"github.com/blakepettersson/forge/internal/templates"
-	"github.com/blakepettersson/forge/internal/templates/oci"
+	"github.com/blakepettersson/feanor/internal/catalog"
+	"github.com/blakepettersson/feanor/internal/catalog/postgres"
+	"github.com/blakepettersson/feanor/internal/gitprovider"
+	"github.com/blakepettersson/feanor/internal/mcpserver"
+	"github.com/blakepettersson/feanor/internal/principal"
+	"github.com/blakepettersson/feanor/internal/scaffold"
+	"github.com/blakepettersson/feanor/internal/templates"
+	"github.com/blakepettersson/feanor/internal/templates/oci"
 )
 
 type serveOptions struct {

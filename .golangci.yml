@@ -35,7 +35,7 @@ linters:
           files:
             - "$all"
             - "!**/internal/mcpserver/**"
-            - "!**/cmd/forge/**"
+            - "!**/cmd/feanor/**"
             - "!**/e2e/**"
           deny:
             - pkg: github.com/modelcontextprotocol/go-sdk
@@ -67,4 +67,4 @@ formatters:
   settings:
     goimports:
       local-prefixes:
-        - github.com/blakepettersson/forge
+        - github.com/blakepettersson/feanor

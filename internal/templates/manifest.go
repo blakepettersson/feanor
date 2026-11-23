@@ -2,7 +2,7 @@
 //
 // A template is a directory (later: an OCI artifact) containing:
 //
-//	forge.yaml     the manifest: name, version, inputs, repo settings, conditions
+//	feanor.yaml     the manifest: name, version, inputs, repo settings, conditions
 //	files/         the project files. Files ending in .tmpl are rendered with
 //	               text/template and the suffix is stripped; all other files are
 //	               copied verbatim (so GitHub Actions' ${{ }} needs no escaping).
@@ -39,10 +39,10 @@ const MaxStringInput = 1024
 
 const (
 	// ManifestFile is the manifest's file name at the template root.
-	ManifestFile = "forge.yaml"
+	ManifestFile = "feanor.yaml"
 	// LegacyManifestFile is still read when ManifestFile is absent. YAML is a
 	// superset of JSON, so it parses the same way.
-	LegacyManifestFile = "forge.json"
+	LegacyManifestFile = "feanor.json"
 	// FilesDir holds the files that make up a generated project.
 	FilesDir = "files"
 	// TemplateSuffix marks files whose content is rendered.
@@ -50,7 +50,7 @@ const (
 	// AnswersPath is written into every generated project. It records the
 	// template, version, digest and inputs so the project can be upgraded and
 	// rediscovered later (similar to Copier's answers file).
-	AnswersPath = ".forge/answers.json"
+	AnswersPath = ".feanor/answers.json"
 )
 
 // InputType is the type of a template input.
@@ -66,7 +66,7 @@ const (
 //
 // Input is also part of list_templates' output, whose schema the MCP SDK
 // derives from these tags, so it has no author-facing jsonschema tags: the
-// descriptions editors show for forge.yaml are set in ManifestSchema.
+// descriptions editors show for feanor.yaml are set in ManifestSchema.
 type Input struct {
 	Name        string    `json:"name"`
 	Type        InputType `json:"type"`
@@ -74,7 +74,7 @@ type Input struct {
 	Required    bool      `json:"required,omitempty"`
 	Default     any       `json:"default,omitempty"`
 	// Example illustrates a value for developers and agents; it is never a
-	// value to submit. `forge templates validate` renders required inputs
+	// value to submit. `feanor templates validate` renders required inputs
 	// with it when there is no default.
 	Example any      `json:"example,omitempty"`
 	Pattern string   `json:"pattern,omitempty"`
@@ -91,7 +91,7 @@ type RepoTemplate struct {
 	Topics      []string `json:"topics,omitempty" jsonschema:"GitHub topics. A topic that renders empty is dropped."`
 }
 
-// Manifest is the parsed forge.yaml.
+// Manifest is the parsed feanor.yaml.
 type Manifest struct {
 	Name        string       `json:"name" jsonschema:"The template name developers and agents ask for. Lowercase letters, digits and dashes."`
 	Version     string       `json:"version" jsonschema:"Semver, such as 1.2.0 (a leading v is optional). Bump it on every change."`
@@ -113,7 +113,7 @@ var (
 // and duplicate keys are errors, so a misspelt key fails loudly.
 func ParseManifest(b []byte) (*Manifest, error) {
 	// Valid JSON is decoded as JSON: YAML rejects some valid JSON (the \/
-	// escape), and existing forge.json files must keep loading.
+	// escape), and existing feanor.json files must keep loading.
 	j := b
 	if !json.Valid(b) {
 		// yaml.v3 follows YAML 1.2: on/off/yes/no stay strings, and duplicate
@@ -184,8 +184,16 @@ func ParseManifest(b []byte) (*Manifest, error) {
 func manifestPath(fsys fs.FS) (string, error) {
 	_, errYAML := fs.Stat(fsys, ManifestFile)
 	_, errJSON := fs.Stat(fsys, LegacyManifestFile)
-	if _, err := fs.Stat(fsys, "forge.yml"); err == nil && errYAML != nil && errJSON != nil {
-		return "", fmt.Errorf("found forge.yml; name it %s", ManifestFile)
+	if errYAML != nil && errJSON != nil {
+		if _, err := fs.Stat(fsys, "feanor.yml"); err == nil {
+			return "", fmt.Errorf("found feanor.yml; name it %s", ManifestFile)
+		}
+		// Templates written before the project was renamed from Forge.
+		for _, old := range []string{"forge.yaml", "forge.json", "forge.yml"} {
+			if _, err := fs.Stat(fsys, old); err == nil {
+				return "", fmt.Errorf("found %s: Forge is now called Feanor; rename it %s", old, ManifestFile)
+			}
+		}
 	}
 	switch {
 	case errYAML == nil && errJSON == nil:

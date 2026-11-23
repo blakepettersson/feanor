@@ -8,8 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/blakepettersson/forge/internal/catalog"
-	"github.com/blakepettersson/forge/internal/catalog/postgres"
+	"github.com/blakepettersson/feanor/internal/catalog"
+	"github.com/blakepettersson/feanor/internal/catalog/postgres"
 )
 
 func openStore(t *testing.T, dbURL string) *postgres.Store {
@@ -29,7 +29,7 @@ func project(id, name, owner, tmpl, ver string, age time.Duration) catalog.Proje
 		ID: id, Name: name, Owner: owner, RepoURL: "https://github.com/acme/" + name,
 		TemplateName: tmpl, TemplateVersion: ver, TemplateDigest: "sha256:x",
 		Inputs: map[string]any{"name": name, "port": float64(8080)},
-		Source: catalog.SourceForge, CreatedBy: "e2e", CreatedAt: base.Add(-age),
+		Source: catalog.SourceFeanor, CreatedBy: "e2e", CreatedAt: base.Add(-age),
 	}
 }
 
@@ -108,10 +108,11 @@ func TestPostgresAdoptsPreGooseDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := openStore(t, dbURL)
-	if p, err := s.GetProject(ctx, "old"); err != nil || p.Name != "legacy" {
+	// Rows created while the project was called Forge get the new source.
+	if p, err := s.GetProject(ctx, "old"); err != nil || p.Name != "legacy" || p.Source != catalog.SourceFeanor {
 		t.Errorf("existing row after migrate: %+v %v", p, err)
 	}
-	if v := migratedVersion(t, dbURL); v < 1 {
+	if v := migratedVersion(t, dbURL); v < 2 {
 		t.Errorf("goose version = %d", v)
 	}
 }

@@ -1,7 +1,7 @@
-// Package catalog stores the projects Forge knows about and an append-only
+// Package catalog stores the projects Feanor knows about and an append-only
 // audit log.
 //
-// MVP: a thin catalog filled by projects created through Forge. The Discovery
+// MVP: a thin catalog filled by projects created through Feanor. The Discovery
 // phase adds projects found in the git provider and the claims model from the
 // design doc (every attribute value carries source, observed_at and confidence).
 package catalog
@@ -17,7 +17,7 @@ import (
 
 // Where a project record came from.
 const (
-	SourceForge      = "forge"      // created through Forge
+	SourceFeanor     = "feanor"     // created through Feanor
 	SourceDiscovered = "discovered" // found by a connector (Discovery phase)
 )
 

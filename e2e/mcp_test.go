@@ -45,25 +45,25 @@ type projectOut struct {
 	CreatedBy       string         `json:"created_by"`
 }
 
-// startStdio runs the forge binary as an MCP server over stdio, the way a
+// startStdio runs the feanor binary as an MCP server over stdio, the way a
 // local client (Claude Code, Cursor) does.
 func startStdio(t *testing.T, dbURL, outDir string) *mcp.ClientSession {
 	t.Helper()
 	return startStdioWith(t, dbURL, outDir, "--templates", filepath.Join(repoRoot, "templates"))
 }
 
-// startStdioWith runs the forge binary over stdio with the given template
+// startStdioWith runs the feanor binary over stdio with the given template
 // source flags and environment additions.
 func startStdioWith(t *testing.T, dbURL, outDir string, sourceArgs ...string) *mcp.ClientSession {
 	t.Helper()
 	args := append([]string{"serve", "--transport", "stdio", "--out", outDir}, sourceArgs...)
-	cmd := exec.CommandContext(t.Context(), forgeBin, args...)
+	cmd := exec.CommandContext(t.Context(), feanorBin, args...)
 	cmd.Env = append(os.Environ(), "DATABASE_URL="+dbURL, "USER=e2e-user")
 	cmd.Stderr = os.Stderr
 	return connect(t, &mcp.CommandTransport{Command: cmd})
 }
 
-// startHTTP runs the forge binary with Streamable HTTP, as deployed in-cluster.
+// startHTTP runs the feanor binary with Streamable HTTP, as deployed in-cluster.
 func startHTTP(t *testing.T, dbURL, outDir string) (*mcp.ClientSession, string) {
 	t.Helper()
 	l, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -73,7 +73,7 @@ func startHTTP(t *testing.T, dbURL, outDir string) (*mcp.ClientSession, string) 
 	addr := l.Addr().String()
 	_ = l.Close()
 
-	cmd := exec.CommandContext(t.Context(), forgeBin, "serve", "--transport", "http", "--addr", addr,
+	cmd := exec.CommandContext(t.Context(), feanorBin, "serve", "--transport", "http", "--addr", addr,
 		"--templates", filepath.Join(repoRoot, "templates"), "--out", outDir)
 	cmd.Env = append(os.Environ(), "DATABASE_URL="+dbURL)
 	cmd.Stderr = os.Stderr
@@ -99,7 +99,7 @@ func startHTTP(t *testing.T, dbURL, outDir string) (*mcp.ClientSession, string) 
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("forge did not become healthy on %s: %v", addr, err)
+			t.Fatalf("feanor did not become healthy on %s: %v", addr, err)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -111,7 +111,7 @@ func connect(t *testing.T, transport mcp.Transport) *mcp.ClientSession {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	client := mcp.NewClient(&mcp.Implementation{Name: "forge-e2e", Version: "test"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "feanor-e2e", Version: "test"}, nil)
 	cs, err := client.Connect(ctx, transport, nil)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
@@ -213,7 +213,7 @@ func TestCreateProjectFlow(t *testing.T) {
 	for _, f := range pv.Files {
 		paths[f.Path] = true
 	}
-	if !paths[".forge/answers.json"] || paths["Dockerfile"] || pv.KeyFiles["README.md"] == "" {
+	if !paths[".feanor/answers.json"] || paths["Dockerfile"] || pv.KeyFiles["README.md"] == "" {
 		t.Errorf("preview files %v, key files %v", paths, pv.KeyFiles)
 	}
 	if _, err := os.Stat(filepath.Join(outDir, "orders")); !os.IsNotExist(err) {
@@ -224,10 +224,10 @@ func TestCreateProjectFlow(t *testing.T) {
 	created := call[struct {
 		Project projectOut `json:"project"`
 	}](t, cs, "create_project", map[string]any{"preview_id": pv.PreviewID}).Project
-	if created.Name != "orders" || created.Owner != "payments" || created.TemplateVersion != "0.1.2" || created.CreatedBy != "e2e-user" {
+	if created.Name != "orders" || created.Owner != "payments" || created.TemplateVersion != "0.2.0" || created.CreatedBy != "e2e-user" {
 		t.Errorf("create_project: %+v", created)
 	}
-	answers, err := os.ReadFile(filepath.Join(outDir, "orders", ".forge", "answers.json"))
+	answers, err := os.ReadFile(filepath.Join(outDir, "orders", ".feanor", "answers.json"))
 	if err != nil || !strings.Contains(string(answers), `"go-service"`) {
 		t.Errorf("answers.json: %s %v", answers, err)
 	}

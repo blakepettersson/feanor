@@ -1,14 +1,14 @@
 // Module e2e holds tests that need Docker (testcontainers). It is a separate
 // module so its dependencies stay out of the main go.mod and `go test ./...`
 // at the root stays hermetic. Run with `make test-e2e`.
-module github.com/blakepettersson/forge/e2e
+module github.com/blakepettersson/feanor/e2e
 
 go 1.27.0
 
-replace github.com/blakepettersson/forge => ../
+replace github.com/blakepettersson/feanor => ../
 
 require (
-	github.com/blakepettersson/forge v0.0.0-00010101000000-000000000000
+	github.com/blakepettersson/feanor v0.0.0-00010101000000-000000000000
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/testcontainers/testcontainers-go v0.45.0

@@ -1,4 +1,4 @@
-// Package mcpserver exposes Forge over MCP. It is the only package that
+// Package mcpserver exposes Feanor over MCP. It is the only package that
 // imports the MCP SDK; everything else is plain Go and unit-tested without it.
 package mcpserver
 
@@ -11,9 +11,9 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/blakepettersson/forge/internal/catalog"
-	"github.com/blakepettersson/forge/internal/principal"
-	"github.com/blakepettersson/forge/internal/scaffold"
+	"github.com/blakepettersson/feanor/internal/catalog"
+	"github.com/blakepettersson/feanor/internal/principal"
+	"github.com/blakepettersson/feanor/internal/scaffold"
 )
 
 // Deps are the server's collaborators.
@@ -24,7 +24,7 @@ type Deps struct {
 	Version    string
 }
 
-const instructions = `Forge creates new projects from standard templates and lists the projects in this organisation.
+const instructions = `Feanor creates new projects from standard templates and lists the projects in this organisation.
 
 To create a project:
 1. Call list_templates and pick one with the user.
@@ -38,7 +38,7 @@ Use list_projects / get_project to answer questions about existing projects, and
 
 // New builds the MCP server with all v1 tools registered.
 func New(d Deps) *mcp.Server {
-	s := mcp.NewServer(&mcp.Implementation{Name: "forge", Version: d.Version}, &mcp.ServerOptions{
+	s := mcp.NewServer(&mcp.Implementation{Name: "feanor", Version: d.Version}, &mcp.ServerOptions{
 		Instructions: instructions,
 	})
 	h := &handlers{d: d}
@@ -248,7 +248,7 @@ func (h *handlers) getContextFor(ctx context.Context, _ *mcp.CallToolRequest, in
 			return nil, contextOut{Found: true, Project: &dto}, nil
 		}
 	}
-	return nil, contextOut{Found: false, Hint: "Not in the catalog yet. Only projects created through Forge are listed until repo discovery is added."}, nil
+	return nil, contextOut{Found: false, Hint: "Not in the catalog yet. Only projects created through Feanor are listed until repo discovery is added."}, nil
 }
 
 // projectDTO is the wire form of catalog.Project (times as RFC 3339 strings).

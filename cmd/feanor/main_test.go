@@ -10,7 +10,7 @@ import (
 )
 
 // These cases never reach a running server: they stop at flag parsing or
-// validation. The e2e tests run `forge serve` for real.
+// validation. The e2e tests run `feanor serve` for real.
 func TestCLI(t *testing.T) {
 	for _, tc := range []struct {
 		args    []string
@@ -24,11 +24,11 @@ func TestCLI(t *testing.T) {
 		{args: []string{"serve", "extra"}, wantErr: `unknown command "extra"`},
 		{args: []string{"serv"}, wantErr: `unknown command "serv" (did you mean "serve"?)`},
 		// Single-dash server flags without `serve`, as in older MCP client configs.
-		{args: []string{"-transport", "stdio", "-templates", "x"}, wantErr: "forge serve --transport ..."},
-		{args: []string{"--transport", "http"}, wantErr: "forge serve --transport ..."},
-		{args: []string{"stdio"}, wantErr: `unknown command "stdio"; see forge --help`},
-		{args: nil, wantErr: "no command given: run `forge serve`"},
-		{args: []string{"--version"}, wantOut: "forge version dev\n"},
+		{args: []string{"-transport", "stdio", "-templates", "x"}, wantErr: "feanor serve --transport ..."},
+		{args: []string{"--transport", "http"}, wantErr: "feanor serve --transport ..."},
+		{args: []string{"stdio"}, wantErr: `unknown command "stdio"; see feanor --help`},
+		{args: nil, wantErr: "no command given: run `feanor serve`"},
+		{args: []string{"--version"}, wantOut: "feanor version dev\n"},
 		{args: []string{"--bogus"}, wantErr: "unknown flag: --bogus"},
 		{args: []string{"serve", "--provider", "github"}, wantErr: "needs GITHUB_TOKEN"},
 	} {
@@ -157,12 +157,12 @@ func TestTemplatesValidate(t *testing.T) {
 	}
 
 	root := t.TempDir()
-	writeFile(t, filepath.Join(root, "good", "forge.yaml"), "name: good\nversion: 1.0.0\nrepo: {name: x}\n")
+	writeFile(t, filepath.Join(root, "good", "feanor.yaml"), "name: good\nversion: 1.0.0\nrepo: {name: x}\n")
 	writeFile(t, filepath.Join(root, "good", "files", "README.md.tmpl"), "# {{ ._template.name }}\n")
-	writeFile(t, filepath.Join(root, "typo", "forge.yaml"), "name: typo\nversion: 1.0.0\nrepo: {name: \"{{ .naame }}\"}\n")
+	writeFile(t, filepath.Join(root, "typo", "feanor.yaml"), "name: typo\nversion: 1.0.0\nrepo: {name: \"{{ .naame }}\"}\n")
 	writeFile(t, filepath.Join(root, "typo", "files", "x"), "x")
 	// A duplicate that also fails Check: the duplicate must still be reported.
-	writeFile(t, filepath.Join(root, "zz-dup", "forge.yaml"), "name: good\nversion: v1.0.0\nrepo: {name: \"{{ .naame }}\"}\n")
+	writeFile(t, filepath.Join(root, "zz-dup", "feanor.yaml"), "name: good\nversion: v1.0.0\nrepo: {name: \"{{ .naame }}\"}\n")
 	writeFile(t, filepath.Join(root, "zz-dup", "files", "x"), "x")
 	writeFile(t, filepath.Join(root, "not-a-template", "notes.txt"), "ignored")
 
@@ -191,7 +191,7 @@ func TestTemplatesValidate(t *testing.T) {
 	if _, err := run(t, "templates", "validate", filepath.Join(root, "good"), filepath.Join(root, "not-a-template")); err == nil || !strings.Contains(err.Error(), "no templates in "+filepath.Join(root, "not-a-template")) {
 		t.Errorf("one empty argument among several: %v", err)
 	}
-	if _, err := run(t, "templates", "validate", filepath.Join(root, "good", "forge.yaml")); err == nil || !strings.Contains(err.Error(), "is a file: pass the template's directory") {
+	if _, err := run(t, "templates", "validate", filepath.Join(root, "good", "feanor.yaml")); err == nil || !strings.Contains(err.Error(), "is a file: pass the template's directory") {
 		t.Errorf("file argument: %v", err)
 	}
 }
@@ -202,7 +202,7 @@ func TestTemplatesRender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"repo:   demo (private)", "team-platform", "main.go", ".forge/answers.json"} {
+	for _, want := range []string{"repo:   demo (private)", "team-platform", "main.go", ".feanor/answers.json"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}

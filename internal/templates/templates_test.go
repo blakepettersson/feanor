@@ -25,13 +25,13 @@ const manifest = `{
     {"name": "with_docker", "type": "bool", "default": true},
     {"name": "tier", "type": "string", "default": "3", "enum": ["1", "2", "3"]}
   ],
-  "repo": {"name": "{{ .name }}", "description": "{{ .name }} service", "topics": ["forge", "{{ .tier | printf \"tier-%s\" }}"]},
+  "repo": {"name": "{{ .name }}", "description": "{{ .name }} service", "topics": ["feanor", "{{ .tier | printf \"tier-%s\" }}"]},
   "conditions": {"Dockerfile.tmpl": "{{ .with_docker }}"}
 }`
 
 func testFS() fstest.MapFS {
 	return fstest.MapFS{
-		"forge.json":                         {Data: []byte(manifest)},
+		"feanor.json":                        {Data: []byte(manifest)},
 		"files/README.md.tmpl":               {Data: []byte("# {{ .name }}\nOwned by {{ .owner }} on port {{ .port }}.\n")},
 		"files/Dockerfile.tmpl":              {Data: []byte("EXPOSE {{ .port }}\n")},
 		"files/.github/workflows/ci.yml":     {Data: []byte("run: echo ${{ github.sha }}\n")},
@@ -469,13 +469,13 @@ inputs:
   - {name: tier, enum: ["1", "2"], default: "2"}
 repo:
   name: "{{ .name }}"
-  topics: [forge]
+  topics: [feanor]
 conditions:
   Dockerfile.tmpl: "true"
 `
 	jsonManifest := `{"name":"svc","version":"1.0.0","inputs":[{"name":"name","required":true,"pattern":"^[a-z]+$"},
 		{"name":"port","type":"int","default":8080},{"name":"tier","enum":["1","2"],"default":"2"}],
-		"repo":{"name":"{{ .name }}","topics":["forge"]},"conditions":{"Dockerfile.tmpl":"true"}}`
+		"repo":{"name":"{{ .name }}","topics":["feanor"]},"conditions":{"Dockerfile.tmpl":"true"}}`
 	var got []string
 	for _, src := range []string{yamlManifest, jsonManifest} {
 		m, err := ParseManifest([]byte(src))
@@ -513,7 +513,7 @@ func TestManifestFileNames(t *testing.T) {
 		{[]string{ManifestFile}, ""},
 		{[]string{LegacyManifestFile}, ""},
 		{[]string{ManifestFile, LegacyManifestFile}, "keep one"},
-		{nil, "no forge.yaml"},
+		{nil, "no feanor.yaml"},
 	} {
 		fsys := fstest.MapFS{"files/README.md": {Data: []byte("x")}}
 		for _, f := range tc.files {
@@ -578,7 +578,7 @@ repo: {name: "{{ .name }}"}
 		extra string // appended to the manifest
 		want  string
 	}{
-		{"reserved answers file", map[string]string{"files/.forge/answers.json": "{}"}, "", "is reserved"},
+		{"reserved answers file", map[string]string{"files/.feanor/answers.json": "{}"}, "", "is reserved"},
 		{"condition not a bool", map[string]string{"files/a": "x"}, "conditions: {a: \"{{ .tier }}\"}\n", "want true or false"},
 		{"duplicate output path", map[string]string{"files/c": "x", "files/c.tmpl": "x"}, "", "duplicate output path"},
 		{"invalid repo name", map[string]string{"files/a": "x"}, "", ""}, // placeholder replaced below
@@ -635,7 +635,7 @@ func TestExamples(t *testing.T) {
 	}{
 		{"", ", example: 3", nil, `input "name": required with no default; add an example`},
 		{", example: demo", ", example: 4", map[string]string{"files/a.tmpl": "{{ div 100 .replicas }}"}, ""},
-		{", example: demo", ", example: 4", map[string]string{"files/.forge/answers.json": "{}"}, "is reserved"},
+		{", example: demo", ", example: 4", map[string]string{"files/.feanor/answers.json": "{}"}, "is reserved"},
 	} {
 		fsys := fstest.MapFS{ManifestFile: {Data: []byte(fmt.Sprintf(base, tc.nameExample, tc.replicasExample))}, "files/x": {Data: []byte("x")}}
 		for p, c := range tc.files {
@@ -692,18 +692,18 @@ func TestCheckSamplesAreRealInputs(t *testing.T) {
 	}
 }
 
-func TestForgeYmlIsReported(t *testing.T) {
+func TestFeanorYmlIsReported(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "forge.yml"), []byte("name: x\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "feanor.yml"), []byte("name: x\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if !HasManifest(dir) {
-		t.Error("a directory with forge.yml should be treated as a (broken) template")
+		t.Error("a directory with feanor.yml should be treated as a (broken) template")
 	}
-	if _, err := LoadDir(dir); err == nil || !strings.Contains(err.Error(), "name it forge.yaml") {
+	if _, err := LoadDir(dir); err == nil || !strings.Contains(err.Error(), "name it feanor.yaml") {
 		t.Errorf("error %v", err)
 	}
-	if HasManifest(filepath.Join(dir, "forge.yml")) {
+	if HasManifest(filepath.Join(dir, "feanor.yml")) {
 		t.Error("a file is not a template directory")
 	}
 }
@@ -732,14 +732,14 @@ func TestParseManifestFormats(t *testing.T) {
 	}
 }
 
-func TestStrayForgeYmlBesideForgeJSON(t *testing.T) {
+func TestStrayFeanorYmlBesideFeanorJSON(t *testing.T) {
 	fsys := fstest.MapFS{
 		LegacyManifestFile: {Data: []byte(`{"name":"x","version":"1.0.0","repo":{"name":"x"}}`)},
-		"forge.yml":        {Data: []byte("unrelated: true\n")},
+		"feanor.yml":       {Data: []byte("unrelated: true\n")},
 		"files/a":          {Data: []byte("x")},
 	}
 	if _, err := Load(fsys); err != nil {
-		t.Errorf("forge.json template with a stray forge.yml: %v", err)
+		t.Errorf("feanor.json template with a stray feanor.yml: %v", err)
 	}
 }
 
@@ -772,5 +772,33 @@ func TestQuoteHintOnlyForText(t *testing.T) {
 	_, err := ParseManifest([]byte("name: x\nversion: 1.0.0\nrepo: {name: x, private: \"yes\"}\n"))
 	if err == nil || strings.Contains(err.Error(), "quote") {
 		t.Errorf("error %v: a bool field must not get the quoting hint", err)
+	}
+}
+
+func TestPreRenameManifestsAreReported(t *testing.T) {
+	for _, name := range []string{"forge.yaml", "forge.json", "forge.yml"} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("name: x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if !HasManifest(dir) {
+			t.Errorf("%s: should be treated as a (broken) template, so its error is shown", name)
+		}
+		if _, err := LoadDir(dir); err == nil || !strings.Contains(err.Error(), "found "+name+": Forge is now called Feanor; rename it feanor.yaml") {
+			t.Errorf("%s: want a rename error, got %v", name, err)
+		}
+	}
+	// A current manifest wins over a stray old one.
+	dir := t.TempDir()
+	for name, body := range map[string]string{"forge.yaml": "unrelated: true\n", "feanor.json": `{"name":"x","version":"1.0.0","repo":{"name":"x"}}`} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(dir, FilesDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadDir(dir); err != nil {
+		t.Errorf("feanor.json beside a stray forge.yaml: %v", err)
 	}
 }

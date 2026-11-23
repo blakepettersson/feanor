@@ -1,6 +1,6 @@
-# Forge
+# Feanor
 
-An AI-native internal developer portal whose main interface is MCP. Ask your agent for a new service; Forge previews it from a standard template, creates the repo when you confirm, and keeps a catalog of what it created.
+An AI-native internal developer portal whose main interface is MCP. Ask your agent for a new service; Feanor previews it from a standard template, creates the repo when you confirm, and keeps a catalog of what it created.
 
 > Status: early MVP scaffold. No authentication yet: run it locally, or in-cluster without public exposure.
 
@@ -19,29 +19,29 @@ See [Development](#development) for the e2e tests and linting.
 
 ```sh
 make build
-claude mcp add --transport stdio forge -- \
-  "$PWD/bin/forge" serve --templates "$PWD/templates" --out "$PWD/out"
+claude mcp add --transport stdio feanor -- \
+  "$PWD/bin/feanor" serve --templates "$PWD/templates" --out "$PWD/out"
 ```
 
-Then ask: *"Create a new Go service called billing-api owned by payments."* Forge lists templates, shows a preview, and after you confirm writes the project to `./out/billing-api`.
+Then ask: *"Create a new Go service called billing-api owned by payments."* Feanor lists templates, shows a preview, and after you confirm writes the project to `./out/billing-api`.
 
 ### Create real GitHub repos
 
 ```sh
 export GITHUB_TOKEN=...   # needs permission to create repos in the org
-claude mcp add --transport stdio --env GITHUB_TOKEN="$GITHUB_TOKEN" forge -- \
-  "$PWD/bin/forge" serve --templates "$PWD/templates" --provider github --github-org your-org
+claude mcp add --transport stdio --env GITHUB_TOKEN="$GITHUB_TOKEN" feanor -- \
+  "$PWD/bin/feanor" serve --templates "$PWD/templates" --provider github --github-org your-org
 ```
 
 ### Persist the catalog
 
 ```sh
-export DATABASE_URL=postgres://forge:forge@localhost:5432/forge
+export DATABASE_URL=postgres://feanor:feanor@localhost:5432/feanor
 ```
 
 Without `DATABASE_URL` the catalog is in memory and is lost on restart.
 
-With it, Forge applies any pending schema migrations on start ([goose](https://github.com/pressly/goose), embedded in the binary). Several replicas can start at once: a Postgres advisory lock lets one migrate while the others wait.
+With it, Feanor applies any pending schema migrations on start ([goose](https://github.com/pressly/goose), embedded in the binary). Several replicas can start at once: a Postgres advisory lock lets one migrate while the others wait.
 
 ## Tools
 
@@ -58,13 +58,13 @@ With it, Forge applies any pending schema migrations on start ([goose](https://g
 
 ```
 templates/my-template/
-  forge.yaml        name, version, inputs, repo settings, conditions
+  feanor.yaml        name, version, inputs, repo settings, conditions
   files/            project files; *.tmpl files are rendered, others copied verbatim
 ```
 
 ```sh
-forge templates validate ./templates                                  # check every template
-forge templates render templates/go-service --set name=demo --set owner=platform --out ./out
+feanor templates validate ./templates                                  # check every template
+feanor templates render templates/go-service --set name=demo --set owner=platform --out ./out
 ```
 
 **[docs/templates.md](docs/templates.md)** is the full guide: the manifest reference, the template language, validating and rendering, versions and publishing. `templates/go-service` is a complete example.
@@ -72,15 +72,15 @@ forge templates render templates/go-service --set name=demo --set owner=platform
 ## Commands and flags
 
 ```sh
-forge serve [flags]                     # run the MCP server
-forge templates validate [DIR...]       # check templates (see docs/templates.md)
-forge templates render DIR --set k=v    # render one with inputs
-forge templates schema                  # JSON Schema for forge.yaml (editor completion)
-forge templates push DIR REF            # publish one as an OCI template package
-forge version
+feanor serve [flags]                     # run the MCP server
+feanor templates validate [DIR...]       # check templates (see docs/templates.md)
+feanor templates render DIR --set k=v    # render one with inputs
+feanor templates schema                  # JSON Schema for feanor.yaml (editor completion)
+feanor templates push DIR REF            # publish one as an OCI template package
+feanor version
 ```
 
-`forge serve` flags:
+`feanor serve` flags:
 
 | Flag | Default | |
 | --- | --- | --- |
@@ -104,7 +104,7 @@ Environment: `DATABASE_URL` (Postgres catalog; unset keeps it in memory), `GITHU
 | Command | |
 | --- | --- |
 | `make test` | Unit tests. Hermetic: no Docker, network or Postgres |
-| `make test-e2e` | Needs Docker. Starts Postgres with [testcontainers](https://golang.testcontainers.org/), tests the store and migrations, and drives the built `forge` binary over MCP (stdio and HTTP) |
+| `make test-e2e` | Needs Docker. Starts Postgres with [testcontainers](https://golang.testcontainers.org/), tests the store and migrations, and drives the built `feanor` binary over MCP (stdio and HTTP) |
 | `make lint` | [golangci-lint](https://golangci-lint.run/) v2 with `.golangci.yml`, over both modules |
 | `make fmt` | gofmt + goimports |
 

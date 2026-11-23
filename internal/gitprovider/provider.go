@@ -9,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/blakepettersson/forge/internal/templates"
+	"github.com/blakepettersson/feanor/internal/templates"
 )
 
 // ErrRepoExists is returned when the target repository already exists.

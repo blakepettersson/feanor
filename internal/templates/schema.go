@@ -8,7 +8,7 @@ import (
 )
 
 // semverPattern is the version syntax golang.org/x/mod/semver accepts once
-// Forge adds the leading "v": MAJOR, MAJOR.MINOR or MAJOR.MINOR.PATCH, with a
+// Feanor adds the leading "v": MAJOR, MAJOR.MINOR or MAJOR.MINOR.PATCH, with a
 // pre-release and build only on the full form. A numeric pre-release
 // identifier has no leading zeros.
 const semverPattern = `^v?(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)|\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)` +
@@ -23,12 +23,12 @@ var inputDescriptions = map[string]string{
 	"description": "Shown to the developer by the agent: say what the input is for and what a good value looks like.",
 	"required":    "The developer must give a value; an empty string doesn't count.",
 	"default":     "Used when no value is given. Must satisfy type, pattern and enum.",
-	"example":     "A realistic value, shown to developers and used by forge templates validate. Never filled in for the developer. Required inputs without a default or enum need one.",
+	"example":     "A realistic value, shown to developers and used by feanor templates validate. Never filled in for the developer. Required inputs without a default or enum need one.",
 	"pattern":     "A Go regular expression the value must match. Anchor it (^...$).",
 	"enum":        "The allowed values.",
 }
 
-// ManifestSchema returns the JSON Schema (draft 2020-12) for forge.yaml, for
+// ManifestSchema returns the JSON Schema (draft 2020-12) for feanor.yaml, for
 // editor completion and inline errors. It is generated from Manifest; rules
 // the loader enforces with regular expressions and constants are added from
 // those same values. ParseManifest and Check stay authoritative: a few rules
@@ -40,11 +40,11 @@ func ManifestSchema() ([]byte, error) {
 		return nil, err
 	}
 	s.Schema = "https://json-schema.org/draft/2020-12/schema"
-	s.Title = "Forge template manifest (forge.yaml)"
-	s.Description = "Describes a Forge project template. See docs/templates.md."
+	s.Title = "Feanor template manifest (feanor.yaml)"
+	s.Description = "Describes a Feanor project template. See docs/templates.md."
 
 	in := s.Properties["inputs"].Items
-	// type may be left out in forge.yaml (it defaults to string); the tag
+	// type may be left out in feanor.yaml (it defaults to string); the tag
 	// keeps it required in list_templates' output, where it is always set.
 	in.Required = slices.DeleteFunc(in.Required, func(p string) bool { return p == "type" })
 	for name, desc := range inputDescriptions {

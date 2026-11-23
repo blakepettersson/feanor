@@ -28,12 +28,12 @@ import (
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
 
-	"github.com/blakepettersson/forge/internal/templates"
+	"github.com/blakepettersson/feanor/internal/templates"
 )
 
 const (
 	ghIssuer  = "https://token.actions.githubusercontent.com"
-	ciSubject = "https://github.com/acme/forge-templates/.github/workflows/publish.yml@refs/heads/main"
+	ciSubject = "https://github.com/acme/feanor-templates/.github/workflows/publish.yml@refs/heads/main"
 )
 
 // fakeSigstore signs statements with a virtual CA and transparency log. It
@@ -161,7 +161,7 @@ func (rt recordingTarget) Predecessors(ctx context.Context, node ocispec.Descrip
 }
 
 func TestVerifiedPackages(t *testing.T) {
-	trusted := Signer{Issuer: ghIssuer, SubjectRegExp: `^https://github\.com/acme/forge-templates/`}
+	trusted := Signer{Issuer: ghIssuer, SubjectRegExp: `^https://github\.com/acme/feanor-templates/`}
 	for _, tc := range []struct {
 		name string
 		sigs func(pkg ocispec.Descriptor) []signature
@@ -286,10 +286,10 @@ func TestLoadPolicyRejectsUnknownKeys(t *testing.T) {
 	dir := t.TempDir()
 	good := filepath.Join(dir, "good.yaml")
 	bad := filepath.Join(dir, "bad.yaml")
-	writeTestFile(t, good, "signers:\n  - issuer: "+ghIssuer+"\n    subjectRegExp: ^https://github\\.com/acme/\ntrustedRoot: /etc/forge/trusted_root.json\n")
+	writeTestFile(t, good, "signers:\n  - issuer: "+ghIssuer+"\n    subjectRegExp: ^https://github\\.com/acme/\ntrustedRoot: /etc/feanor/trusted_root.json\n")
 	writeTestFile(t, bad, "signers:\n  - issuer: "+ghIssuer+"\n    subjectRegex: .*\n") // misspelt key
 	p, err := LoadPolicy(good)
-	if err != nil || len(p.Signers) != 1 || p.Signers[0].SubjectRegExp != `^https://github\.com/acme/` || p.TrustedRoot != "/etc/forge/trusted_root.json" {
+	if err != nil || len(p.Signers) != 1 || p.Signers[0].SubjectRegExp != `^https://github\.com/acme/` || p.TrustedRoot != "/etc/feanor/trusted_root.json" {
 		t.Errorf("LoadPolicy(good) = %+v, %v", p, err)
 	}
 	if _, err := LoadPolicy(bad); err == nil || !strings.Contains(err.Error(), "subjectRegex") {
@@ -306,7 +306,7 @@ func TestLoadPolicyShape(t *testing.T) {
 		{"empty", "", "is empty", ""},
 		{"two documents", signer + "---\nsigners: []\n", "single YAML document", ""},
 		{"relative root", signer + "trustedRoot: roots/tr.json\n", "", filepath.Join(dir, "roots", "tr.json")},
-		{"absolute root", signer + "trustedRoot: /etc/forge/tr.json\n", "", "/etc/forge/tr.json"},
+		{"absolute root", signer + "trustedRoot: /etc/feanor/tr.json\n", "", "/etc/feanor/tr.json"},
 	} {
 		path := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "-")+".yaml")
 		writeTestFile(t, path, tc.body)
@@ -468,7 +468,7 @@ func TestDigestBytes(t *testing.T) {
 	}{
 		{"sha256", digest.Digest("sha256:" + sum), nil, ""},
 		{"malformed", digest.Digest("sha256:zz"), digest.ErrDigestInvalidLength, ""},
-		{"sha256 of content", digest.FromString("forge"), nil, ""},
+		{"sha256 of content", digest.FromString("feanor"), nil, ""},
 		// No sentinel: digestBytes itself rejects the valid sha512 digest.
 		{"other algorithm", digest.SHA512.FromString("x"), nil, "is not sha256"},
 	} {

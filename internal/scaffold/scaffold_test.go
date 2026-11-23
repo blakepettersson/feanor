@@ -12,10 +12,10 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/blakepettersson/forge/internal/catalog"
-	"github.com/blakepettersson/forge/internal/gitprovider"
-	"github.com/blakepettersson/forge/internal/principal"
-	"github.com/blakepettersson/forge/internal/templates"
+	"github.com/blakepettersson/feanor/internal/catalog"
+	"github.com/blakepettersson/feanor/internal/gitprovider"
+	"github.com/blakepettersson/feanor/internal/principal"
+	"github.com/blakepettersson/feanor/internal/templates"
 )
 
 // mapSource serves in-memory builds of one template, newest last. Editing a
@@ -55,7 +55,7 @@ func (m *mapSource) Get(ctx context.Context, ref string) (*templates.Template, e
 
 func newFS() fstest.MapFS {
 	return fstest.MapFS{
-		"forge.json": {Data: []byte(`{
+		"feanor.json": {Data: []byte(`{
 			"name": "svc", "version": "1.0.0",
 			"inputs": [
 				{"name": "name", "type": "string", "required": true},
@@ -101,7 +101,7 @@ func TestPreviewThenCreate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if p.Owner != "team-pay" || p.TemplateName != "svc" || p.CreatedBy != "dev" || p.Source != catalog.SourceForge {
+	if p.Owner != "team-pay" || p.TemplateName != "svc" || p.CreatedBy != "dev" || p.Source != catalog.SourceFeanor {
 		t.Errorf("project = %+v", p)
 	}
 	if b, err := os.ReadFile(filepath.Join(out, "billing", "README.md")); err != nil || string(b) != "# billing\n" {

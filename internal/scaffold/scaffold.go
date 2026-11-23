@@ -19,10 +19,10 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/blakepettersson/forge/internal/catalog"
-	"github.com/blakepettersson/forge/internal/gitprovider"
-	"github.com/blakepettersson/forge/internal/principal"
-	"github.com/blakepettersson/forge/internal/templates"
+	"github.com/blakepettersson/feanor/internal/catalog"
+	"github.com/blakepettersson/feanor/internal/gitprovider"
+	"github.com/blakepettersson/feanor/internal/principal"
+	"github.com/blakepettersson/feanor/internal/templates"
 )
 
 var (
@@ -256,7 +256,7 @@ func (s *Service) Create(ctx context.Context, who principal.Principal, previewID
 		TemplateVersion: r.Version,
 		TemplateDigest:  r.Digest,
 		Inputs:          r.Inputs,
-		Source:          catalog.SourceForge,
+		Source:          catalog.SourceFeanor,
 		CreatedBy:       who.Subject,
 		CreatedAt:       s.now(),
 	}

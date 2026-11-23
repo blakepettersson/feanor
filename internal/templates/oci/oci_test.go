@@ -22,7 +22,7 @@ import (
 	"oras.land/oras-go/v2/content/file"
 	"oras.land/oras-go/v2/content/memory"
 
-	"github.com/blakepettersson/forge/internal/templates"
+	"github.com/blakepettersson/feanor/internal/templates"
 )
 
 const repo = "registry.test/acme/svc"
@@ -74,7 +74,7 @@ func (r *registryFake) push(t *testing.T, repository string, fsys fstest.MapFS, 
 
 func templateFS(version, readme string) fstest.MapFS {
 	return fstest.MapFS{
-		"forge.yaml":            {Data: []byte("name: svc\nversion: " + version + "\nrepo:\n  name: \"{{ .name }}\"\ninputs:\n  - name: name\n    type: string\n    required: true\n")},
+		"feanor.yaml":           {Data: []byte("name: svc\nversion: " + version + "\nrepo:\n  name: \"{{ .name }}\"\ninputs:\n  - name: name\n    type: string\n    required: true\n")},
 		"files/README.md.tmpl":  {Data: []byte(readme)},
 		"files/scripts/run.sh":  {Data: []byte("#!/bin/sh\n"), Mode: 0o755},
 		"files/.github/x/y.yml": {Data: []byte("on: push\n")},
@@ -349,14 +349,14 @@ func TestUnpackRejects(t *testing.T) {
 			_ = tw.WriteHeader(&tar.Header{Typeflag: tar.TypeSymlink, Name: "svc/files/l", Linkname: "/etc/passwd"})
 		}, "only regular files"},
 		{"hardlink", func(tw *tar.Writer) {
-			_ = tw.WriteHeader(&tar.Header{Typeflag: tar.TypeLink, Name: "svc/files/l", Linkname: "svc/forge.yaml"})
+			_ = tw.WriteHeader(&tar.Header{Typeflag: tar.TypeLink, Name: "svc/files/l", Linkname: "svc/feanor.yaml"})
 		}, "only regular files"},
 		{"device", func(tw *tar.Writer) {
 			_ = tw.WriteHeader(&tar.Header{Typeflag: tar.TypeChar, Name: "svc/files/d"})
 		}, "only regular files"},
 		{"parent traversal", func(tw *tar.Writer) { file1(tw, "svc/../../etc/x", "x") }, "not a clean relative path"},
 		{"absolute", func(tw *tar.Writer) { file1(tw, "/etc/x", "x") }, "outside the package"},
-		{"outside the prefix", func(tw *tar.Writer) { file1(tw, "other/forge.yaml", "x") }, "outside the package"},
+		{"outside the prefix", func(tw *tar.Writer) { file1(tw, "other/feanor.yaml", "x") }, "outside the package"},
 		{"duplicate", func(tw *tar.Writer) { file1(tw, "svc/a", "1"); file1(tw, "svc/a", "2") }, "appears twice"},
 		{"too large", func(tw *tar.Writer) {
 			_ = tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: "svc/big", Mode: 0o644, Size: maxUnpackedBytes + 1})

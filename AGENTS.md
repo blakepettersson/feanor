@@ -1,9 +1,9 @@
-# Forge
+# Feanor
 
-Forge is an open-source, AI-native internal developer portal whose primary interface is an MCP server. v1 does two jobs:
+Feanor is an open-source, AI-native internal developer portal whose primary interface is an MCP server. v1 does two jobs:
 
 1. **Create a project from a standard template** (preview, confirm, create repo, register).
-2. **List the projects in the organisation** (a thin catalog, filled by projects Forge creates; discovery of existing repos comes next).
+2. **List the projects in the organisation** (a thin catalog, filled by projects Feanor creates; discovery of existing repos comes next).
 
 Design doc: https://claude.ai/artifact/2CEsNUgWmCnB56NQzjuHbh (summary in `docs/design.md`). Read it before making architectural changes.
 
@@ -14,7 +14,7 @@ The developer starting a project. Success = from "I need a new service" to a wor
 ## Layout
 
 ```
-cmd/forge/                 cobra CLI: `serve` (flags, wiring, stdio or Streamable HTTP), `templates validate|render|schema|push`, `version`
+cmd/feanor/                 cobra CLI: `serve` (flags, wiring, stdio or Streamable HTTP), `templates validate|render|schema|push`, `version`
 internal/templates/        manifest parsing (YAML), input validation, deterministic rendering, Check, template sources
 internal/templates/oci/    OCI template packages: Source (resolve, pull, unpack with limits, cache by digest), Push
 internal/scaffold/         the use case: ListTemplates, Preview, Create
@@ -23,9 +23,9 @@ internal/catalog/postgres/ Postgres Store (pgx); goose migrations in migrations/
 internal/gitprovider/      Provider interface; Local (writes to ./out) and GitHub (REST, stdlib only)
 internal/principal/        identity seam; StubResolver for the MVP
 internal/mcpserver/        the ONLY package importing the MCP SDK; tool definitions and DTOs
-templates/                 bundled example templates (one per directory), and forge.schema.json generated from templates.Manifest (`make schema`)
+templates/                 bundled example templates (one per directory), and feanor.schema.json generated from templates.Manifest (`make schema`)
 deploy/k8s/                minimal in-cluster manifests
-e2e/                       separate Go module: Docker-backed tests (testcontainers Postgres, the forge binary over MCP stdio and HTTP)
+e2e/                       separate Go module: Docker-backed tests (testcontainers Postgres, the feanor binary over MCP stdio and HTTP)
 ```
 
 Dependency direction: `mcpserver` → `scaffold` → `templates`, `catalog`, `gitprovider`, `principal`. Core packages must not import the MCP SDK.
@@ -35,20 +35,20 @@ Dependency direction: `mcpserver` → `scaffold` → `templates`, `catalog`, `gi
 ```sh
 go mod tidy                 # first run: resolves and verifies deps, writes go.sum
 make test                   # go test ./... (hermetic: no Docker, network or Postgres)
-make test-e2e               # needs Docker: Postgres store tests and the full create flow through bin/forge
+make test-e2e               # needs Docker: Postgres store tests and the full create flow through bin/feanor
 make lint                   # golangci-lint (.golangci.yml) over both modules; `make fmt` applies gofmt + goimports
-make schema                 # regenerate templates/forge.schema.json from templates.Manifest
+make schema                 # regenerate templates/feanor.schema.json from templates.Manifest
 make run                    # stdio server with local provider and in-memory catalog
 make run-http               # Streamable HTTP on :8080/mcp
-make build && claude mcp add --transport stdio forge -- "$PWD/bin/forge" serve --templates "$PWD/templates" --out "$PWD/out"
+make build && claude mcp add --transport stdio feanor -- "$PWD/bin/feanor" serve --templates "$PWD/templates" --out "$PWD/out"
 ```
 
 ## Decisions already made (don't relitigate without asking)
 
 - **Go**, MCP Go SDK v1.8.x (`github.com/modelcontextprotocol/go-sdk/mcp`). TypeScript only for future MCP Apps UI bundles.
-- **Templates**: Go `text/template` + **Sprig hermetic** functions (`sprig.HermeticTxtFuncMap()`). No Jinja. Only files ending `.tmpl` are rendered (suffix stripped); everything else is copied verbatim, so `${{ }}` in GitHub Actions needs no escaping. Paths may contain `{{ }}`. `conditions` in `forge.yaml` (`forge.json` still accepted) include or skip files. The author guide is `docs/templates.md`.
+- **Templates**: Go `text/template` + **Sprig hermetic** functions (`sprig.HermeticTxtFuncMap()`). No Jinja. Only files ending `.tmpl` are rendered (suffix stripped); everything else is copied verbatim, so `${{ }}` in GitHub Actions needs no escaping. Paths may contain `{{ }}`. `conditions` in `feanor.yaml` (`feanor.json` still accepted) include or skip files. The author guide is `docs/templates.md`.
 - **Rendering must stay deterministic.** Previews are stateless: `preview_id` encodes template name, version, digest and inputs; `create_project` re-renders and refuses if the digest changed. Never add non-hermetic functions.
-- Every generated project gets `.forge/answers.json` (template, version, digest, inputs). It powers upgrades and rediscovery.
+- Every generated project gets `.feanor/answers.json` (template, version, digest, inputs). It powers upgrades and rediscovery.
 - **Storage**: Postgres (CloudNativePG in-cluster). `DATABASE_URL` unset → in-memory store for local dev.
 - **Migrations**: goose v3, SQL files in `internal/catalog/postgres/migrations/` (`NNNNN_name.sql`), applied by every replica on start under a Postgres advisory lock. Forward-only: no `-- +goose Down`, and never edit an applied migration; add a new one. `TestMigrationFiles` enforces the naming and Up-only rules.
 - **OCI for anything authored** (templates, later policies/prompts). `templates.Source` is the seam: `DirSource` reads a directory, `oci.Source` pulls packages and, with `--trust-policy`, verifies their Sigstore signatures (the `Package` resource is next). Signing is optional, never required: the server either verifies against a trust policy or, with an explicit `--allow-unsigned`, serves packages unverified. In-cluster, a `Package` custom resource (a reference, optionally pinned by digest, promoted by GitOps) installs each package. The server watches them, resolves each reference to a digest once, and verifies and pulls that same digest itself; templates are not mounted as image volumes, because a pod's volumes are fixed at start and one failed pull blocks the pod.
@@ -60,7 +60,7 @@ make build && claude mcp add --transport stdio forge -- "$PWD/bin/forge" serve -
 
 ### General
 
-- Standard library first; add a dependency only when it clearly pays for itself. Check `go list -deps ./cmd/forge` to see what actually lands in the binary.
+- Standard library first; add a dependency only when it clearly pays for itself. Check `go list -deps ./cmd/feanor` to see what actually lands in the binary.
 - Interfaces live with their consumer; keep them small.
 - Before writing a helper, search for an existing one (the package you're in, then `internal/`). Only add one when it removes real duplication.
 - Log with `log/slog` to stderr only: stdout is the MCP stream under stdio.
@@ -134,14 +134,14 @@ All changes need tests, and tests must be able to fail: use distinct values per 
 | SQL queries in `catalog/postgres` | Same behaviour in `MemoryStore` (`catalog.Filter.Matches`); `make test-e2e` |
 | A tool, its inputs or outputs | The README tools table; the e2e decode structs in `e2e/mcp_test.go` |
 | The manifest format or template rules | `docs/templates.md`; `templates.Check` if `validate` should catch it; `make schema` if `templates.Manifest` (fields, `jsonschema` tags or `inputDescriptions`) changed, plus a case in `TestSchemaAgreesWithLoader` |
-| A flag or env var | The README flags table, the doc comment at the top of `cmd/forge/main.go` and `forge serve`'s help text; `deploy/k8s/forge.yaml` and the `Dockerfile` CMD if in-cluster needs it |
-| A bundled template | Bump its `version` (semver); the digest changes, so earlier previews stop being creatable. `forge templates validate` (also run by `TestTemplatesValidate`) |
+| A flag or env var | The README flags table, the doc comment at the top of `cmd/feanor/main.go` and `feanor serve`'s help text; `deploy/k8s/feanor.yaml` and the `Dockerfile` CMD if in-cluster needs it |
+| A bundled template | Bump its `version` (semver); the digest changes, so earlier previews stop being creatable. `feanor templates validate` (also run by `TestTemplatesValidate`) |
 | Dependencies | `make tidy` (both modules) |
 | The Go version | `go.mod` in both modules, the `Dockerfile` base image, and the README |
 
 ## Before you finish
 
-- [ ] `make lint` and `make test` pass; `make test-e2e` too if the change touches `catalog`, `mcpserver`, `cmd/forge` or the create flow
+- [ ] `make lint` and `make test` pass; `make test-e2e` too if the change touches `catalog`, `mcpserver`, `cmd/feanor` or the create flow
 - [ ] New code has tests that can fail
 - [ ] Follow-ups from the "After changing X" table are done
 - [ ] Comments you added explain why and contain no history
@@ -154,7 +154,7 @@ When a task produced a diff, ask the user once, briefly, whether to run a code r
 
 1. **OCI template source** (design doc: "Template packages in the server"): `oci.Source` resolves `--template-ref` tags to digests, pulls by digest into a cache, unpacks with limits, checks the package name and, with `--trust-policy`, verifies keyless Sigstore bundles (OCI referrers, sigstore-go) before downloading; `--allow-unsigned` stays a permanent mode. The `project.create` audit event records the package's repository, manifest digest and verified signer (`templates.Origin`). Still to do: watch `Package` resources instead of flags, with one replica, holding a lease, writing `Package` status. Possibly later: key-based signatures.
 2. **GitHub polish**: branch protection, team permissions from the `owner` input, a GitHub App token source.
-3. **Discovery**: a GitHub/GitLab connector that imports existing repos (read `.forge/answers.json` when present), the claims model (source, observed_at, confidence), `search`, richer `get_context_for`.
-4. **Drift and upgrades**: `propose_upgrade` (re-render old and new versions with stored inputs, open the diff as a PR). Re-rendering the old version needs its exact package: store the package repository and manifest digest per project (a catalog column and/or `.forge/answers.json`, keeping previews deterministic) so the build can be fetched again.
+3. **Discovery**: a GitHub/GitLab connector that imports existing repos (read `.feanor/answers.json` when present), the claims model (source, observed_at, confidence), `search`, richer `get_context_for`.
+4. **Drift and upgrades**: `propose_upgrade` (re-render old and new versions with stored inputs, open the diff as a PR). Re-rendering the old version needs its exact package: store the package repository and manifest digest per project (a catalog column and/or `.feanor/answers.json`, keeping previews deterministic) so the build can be fetched again.
 5. **MCP Apps** UI resources (template picker form, project list) and the tasks extension for long creates.
 6. **Auth**: an OAuth-backed `principal.Resolver`; create repos with the caller's identity.

@@ -13,7 +13,7 @@ import (
 )
 
 // TestOCITemplatePackageFlow publishes a bundled template to a real registry
-// with `forge templates push`, serves it with --template-ref, and creates a
+// with `feanor templates push`, serves it with --template-ref, and creates a
 // project from it.
 func TestOCITemplatePackageFlow(t *testing.T) {
 	ctx := t.Context()
@@ -30,22 +30,22 @@ func TestOCITemplatePackageFlow(t *testing.T) {
 	// The registry has no auth; an empty Docker config keeps the
 	// developer's credentials out of it.
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
-	push := exec.CommandContext(ctx, forgeBin, "templates", "push",
-		filepath.Join(repoRoot, "templates", "go-service"), host+"/forge/go-service:0.1")
+	push := exec.CommandContext(ctx, feanorBin, "templates", "push",
+		filepath.Join(repoRoot, "templates", "go-service"), host+"/feanor/go-service:0.1")
 	out, err := push.CombinedOutput()
 	if err != nil {
 		t.Fatalf("templates push: %v\n%s", err, out)
 	}
-	// "pushed go-service@0.1.2  sha256:<content>\n<repo>:0.1@sha256:<manifest>"
+	// "pushed go-service@0.2.0  sha256:<content>\n<repo>:0.1@sha256:<manifest>"
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	fields := strings.Fields(lines[0])
-	if len(lines) != 2 || len(fields) != 3 || !strings.HasPrefix(lines[1], host+"/forge/go-service:0.1@sha256:") {
+	if len(lines) != 2 || len(fields) != 3 || !strings.HasPrefix(lines[1], host+"/feanor/go-service:0.1@sha256:") {
 		t.Fatalf("templates push output:\n%s", out)
 	}
 	contentDigest, pinned := fields[2], lines[1]
 
 	dbURL, outDir := newDB(t), t.TempDir()
-	for _, ref := range []string{host + "/forge/go-service:0.1", pinned} {
+	for _, ref := range []string{host + "/feanor/go-service:0.1", pinned} {
 		cs := startStdioWith(t, dbURL, outDir, "--template-ref", ref, "--allow-unsigned")
 		ts := call[struct {
 			Templates []templateOut `json:"templates"`
@@ -66,7 +66,7 @@ func TestOCITemplatePackageFlow(t *testing.T) {
 	if created.Name != "from-oci" || created.TemplateDigest != contentDigest {
 		t.Errorf("create_project: %+v", created)
 	}
-	if _, err := os.Stat(filepath.Join(outDir, "from-oci", ".forge", "answers.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(outDir, "from-oci", ".feanor", "answers.json")); err != nil {
 		t.Errorf("answers.json: %v", err)
 	}
 
@@ -83,7 +83,7 @@ func TestOCITemplatePackageFlow(t *testing.T) {
 		FROM audit_log WHERE action = 'project.create'`).Scan(&repository, &manifestDigest, &signer); err != nil {
 		t.Fatal(err)
 	}
-	if repository != host+"/forge/go-service" || !strings.HasSuffix(pinned, "@"+manifestDigest) || signer != nil {
+	if repository != host+"/feanor/go-service" || !strings.HasSuffix(pinned, "@"+manifestDigest) || signer != nil {
 		t.Errorf("audit: repository %q, manifest digest %q, signer %v; pushed %s", repository, manifestDigest, signer, pinned)
 	}
 }
@@ -103,8 +103,8 @@ func TestTrustPolicyRefusesUnsignedPackage(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
-	ref := host + "/forge/go-service:0.1"
-	if out, err := exec.CommandContext(ctx, forgeBin, "templates", "push",
+	ref := host + "/feanor/go-service:0.1"
+	if out, err := exec.CommandContext(ctx, feanorBin, "templates", "push",
 		filepath.Join(repoRoot, "templates", "go-service"), ref).CombinedOutput(); err != nil {
 		t.Fatalf("templates push: %v\n%s", err, out)
 	}
@@ -126,7 +126,7 @@ func TestTrustPolicyRefusesUnsignedPackage(t *testing.T) {
 // Without --trust-policy or --allow-unsigned, serve refuses to start rather
 // than choose for the operator whether packages are verified.
 func TestTemplateRefRequiresAMode(t *testing.T) {
-	out, err := exec.CommandContext(t.Context(), forgeBin, "serve", "--template-ref", "localhost:1/forge/go-service:0.1").CombinedOutput()
+	out, err := exec.CommandContext(t.Context(), feanorBin, "serve", "--template-ref", "localhost:1/feanor/go-service:0.1").CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "needs one of --trust-policy") {
 		t.Errorf("serve with neither --trust-policy nor --allow-unsigned: %v\n%s", err, out)
 	}

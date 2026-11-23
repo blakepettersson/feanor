@@ -10,9 +10,9 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/mod/semver"
 
-	"github.com/blakepettersson/forge/internal/gitprovider"
-	"github.com/blakepettersson/forge/internal/templates"
-	"github.com/blakepettersson/forge/internal/templates/oci"
+	"github.com/blakepettersson/feanor/internal/gitprovider"
+	"github.com/blakepettersson/feanor/internal/templates"
+	"github.com/blakepettersson/feanor/internal/templates/oci"
 )
 
 func newTemplatesCmd() *cobra.Command {
@@ -28,14 +28,14 @@ func newTemplatesCmd() *cobra.Command {
 func newTemplatesSchemaCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "schema",
-		Short: "Print the JSON Schema for forge.yaml",
-		Long: `Print the JSON Schema for forge.yaml, for editor completion and inline
+		Short: "Print the JSON Schema for feanor.yaml",
+		Long: `Print the JSON Schema for feanor.yaml, for editor completion and inline
 errors. Save it in your templates directory and point your editor at it, e.g.
-with a first line in each forge.yaml of
-"# yaml-language-server: $schema=../forge.schema.json" (relative to forge.yaml).
+with a first line in each feanor.yaml of
+"# yaml-language-server: $schema=../feanor.schema.json" (relative to feanor.yaml).
 
-The schema is a guide: "forge templates validate" checks more.`,
-		Example: `  forge templates schema > forge.schema.json`,
+The schema is a guide: "feanor templates validate" checks more.`,
+		Example: `  feanor templates schema > feanor.schema.json`,
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			b, err := templates.ManifestSchema()
@@ -52,22 +52,22 @@ func newTemplatesValidateCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "validate [DIR...]",
 		Short: "Check templates the way the server loads them",
-		Long: `Each DIR is a template (it has a forge.yaml) or a directory of templates;
+		Long: `Each DIR is a template (it has a feanor.yaml) or a directory of templates;
 the default is ./templates.
 
 Each template is loaded as the server loads it, then rendered with sample
 inputs: a required input's default or example (it needs one of them);
 optional inputs are left out, as they usually are.
 That catches syntax errors, unknown functions, misspelt input names and
-anything preview_project would reject. Use "forge templates render" to try
+anything preview_project would reject. Use "feanor templates render" to try
 other inputs.
 
 Duplicate name@version pairs are checked across all the DIRs given, so
 validate one server's templates directory per run.
 
 Exits non-zero if any template fails, so it can run in CI.`,
-		Example: `  forge templates validate
-  forge templates validate ./my-templates/python-service`,
+		Example: `  feanor templates validate
+  feanor templates validate ./my-templates/python-service`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 {
 				args = []string{"./templates"}
@@ -147,9 +147,9 @@ func newTemplatesRenderCmd() *cobra.Command {
 		Short: "Render a template with inputs, as preview_project does",
 		Long: `Render the template in DIR with the given inputs and list the repo settings
 and files. With --out, also write the project to <out>/<repo name>, the way
-"forge serve --provider local" does. Nothing is registered in a catalog.`,
-		Example: `  forge templates render templates/go-service --set name=demo --set owner=platform
-  forge templates render templates/go-service --set name=demo --set owner=platform --set with_docker=false --out ./out`,
+"feanor serve --provider local" does. Nothing is registered in a catalog.`,
+		Example: `  feanor templates render templates/go-service --set name=demo --set owner=platform
+  feanor templates render templates/go-service --set name=demo --set owner=platform --set with_docker=false --out ./out`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			inputs := map[string]any{}
@@ -214,18 +214,18 @@ func newTemplatesPushCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "push DIR REF",
 		Short: "Validate a template and publish it as an OCI template package",
-		Long: `Validate the template in DIR as "forge templates validate" does, then push it
+		Long: `Validate the template in DIR as "feanor templates validate" does, then push it
 to REF (registry/path/name[:tag]) as an OCI template package. The tag defaults
 to the template's version, and the last path segment of REF must be the
-template's name. Prints the pinned reference, ready for "forge serve
+template's name. Prints the pinned reference, ready for "feanor serve
 --template-ref".
 
 Registry credentials come from the Docker config ("docker login" or
 "oras login"). Registries on localhost are reached over plain HTTP.
 
 The package is not signed; sign it with cosign separately.`,
-		Example: `  forge templates push templates/go-service ghcr.io/acme/forge-templates/go-service
-  forge templates push templates/go-service localhost:5000/templates/go-service:0.1`,
+		Example: `  feanor templates push templates/go-service ghcr.io/acme/feanor-templates/go-service
+  feanor templates push templates/go-service localhost:5000/templates/go-service:0.1`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			t, err := templates.LoadDir(args[0])

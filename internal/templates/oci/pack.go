@@ -21,16 +21,16 @@ import (
 	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry"
 
-	"github.com/blakepettersson/forge/internal/templates"
+	"github.com/blakepettersson/feanor/internal/templates"
 )
 
 // A template package is an OCI 1.1 manifest with this artifactType and one
 // gzipped tar layer holding the template directory under a top-level
 // directory named in the layer's title annotation. That is what
-// `oras push --artifact-type application/vnd.forge.template.v1 REF NAME/`
+// `oras push --artifact-type application/vnd.feanor.template.v1 REF NAME/`
 // produces, so authors can publish with plain oras as well as Push.
 const (
-	ArtifactType   = "application/vnd.forge.template.v1"
+	ArtifactType   = "application/vnd.feanor.template.v1"
 	layerMediaType = ocispec.MediaTypeImageLayerGzip
 
 	// Annotation keys oras's file store sets on a pushed directory, and reads
@@ -50,7 +50,7 @@ const (
 )
 
 // Push packs t and pushes it to target, tagged tag. Callers validate t first
-// (templates.Check), as `forge templates push` does.
+// (templates.Check), as `feanor templates push` does.
 func Push(ctx context.Context, t *templates.Template, target oras.Target, tag string) (ocispec.Descriptor, error) {
 	p, err := pack(t)
 	if err != nil {

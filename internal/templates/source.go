@@ -28,7 +28,7 @@ func semverOf(v string) string {
 // Template is a loaded, validated template.
 type Template struct {
 	Manifest *Manifest
-	// FS is rooted at the template directory (it contains forge.yaml and files/).
+	// FS is rooted at the template directory (it contains feanor.yaml and files/).
 	FS fs.FS
 	// Digest is a content digest over every file in the template, so a project
 	// can record exactly what it was generated from. It depends only on the

@@ -1,4 +1,4 @@
-module github.com/blakepettersson/forge
+module github.com/blakepettersson/feanor
 
 go 1.27.0
 

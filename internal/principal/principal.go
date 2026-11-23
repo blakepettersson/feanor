@@ -2,7 +2,7 @@
 //
 // MVP: there is no authentication. StubResolver returns a configured default
 // (the local user under stdio) or "anonymous", optionally taking an
-// unverified X-Forge-User header for audit readability. Tools receive a
+// unverified X-Feanor-User header for audit readability. Tools receive a
 // Principal and never read credentials themselves, so adding OAuth later
 // means writing a new Resolver and nothing else.
 package principal
@@ -22,7 +22,7 @@ type Resolver interface {
 }
 
 // UserHeader is an optional, unverified hint for audit logs in the MVP.
-const UserHeader = "X-Forge-User"
+const UserHeader = "X-Feanor-User"
 
 // StubResolver is the MVP resolver. Replace with an OAuth-backed resolver.
 type StubResolver struct {

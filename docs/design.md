@@ -4,7 +4,7 @@ Full design doc: https://claude.ai/artifact/2CEsNUgWmCnB56NQzjuHbh
 
 ## Thesis
 
-Existing IDPs (Backstage, Port, Cortex, OpsLevel) are portals built for humans with MCP bolted on. Forge inverts that: the MCP server is the product, and any UI is a thin client of the same tools.
+Existing IDPs (Backstage, Port, Cortex, OpsLevel) are portals built for humans with MCP bolted on. Feanor inverts that: the MCP server is the product, and any UI is a thin client of the same tools.
 
 ## v1 scope
 

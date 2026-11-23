@@ -1,35 +1,35 @@
 # Minimal in-cluster deployment for the MVP.
 # There is NO authentication yet: keep the Service as ClusterIP and reach it
-# with `kubectl port-forward svc/forge 8080:80` or over your VPN.
+# with `kubectl port-forward svc/feanor 8080:80` or over your VPN.
 apiVersion: v1
 kind: Secret
 metadata:
-  name: forge
+  name: feanor
 type: Opaque
 stringData:
   # Bot or GitHub App token allowed to create repos in the org.
   GITHUB_TOKEN: "replace-me"
-  # e.g. the app secret from a CloudNativePG Cluster named forge-db.
-  DATABASE_URL: "postgres://forge:replace-me@forge-db-rw:5432/forge"
+  # e.g. the app secret from a CloudNativePG Cluster named feanor-db.
+  DATABASE_URL: "postgres://feanor:replace-me@feanor-db-rw:5432/feanor"
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: forge
+  name: feanor
 spec:
   replicas: 2   # the server is stateless; previews survive across replicas
   selector:
-    matchLabels: { app: forge }
+    matchLabels: { app: feanor }
   template:
     metadata:
-      labels: { app: forge }
+      labels: { app: feanor }
     spec:
       securityContext:
         runAsNonRoot: true
         seccompProfile: { type: RuntimeDefault }
       containers:
-        - name: forge
-          image: forge:dev
+        - name: feanor
+          image: feanor:dev
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -37,7 +37,7 @@ spec:
           args: ["serve", "--transport", "http", "--addr", ":8080", "--templates", "/templates",
                  "--provider", "github", "--github-org", "your-org"]
           envFrom:
-            - secretRef: { name: forge }
+            - secretRef: { name: feanor }
           ports:
             - containerPort: 8080
           readinessProbe:
@@ -49,10 +49,10 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: forge
+  name: feanor
 spec:
   type: ClusterIP
-  selector: { app: forge }
+  selector: { app: feanor }
   ports:
     - port: 80
       targetPort: 8080

@@ -1,15 +1,15 @@
 # Writing templates
 
-A template is what Forge turns into a new repository. Developers never see it directly: they ask their agent for "a new Go service called billing-api", the agent previews it from your template, and Forge creates the repo when they confirm. Your job as a template author is to make that one conversation produce a repo your organisation is happy with.
+A template is what Feanor turns into a new repository. Developers never see it directly: they ask their agent for "a new Go service called billing-api", the agent previews it from your template, and Feanor creates the repo when they confirm. Your job as a template author is to make that one conversation produce a repo your organisation is happy with.
 
 ## Quick start
 
 ```sh
 cp -r templates/go-service my-templates/python-service   # start from the example
-forge templates schema > my-templates/forge.schema.json  # editor completion (see Editor support)
-$EDITOR my-templates/python-service/forge.yaml
-forge templates validate my-templates                      # catches mistakes without inputs
-forge templates render my-templates/python-service \
+feanor templates schema > my-templates/feanor.schema.json  # editor completion (see Editor support)
+$EDITOR my-templates/python-service/feanor.yaml
+feanor templates validate my-templates                      # catches mistakes without inputs
+feanor templates render my-templates/python-service \
   --set name=demo --set owner=platform --out ./out         # look at a real result
 ```
 
@@ -19,7 +19,7 @@ Then try it with an agent (see [Try it with an agent](#try-it-with-an-agent)).
 
 ```
 python-service/
-  forge.yaml              the manifest: name, version, inputs, repo settings, conditions
+  feanor.yaml              the manifest: name, version, inputs, repo settings, conditions
   files/                  everything that ends up in the new repo
     README.md.tmpl        rendered (".tmpl" is dropped from the name)
     pyproject.toml.tmpl
@@ -27,7 +27,7 @@ python-service/
     .github/workflows/ci.yml       copied as is
 ```
 
-## The manifest: `forge.yaml`
+## The manifest: `feanor.yaml`
 
 ```yaml
 name: python-service
@@ -68,22 +68,22 @@ conditions:
   Dockerfile.tmpl: "{{ .with_docker }}"
 ```
 
-A `forge.json` with the same fields also works (YAML is a superset of JSON), but not both in one template. Forge reads YAML 1.2, so `on`, `off`, `yes` and `no` are plain text. Unknown keys are errors (keys are lowercase, exactly as shown, so `Title:` is unknown too), and so are duplicate keys, so a misspelt or repeated key fails loudly instead of being ignored. One manifest is one YAML document: a second, non-empty `---` document is an error.
+A `feanor.json` with the same fields also works (YAML is a superset of JSON), but not both in one template. Feanor reads YAML 1.2, so `on`, `off`, `yes` and `no` are plain text. Unknown keys are errors (keys are lowercase, exactly as shown, so `Title:` is unknown too), and so are duplicate keys, so a misspelt or repeated key fails loudly instead of being ignored. One manifest is one YAML document: a second, non-empty `---` document is an error.
 
 ### Editor support
 
-A JSON Schema for `forge.yaml` gives you completion, descriptions on hover and errors as you type. It lives next to the bundled templates at [`templates/forge.schema.json`](../templates/forge.schema.json); `forge templates schema > forge.schema.json` writes a copy into your own templates directory, so the same `../forge.schema.json` reference works there.
+A JSON Schema for `feanor.yaml` gives you completion, descriptions on hover and errors as you type. It lives next to the bundled templates at [`templates/feanor.schema.json`](../templates/feanor.schema.json); `feanor templates schema > feanor.schema.json` writes a copy into your own templates directory, so the same `../feanor.schema.json` reference works there.
 
-- **VS Code** (with the Red Hat YAML extension) and other editors using `yaml-language-server`: put this on the first line of `forge.yaml`, with the path relative to the file:
+- **VS Code** (with the Red Hat YAML extension) and other editors using `yaml-language-server`: put this on the first line of `feanor.yaml`, with the path relative to the file:
 
   ```yaml
-  # yaml-language-server: $schema=../forge.schema.json
+  # yaml-language-server: $schema=../feanor.schema.json
   ```
 
-  or map it once in your workspace settings, with the path relative to the workspace root: `"yaml.schemas": {"./templates/forge.schema.json": "**/forge.yaml"}`.
-- **JetBrains IDEs**: Settings → Languages & Frameworks → Schemas and DTDs → JSON Schema Mappings, add the file and the pattern `forge.yaml`.
+  or map it once in your workspace settings, with the path relative to the workspace root: `"yaml.schemas": {"./templates/feanor.schema.json": "**/feanor.yaml"}`.
+- **JetBrains IDEs**: Settings → Languages & Frameworks → Schemas and DTDs → JSON Schema Mappings, add the file and the pattern `feanor.yaml`.
 
-The schema catches most mistakes, but `forge templates validate` is the final word: it also checks that defaults and examples match their `pattern` and `enum`, that patterns are valid regular expressions, that input names are unique, that `int` values fit, and everything about the files.
+The schema catches most mistakes, but `feanor templates validate` is the final word: it also checks that defaults and examples match their `pattern` and `enum`, that patterns are valid regular expressions, that input names are unique, that `int` values fit, and everything about the files.
 
 ### Top-level fields
 
@@ -105,7 +105,7 @@ The schema catches most mistakes, but `forge templates validate` is the final wo
 | `description` | The agent shows this to the developer, so say what the input is for and what a good value looks like. |
 | `required` | The developer must give a value. An empty string doesn't count. |
 | `default` | Used when no value is given. It must itself satisfy `pattern` and `enum`. |
-| `example` | A realistic value. It is never filled in for the developer; agents see it in `list_templates`. Every required input without a default or `enum` needs one: `forge templates validate` renders with it. Like `default`, it must satisfy `type`, `pattern` and `enum`. |
+| `example` | A realistic value. It is never filled in for the developer; agents see it in `list_templates`. Every required input without a default or `enum` needs one: `feanor templates validate` renders with it. Like `default`, it must satisfy `type`, `pattern` and `enum`. |
 | `pattern` | A Go regular expression the value must match. Anchor it (`^…$`): unanchored patterns match any value containing a match. Not applied to an empty optional value. |
 | `enum` | The allowed values (strings). Not applied to an empty optional value. |
 
@@ -114,7 +114,7 @@ Every problem with the inputs is reported at once, so the agent can fix them all
 Things to know:
 
 - **Declare an `owner` input.** It becomes the project's owner in the catalog, which is what `list_projects` filters on and `get_context_for` reports. Without it, the owner is whoever created the project.
-- **Inputs end up in the repo and the catalog.** They're recorded in `.forge/answers.json` (committed to every generated repo) and stored in the catalog. Never declare an input for a password, token or other secret.
+- **Inputs end up in the repo and the catalog.** They're recorded in `.feanor/answers.json` (committed to every generated repo) and stored in the catalog. Never declare an input for a password, token or other secret.
 - **String inputs are single-line and at most 1 KiB.** Control characters such as newlines are rejected, so a value can't add lines of its own to `go.mod`, `CODEOWNERS` or a workflow.
 
 ### `repo`
@@ -141,7 +141,7 @@ conditions:
 ### YAML pitfalls
 
 - **Quote anything that starts with `{{`.** Unquoted, YAML reads `{` as the start of a map: `name: {{ .name }}` is a parse error; `name: "{{ .name }}"` works.
-- **Quote numbers and `true`/`false` when you mean text.** `1.10` is a number and `true` is a boolean. Where Forge expects text, that's an error naming the field (`version: want string, got number; quote the value`), never a silent `"1.1"`. Write `version: "1.10"` and `enum: ["true", "false"]`; `version: 1.10.0` is fine as it is. A `default` has no fixed type, so quote it when it's text that looks like a number or boolean.
+- **Quote numbers and `true`/`false` when you mean text.** `1.10` is a number and `true` is a boolean. Where Feanor expects text, that's an error naming the field (`version: want string, got number; quote the value`), never a silent `"1.1"`. Write `version: "1.10"` and `enum: ["true", "false"]`; `version: 1.10.0` is fine as it is. A `default` has no fixed type, so quote it when it's text that looks like a number or boolean.
 - **Quote patterns** so backslashes and `:` survive: `pattern: "^[a-z]+\\d$"`.
 - **Quote text containing ` #`.** Unquoted, everything from ` #` on is a comment and silently dropped: `description: Port # to use` gives `Port`.
 
@@ -151,11 +151,11 @@ conditions:
 - **Every other file is copied byte for byte.** GitHub Actions workflows with `${{ github.sha }}` need no escaping, as long as the file doesn't end in `.tmpl`.
 - **Paths can be templated:** `src/{{ .name }}/__init__.py`. A path that renders empty is skipped, which is another way to make a file optional.
 - **The executable bit is kept.** `chmod +x files/scripts/setup.sh` and the generated file is executable too.
-- **Not allowed:** symlinks, paths that escape the project (`../`), paths inside `.git`, and `.forge/answers.json` (Forge writes that one).
+- **Not allowed:** symlinks, paths that escape the project (`../`), paths inside `.git`, and `.feanor/answers.json` (Feanor writes that one).
 
 ## The template language
 
-Templates use Go's [`text/template`](https://pkg.go.dev/text/template) with the [Sprig](https://masterminds.github.io/sprig/) function library, limited to its deterministic ("hermetic") functions: nothing that reads the clock, the environment or the network, or generates random values or keys. The same inputs always give the same output, which is what lets Forge check at create time that the template hasn't changed since the developer saw the preview.
+Templates use Go's [`text/template`](https://pkg.go.dev/text/template) with the [Sprig](https://masterminds.github.io/sprig/) function library, limited to its deterministic ("hermetic") functions: nothing that reads the clock, the environment or the network, or generates random values or keys. The same inputs always give the same output, which is what lets Feanor check at create time that the template hasn't changed since the developer saw the preview.
 
 Available data:
 
@@ -183,7 +183,7 @@ docker: true
 
 ## Every project records where it came from
 
-Forge adds `.forge/answers.json` to every project:
+Feanor adds `.feanor/answers.json` to every project:
 
 ```json
 {
@@ -194,12 +194,12 @@ Forge adds `.forge/answers.json` to every project:
 }
 ```
 
-It's how Forge will recognise projects later (upgrades, discovery), so don't remove it from generated repos.
+It's how Feanor will recognise projects later (upgrades, discovery), so don't remove it from generated repos.
 
 ## Validate and render
 
 ```sh
-forge templates validate [DIR...]
+feanor templates validate [DIR...]
 ```
 
 Each DIR is a template or a directory of templates (default `./templates`). It loads every template exactly as the server does, then renders it with the inputs a developer would most likely send: required inputs get their default or `example` (a required input with neither fails validation), and optional inputs are left out, as they usually are, so they get their default if they have one. The render uses values you wrote. That catches:
@@ -213,26 +213,26 @@ Each DIR is a template or a directory of templates (default `./templates`). It l
 It only tries one set of values, so it can't catch a problem that shows up for other values (an optional input that is given, a condition that breaks for one tier, a path that escapes for some input). Files a render would skip with these values are still checked for syntax. Use `render` to try other values:
 
 ```sh
-forge templates render DIR --set name=demo --set owner=platform [--set key=value ...] [--out ./out]
+feanor templates render DIR --set name=demo --set owner=platform [--set key=value ...] [--out ./out]
 ```
 
 It shows the repo settings and file list. With `--out`, it also writes the project to `./out/demo` so you can open it, build it and run its tests. Nothing is registered in a catalog.
 
-Run `validate` in CI on your templates repository, with a `forge` binary built from this repository (`make build`):
+Run `validate` in CI on your templates repository, with a `feanor` binary built from this repository (`make build`):
 
 ```yaml
-- run: ./bin/forge templates validate ./templates
+- run: ./bin/feanor templates validate ./templates
 ```
 
 ## Try it with an agent
 
 ```sh
 make build
-claude mcp add --transport stdio forge-dev -- "$PWD/bin/forge" serve \
+claude mcp add --transport stdio feanor-dev -- "$PWD/bin/feanor" serve \
   --templates "$PWD/my-templates" --out "$PWD/out"
 ```
 
-Ask: *"Preview a python-service called demo owned by platform."* Then check how the agent explains your inputs to the developer; if it guesses or asks unclear questions, improve the input descriptions. Forge reloads templates on every call, so edit and ask again without restarting. A template that fails to load is left out of `list_templates`; asking for it by name shows the error.
+Ask: *"Preview a python-service called demo owned by platform."* Then check how the agent explains your inputs to the developer; if it guesses or asks unclear questions, improve the input descriptions. Feanor reloads templates on every call, so edit and ask again without restarting. A template that fails to load is left out of `list_templates`; asking for it by name shows the error.
 
 ## Versions
 
@@ -240,8 +240,8 @@ Ask: *"Preview a python-service called demo owned by platform."* Then check how 
 - **Several versions can live side by side**, one per directory with the same `name`:
 
   ```
-  templates/python-service-v1/forge.yaml    name: python-service, version: 1.4.0
-  templates/python-service-v2/forge.yaml    name: python-service, version: 2.0.0
+  templates/python-service-v1/feanor.yaml    name: python-service, version: 1.4.0
+  templates/python-service-v2/feanor.yaml    name: python-service, version: 2.0.0
   ```
 
   `python-service` picks the highest stable version; `python-service@1.4.0` pins one, and `python-service@sha256:…` (the `digest` from `list_templates`) pins exact content.
@@ -249,46 +249,46 @@ Ask: *"Preview a python-service called demo owned by platform."* Then check how 
 
 ## Publishing
 
-Forge serves templates from a directory (`--templates`) or from OCI template packages (`--template-ref`), not both.
+Feanor serves templates from a directory (`--templates`) or from OCI template packages (`--template-ref`), not both.
 
 **A directory.** In-cluster that's `/templates`, copied into the image from this repository's `templates/` directory, so publishing a template means adding it there and rolling out a new image (or mounting your own directory over `/templates`).
 
-**OCI template packages** are published independently of Forge releases:
+**OCI template packages** are published independently of Feanor releases:
 
 ```sh
-forge templates push templates/python-service ghcr.io/acme/forge-templates/python-service
+feanor templates push templates/python-service ghcr.io/acme/feanor-templates/python-service
 # pushed python-service@1.4.0  sha256:…           (the content digest)
-# ghcr.io/acme/forge-templates/python-service:1.4.0@sha256:…
+# ghcr.io/acme/feanor-templates/python-service:1.4.0@sha256:…
 ```
 
-`push` validates the template first, tags it with its `version` unless the reference names a tag, and prints a pinned reference. Plain oras produces the same package: `oras push --artifact-type application/vnd.forge.template.v1 REF python-service/`, run from the directory that contains `python-service/`. Either way:
+`push` validates the template first, tags it with its `version` unless the reference names a tag, and prints a pinned reference. Plain oras produces the same package: `oras push --artifact-type application/vnd.feanor.template.v1 REF python-service/`, run from the directory that contains `python-service/`. Either way:
 
 - **The repository's last path segment must be the template's `name`.** A package that declares another name is refused, so one repository can't stand in for another template.
-- **Serve it** with `forge serve --template-ref REF`, once per package, plus exactly one of `--trust-policy FILE` (verify signatures, below) or `--allow-unsigned` (don't). A tag is re-resolved every `--template-resolve-interval` (5 minutes); a reference pinned with `@sha256:…` never is. A preview made before a tag moved can still be created while Forge has the old build cached.
+- **Serve it** with `feanor serve --template-ref REF`, once per package, plus exactly one of `--trust-policy FILE` (verify signatures, below) or `--allow-unsigned` (don't). A tag is re-resolved every `--template-resolve-interval` (5 minutes); a reference pinned with `@sha256:…` never is. A preview made before a tag moved can still be created while Feanor has the old build cached.
 - **Credentials** come from the Docker config (`docker login`, `oras login`). Registries on `localhost` are reached over plain HTTP.
 - **Limits:** one gzipped tar layer of at most 16 MiB, unpacking to at most 64 MiB and 10,000 entries, holding only regular files and directories.
 
 ### Signing
 
-Signing is optional. To require it, sign each package with cosign v3, typically keyless from CI, and give `forge serve` a trust policy naming who may sign:
+Signing is optional. To require it, sign each package with cosign v3, typically keyless from CI, and give `feanor serve` a trust policy naming who may sign:
 
 ```sh
-cosign sign ghcr.io/acme/forge-templates/python-service@sha256:…   # the digest push printed
+cosign sign ghcr.io/acme/feanor-templates/python-service@sha256:…   # the digest push printed
 ```
 
 ```yaml
-# trust.yaml: forge serve --template-ref … --trust-policy trust.yaml
+# trust.yaml: feanor serve --template-ref … --trust-policy trust.yaml
 signers:
   - issuer: https://token.actions.githubusercontent.com
-    subjectRegExp: ^https://github\.com/acme/forge-templates/\.github/workflows/publish\.yml@refs/heads/main$
-# trustedRoot: /etc/forge/trusted_root.json   # a private Sigstore (relative paths: from this file); default: the public instance
+    subjectRegExp: ^https://github\.com/acme/feanor-templates/\.github/workflows/publish\.yml@refs/heads/main$
+# trustedRoot: /etc/feanor/trusted_root.json   # a private Sigstore (relative paths: from this file); default: the public instance
 ```
 
 - **What counts:** a Sigstore bundle attached to the package's manifest digest (cosign v3's default, through the OCI referrers API) whose `cosign sign` statement covers that digest and whose certificate matches a signer. Each signer sets `issuer` or `issuerRegExp`, and `subject` or `subjectRegExp`; regexps aren't anchored unless you write `^…$`. Unknown keys are errors.
 - **Not accepted:** cosign v2's `.sig` tags, key-based signatures, and attestations other than `cosign sign` (an SBOM attestation from the same signer doesn't approve a package).
 - **When it's checked:** before the package's files are downloaded, once per manifest digest. A refused package is left out of `list_templates`, and asking for it says why.
 
-`forge serve --allow python-service,go-service` limits which templates are offered, from either source.
+`feanor serve --allow python-service,go-service` limits which templates are offered, from either source.
 
 ## Not supported yet
 

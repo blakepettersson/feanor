@@ -17,7 +17,7 @@ import (
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
 
-	"github.com/blakepettersson/forge/internal/catalog"
+	"github.com/blakepettersson/feanor/internal/catalog"
 )
 
 // Migrations are forward-only goose files: never edit one that has been

@@ -12,7 +12,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/blakepettersson/forge/internal/templates"
+	"github.com/blakepettersson/feanor/internal/templates"
 )
 
 var testFiles = []templates.File{
@@ -88,7 +88,7 @@ func fakeGitHub(t *testing.T) (*httptest.Server, *[]string, *map[string]any) {
 func TestGitHubCreate(t *testing.T) {
 	srv, calls, tree := fakeGitHub(t)
 	g := GitHub{BaseURL: srv.URL, Token: "tok", Org: "acme", Client: srv.Client()}
-	repo, err := g.CreateRepository(context.Background(), templates.RepoSpec{Name: "demo", Private: true, Topics: []string{"forge"}}, testFiles)
+	repo, err := g.CreateRepository(context.Background(), templates.RepoSpec{Name: "demo", Private: true, Topics: []string{"feanor"}}, testFiles)
 	if err != nil {
 		t.Fatalf("create: %v (calls %v)", err, *calls)
 	}
