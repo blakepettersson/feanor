@@ -70,11 +70,46 @@ func TestOCITemplatePackageFlow(t *testing.T) {
 	}
 }
 
-// Without --allow-unsigned, serve refuses to start rather than load
-// packages it can't verify.
-func TestTemplateRefRequiresAllowUnsigned(t *testing.T) {
+// With a trust policy, an unsigned package is refused, and its reason
+// reaches the agent. (Signing needs an OIDC identity, so the accepting path
+// is covered by unit tests with a fake Sigstore.)
+func TestTrustPolicyRefusesUnsignedPackage(t *testing.T) {
+	ctx := t.Context()
+	reg, err := tcregistry.Run(ctx, tcregistry.DefaultImage)
+	t.Cleanup(func() { _ = testcontainers.TerminateContainer(reg) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := reg.HostAddress(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	ref := host + "/forge/go-service:0.1"
+	if out, err := exec.CommandContext(ctx, forgeBin, "templates", "push",
+		filepath.Join(repoRoot, "templates", "go-service"), ref).CombinedOutput(); err != nil {
+		t.Fatalf("templates push: %v\n%s", err, out)
+	}
+
+	// A copy of sigstore-go's public-good trusted root, so the test needs
+	// no network for TUF.
+	policy := filepath.Join(t.TempDir(), "trust.yaml")
+	trustedRoot := filepath.Join(repoRoot, "e2e", "testdata", "sigstore-trusted-root.json")
+	if err := os.WriteFile(policy, []byte("signers:\n  - issuer: https://token.actions.githubusercontent.com\n    subjectRegExp: ^https://github\\.com/acme/\ntrustedRoot: "+trustedRoot+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cs := startStdioWith(t, newDB(t), t.TempDir(), "--template-ref", ref, "--trust-policy", policy)
+	msg := toolError(t, cs, "list_templates", nil)
+	if !strings.Contains(msg, "unsigned: no Sigstore bundle") {
+		t.Errorf("list_templates with an unsigned package: %q", msg)
+	}
+}
+
+// Without --trust-policy or --allow-unsigned, serve refuses to start rather
+// than choose for the operator whether packages are verified.
+func TestTemplateRefRequiresAMode(t *testing.T) {
 	out, err := exec.CommandContext(t.Context(), forgeBin, "serve", "--template-ref", "localhost:1/forge/go-service:0.1").CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "--allow-unsigned") {
-		t.Errorf("serve without --allow-unsigned: %v\n%s", err, out)
+	if err == nil || !strings.Contains(string(out), "needs one of --trust-policy") {
+		t.Errorf("serve with neither --trust-policy nor --allow-unsigned: %v\n%s", err, out)
 	}
 }

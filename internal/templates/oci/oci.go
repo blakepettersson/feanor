@@ -6,6 +6,10 @@
 // ResolveInterval; a reference pinned with @sha256: never is. Builds are
 // cached by manifest digest, which also lets create_project fetch a build a
 // tag has since moved away from.
+//
+// With a Verifier, a package is used only once a Sigstore bundle attached
+// to its manifest digest verifies against the trust policy; otherwise
+// unsigned packages must be allowed explicitly.
 package oci
 
 import (
@@ -60,8 +64,11 @@ type Options struct {
 	// pinned as :tag@sha256:… or @sha256:…. The last path segment must be
 	// the template's name.
 	Refs []string
-	// AllowUnsigned must be true: signature verification is not implemented
-	// yet, and an unverified package must never load by default.
+	// Verifier checks each package's signature before it is used. Exactly
+	// one of Verifier and AllowUnsigned must be set: signing is optional,
+	// but serving unverified packages must be chosen, never a default.
+	Verifier *Verifier
+	// AllowUnsigned serves packages without any signature check.
 	AllowUnsigned bool
 	// ResolveInterval is how often tags are re-resolved; 0 means
 	// DefaultResolveInterval.
@@ -97,6 +104,7 @@ type build struct {
 type Source struct {
 	refs     []reference
 	open     Opener
+	verifier *Verifier // nil: unsigned packages are allowed
 	interval time.Duration
 	now      func() time.Time
 
@@ -115,8 +123,8 @@ var _ templates.Source = (*Source)(nil)
 // New checks the options and parses the references. It contacts no registry;
 // packages are fetched on first use.
 func New(o Options) (*Source, error) {
-	if !o.AllowUnsigned {
-		return nil, errors.New("template packages can't be verified yet (cosign verification is not implemented), so unsigned packages must be allowed explicitly")
+	if (o.Verifier == nil) == !o.AllowUnsigned {
+		return nil, errors.New("choose one: a trust policy to verify template packages, or allow unsigned packages")
 	}
 	if len(o.Refs) == 0 {
 		return nil, errors.New("no template package references")
@@ -126,6 +134,7 @@ func New(o Options) (*Source, error) {
 	}
 	s := &Source{
 		open:     o.Open,
+		verifier: o.Verifier,
 		interval: cmp.Or(o.ResolveInterval, DefaultResolveInterval),
 		now:      o.Now,
 		current:  map[string]*entry{},
@@ -287,6 +296,16 @@ func (s *Source) fetch(ctx context.Context, r reference, now time.Time) (*templa
 	b := s.builds[desc.Digest]
 	s.mu.Unlock()
 	if b == nil {
+		// Verify before downloading the layer: an unsigned package's
+		// contents are never read. A cached build was verified when loaded,
+		// and the signature covers the digest, wherever it was found.
+		if s.verifier != nil {
+			signer, err := s.verifier.verify(ctx, target, desc)
+			if err != nil {
+				return nil, fmt.Errorf("%s (%s): %w", r.raw, desc.Digest, err)
+			}
+			slog.Info("verified template package", "ref", r.raw, "digest", desc.Digest, "signer", signer)
+		}
 		tpl, err := load(ctx, target, desc)
 		if err != nil {
 			return nil, fmt.Errorf("%s (%s): %w", r.raw, desc.Digest, err)

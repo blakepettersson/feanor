@@ -264,10 +264,29 @@ forge templates push templates/python-service ghcr.io/acme/forge-templates/pytho
 `push` validates the template first, tags it with its `version` unless the reference names a tag, and prints a pinned reference. Plain oras produces the same package: `oras push --artifact-type application/vnd.forge.template.v1 REF python-service/`, run from the directory that contains `python-service/`. Either way:
 
 - **The repository's last path segment must be the template's `name`.** A package that declares another name is refused, so one repository can't stand in for another template.
-- **Serve it** with `forge serve --template-ref REF --allow-unsigned`, once per package. A tag is re-resolved every `--template-resolve-interval` (5 minutes); a reference pinned with `@sha256:…` never is. A preview made before a tag moved can still be created while Forge has the old build cached.
+- **Serve it** with `forge serve --template-ref REF`, once per package, plus exactly one of `--trust-policy FILE` (verify signatures, below) or `--allow-unsigned` (don't). A tag is re-resolved every `--template-resolve-interval` (5 minutes); a reference pinned with `@sha256:…` never is. A preview made before a tag moved can still be created while Forge has the old build cached.
 - **Credentials** come from the Docker config (`docker login`, `oras login`). Registries on `localhost` are reached over plain HTTP.
 - **Limits:** one gzipped tar layer of at most 16 MiB, unpacking to at most 64 MiB and 10,000 entries, holding only regular files and directories.
-- **Signatures are not verified yet**, which is why `--allow-unsigned` is required. Cosign verification is next; until then, serve only packages from registries you control.
+
+### Signing
+
+Signing is optional. To require it, sign each package with cosign v3, typically keyless from CI, and give `forge serve` a trust policy naming who may sign:
+
+```sh
+cosign sign ghcr.io/acme/forge-templates/python-service@sha256:…   # the digest push printed
+```
+
+```yaml
+# trust.yaml: forge serve --template-ref … --trust-policy trust.yaml
+signers:
+  - issuer: https://token.actions.githubusercontent.com
+    subjectRegExp: ^https://github\.com/acme/forge-templates/\.github/workflows/publish\.yml@refs/heads/main$
+# trustedRoot: /etc/forge/trusted_root.json   # a private Sigstore (relative paths: from this file); default: the public instance
+```
+
+- **What counts:** a Sigstore bundle attached to the package's manifest digest (cosign v3's default, through the OCI referrers API) whose `cosign sign` statement covers that digest and whose certificate matches a signer. Each signer sets `issuer` or `issuerRegExp`, and `subject` or `subjectRegExp`; regexps aren't anchored unless you write `^…$`. Unknown keys are errors.
+- **Not accepted:** cosign v2's `.sig` tags, key-based signatures, and attestations other than `cosign sign` (an SBOM attestation from the same signer doesn't approve a package).
+- **When it's checked:** before the package's files are downloaded, once per manifest digest. A refused package is left out of `list_templates`, and asking for it says why.
 
 `forge serve --allow python-service,go-service` limits which templates are offered, from either source.
 

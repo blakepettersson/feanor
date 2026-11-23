@@ -33,6 +33,7 @@ type serveOptions struct {
 	// templatesSet is whether --templates was given, since it has a default.
 	templatesSet    bool
 	templateRefs    []string
+	trustPolicy     string
 	allowUnsigned   bool
 	resolveInterval time.Duration
 	allowed         []string
@@ -51,7 +52,9 @@ func newServeCmd() *cobra.Command {
 
 Templates come from a directory (--templates) or from OCI template packages
 (--template-ref, with registry credentials from the Docker config, as written
-by "docker login" or "oras login").
+by "docker login" or "oras login"). Packages are either verified against
+--trust-policy (Sigstore signatures made with cosign v3) or explicitly served
+unverified with --allow-unsigned.
 
 DATABASE_URL selects the Postgres catalog; unset, the catalog is in memory.
 GITHUB_TOKEN is the token for --provider github.`,
@@ -69,7 +72,8 @@ GITHUB_TOKEN is the token for --provider github.`,
 	f.StringVar(&o.addr, "addr", "127.0.0.1:8080", "listen address for --transport http (use :8080 to listen on all interfaces, e.g. in a container)")
 	f.StringVar(&o.templatesDir, "templates", "./templates", "directory of templates (one per subdirectory)")
 	f.StringArrayVar(&o.templateRefs, "template-ref", nil, "OCI template package to serve instead of --templates, e.g. ghcr.io/acme/templates/go-service:1.0 (repeat for more; pin with @sha256:…)")
-	f.BoolVar(&o.allowUnsigned, "allow-unsigned", false, "load --template-ref packages without signature verification (required until verification lands)")
+	f.StringVar(&o.trustPolicy, "trust-policy", "", "YAML file of signers whose Sigstore signatures --template-ref packages must carry")
+	f.BoolVar(&o.allowUnsigned, "allow-unsigned", false, "serve --template-ref packages without checking signatures (instead of --trust-policy)")
 	f.DurationVar(&o.resolveInterval, "template-resolve-interval", oci.DefaultResolveInterval, "how often --template-ref tags are re-resolved")
 	f.StringSliceVar(&o.allowed, "allow", nil, "template allow-list, comma-separated or repeated (empty allows all)")
 	f.StringVar(&o.provider, "provider", "local", "local or github")
@@ -84,8 +88,11 @@ func (o *serveOptions) validate() error {
 	if len(o.templateRefs) > 0 && o.templatesSet {
 		return errors.New("use --templates or --template-ref, not both")
 	}
-	if len(o.templateRefs) > 0 && !o.allowUnsigned {
-		return errors.New("--template-ref packages can't be signature-verified yet; pass --allow-unsigned to load them anyway")
+	if len(o.templateRefs) == 0 && (o.trustPolicy != "" || o.allowUnsigned) {
+		return errors.New("--trust-policy and --allow-unsigned apply only to --template-ref packages")
+	}
+	if len(o.templateRefs) > 0 && (o.trustPolicy == "") == !o.allowUnsigned {
+		return errors.New("--template-ref needs one of --trust-policy (verify Sigstore signatures) or --allow-unsigned (serve packages unverified)")
 	}
 	if len(o.templateRefs) > 0 && o.resolveInterval <= 0 {
 		return fmt.Errorf("--template-resolve-interval %s must be positive", o.resolveInterval)
@@ -152,12 +159,24 @@ func (o *serveOptions) run(ctx context.Context) error {
 
 	var src templates.Source = templates.DirSource{Root: o.templatesDir}
 	if len(o.templateRefs) > 0 {
-		s, err := oci.New(oci.Options{Refs: o.templateRefs, AllowUnsigned: o.allowUnsigned, ResolveInterval: o.resolveInterval})
+		opts := oci.Options{Refs: o.templateRefs, AllowUnsigned: o.allowUnsigned, ResolveInterval: o.resolveInterval}
+		if o.trustPolicy != "" {
+			p, err := oci.LoadPolicy(o.trustPolicy)
+			if err != nil {
+				return err
+			}
+			if opts.Verifier, err = oci.NewVerifier(ctx, p); err != nil {
+				return err
+			}
+			log.Info("templates: OCI packages, verified", "refs", len(o.templateRefs), "trust_policy", o.trustPolicy)
+		} else {
+			log.Warn("templates: OCI packages, unsigned (signatures are not checked)", "refs", len(o.templateRefs))
+		}
+		s, err := oci.New(opts)
 		if err != nil {
 			return err
 		}
 		src = s
-		log.Warn("templates: OCI packages, unsigned (signature verification is not implemented yet)", "refs", len(o.templateRefs))
 	} else {
 		log.Info("templates: directory", "dir", o.templatesDir)
 	}

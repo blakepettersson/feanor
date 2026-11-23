@@ -88,7 +88,8 @@ forge version
 | `--addr` | `127.0.0.1:8080` | listen address for `http`; `:8080` listens on all interfaces (as in the container image) |
 | `--templates` | `./templates` | template directory |
 | `--template-ref` | | OCI template package to serve instead of `--templates` (repeatable), e.g. `ghcr.io/acme/templates/go-service:1.0`; pin with `@sha256:…` |
-| `--allow-unsigned` | `false` | required with `--template-ref` until signature verification lands |
+| `--trust-policy` | | YAML file of signers whose Sigstore signatures (cosign v3) every `--template-ref` package must carry; see `docs/templates.md` |
+| `--allow-unsigned` | `false` | serve `--template-ref` packages without checking signatures; exactly one of this and `--trust-policy` is required |
 | `--template-resolve-interval` | `5m` | how often `--template-ref` tags are re-resolved to digests |
 | `--allow` | | template allow-list, comma-separated or repeated |
 | `--provider` | `local` | `local` (writes to `--out`) or `github` |

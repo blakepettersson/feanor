@@ -240,8 +240,12 @@ func TestTemplateRefFlags(t *testing.T) {
 		o    serveOptions
 		want string // "" = valid
 	}{
-		{"refs need --allow-unsigned", serveOptions{templateRefs: ref, resolveInterval: time.Minute}, "--allow-unsigned"},
+		{"refs need a mode", serveOptions{templateRefs: ref, resolveInterval: time.Minute}, "needs one of --trust-policy"},
 		{"refs with --allow-unsigned", serveOptions{templateRefs: ref, allowUnsigned: true, resolveInterval: time.Minute}, ""},
+		{"refs with --trust-policy", serveOptions{templateRefs: ref, trustPolicy: "trust.yaml", resolveInterval: time.Minute}, ""},
+		{"not both modes", serveOptions{templateRefs: ref, trustPolicy: "trust.yaml", allowUnsigned: true, resolveInterval: time.Minute}, "needs one of --trust-policy"},
+		{"trust policy without refs", serveOptions{trustPolicy: "trust.yaml"}, "apply only to --template-ref"},
+		{"allow-unsigned without refs", serveOptions{allowUnsigned: true}, "apply only to --template-ref"},
 		{"not both sources", serveOptions{templateRefs: ref, allowUnsigned: true, resolveInterval: time.Minute, templatesSet: true}, "not both"},
 		{"interval must be positive", serveOptions{templateRefs: ref, allowUnsigned: true}, "must be positive"},
 	} {

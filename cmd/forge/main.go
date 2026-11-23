@@ -2,7 +2,8 @@
 //
 //	forge serve                                     # stdio, for a local MCP client (Claude Code, Cursor, ...)
 //	forge serve --transport http --addr :8080       # in-cluster, Streamable HTTP at /mcp
-//	forge serve --template-ref ghcr.io/acme/templates/go-service:1.0 --allow-unsigned   # templates from OCI
+//	forge serve --template-ref ghcr.io/acme/templates/go-service:1.0 --trust-policy trust.yaml  # templates from OCI, verified
+//	forge serve --template-ref ghcr.io/acme/templates/go-service:1.0 --allow-unsigned           # ... or unverified
 //	forge templates push templates/go-service ghcr.io/acme/templates/go-service       # publish one
 //	forge version
 //
