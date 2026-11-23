@@ -19,6 +19,7 @@ import (
 	"github.com/blakepettersson/feanor/internal/catalog"
 	"github.com/blakepettersson/feanor/internal/catalog/postgres"
 	"github.com/blakepettersson/feanor/internal/gitprovider"
+	"github.com/blakepettersson/feanor/internal/kube"
 	"github.com/blakepettersson/feanor/internal/mcpserver"
 	"github.com/blakepettersson/feanor/internal/principal"
 	"github.com/blakepettersson/feanor/internal/scaffold"
@@ -33,6 +34,8 @@ type serveOptions struct {
 	// templatesSet is whether --templates was given, since it has a default.
 	templatesSet    bool
 	templateRefs    []string
+	watchPackages   bool
+	packagesNS      string
 	trustPolicy     string
 	allowUnsigned   bool
 	resolveInterval time.Duration
@@ -50,9 +53,10 @@ func newServeCmd() *cobra.Command {
 		Short: "Run the MCP server",
 		Long: `Run the MCP server over stdio (for a local MCP client) or Streamable HTTP at /mcp.
 
-Templates come from a directory (--templates) or from OCI template packages
-(--template-ref, with registry credentials from the Docker config, as written
-by "docker login" or "oras login"). Packages are either verified against
+Templates come from a directory (--templates) or from OCI template packages:
+named by --template-ref, or by Package resources (--watch-packages, in the
+server's own namespace). Registry credentials come from the Docker config, as
+written by "docker login" or "oras login". Packages are either verified against
 --trust-policy (Sigstore signatures made with cosign v3) or explicitly served
 unverified with --allow-unsigned.
 
@@ -72,9 +76,11 @@ GITHUB_TOKEN is the token for --provider github.`,
 	f.StringVar(&o.addr, "addr", "127.0.0.1:8080", "listen address for --transport http (use :8080 to listen on all interfaces, e.g. in a container)")
 	f.StringVar(&o.templatesDir, "templates", "./templates", "directory of templates (one per subdirectory)")
 	f.StringArrayVar(&o.templateRefs, "template-ref", nil, "OCI template package to serve instead of --templates, e.g. ghcr.io/acme/templates/go-service:1.0 (repeat for more; pin with @sha256:…)")
-	f.StringVar(&o.trustPolicy, "trust-policy", "", "YAML file of signers whose Sigstore signatures --template-ref packages must carry")
-	f.BoolVar(&o.allowUnsigned, "allow-unsigned", false, "serve --template-ref packages without checking signatures (instead of --trust-policy)")
-	f.DurationVar(&o.resolveInterval, "template-resolve-interval", oci.DefaultResolveInterval, "how often --template-ref tags are re-resolved")
+	f.BoolVar(&o.watchPackages, "watch-packages", false, "serve the template packages named by Package resources (in-cluster, or via kubeconfig), instead of --templates")
+	f.StringVar(&o.packagesNS, "packages-namespace", "", "namespace to read Package resources from (default: the pod's own, or the kubeconfig context's)")
+	f.StringVar(&o.trustPolicy, "trust-policy", "", "YAML file of signers whose Sigstore signatures template packages (--template-ref or --watch-packages) must carry")
+	f.BoolVar(&o.allowUnsigned, "allow-unsigned", false, "serve template packages (--template-ref or --watch-packages) without checking signatures (instead of --trust-policy)")
+	f.DurationVar(&o.resolveInterval, "template-resolve-interval", oci.DefaultResolveInterval, "how often template package tags (--template-ref or Package refs) are re-resolved")
 	f.StringSliceVar(&o.allowed, "allow", nil, "template allow-list, comma-separated or repeated (empty allows all)")
 	f.StringVar(&o.provider, "provider", "local", "local or github")
 	f.StringVar(&o.outDir, "out", "./out", "output directory for --provider local")
@@ -85,16 +91,26 @@ GITHUB_TOKEN is the token for --provider github.`,
 
 // validate checks flags before anything connects, so a typo fails fast.
 func (o *serveOptions) validate() error {
-	if len(o.templateRefs) > 0 && o.templatesSet {
-		return errors.New("use --templates or --template-ref, not both")
+	sources := 0
+	for _, set := range []bool{o.templatesSet, len(o.templateRefs) > 0, o.watchPackages} {
+		if set {
+			sources++
+		}
 	}
-	if len(o.templateRefs) == 0 && (o.trustPolicy != "" || o.allowUnsigned) {
-		return errors.New("--trust-policy and --allow-unsigned apply only to --template-ref packages")
+	if sources > 1 {
+		return errors.New("choose one template source: --templates, --template-ref or --watch-packages, not more")
 	}
-	if len(o.templateRefs) > 0 && (o.trustPolicy == "") == !o.allowUnsigned {
-		return errors.New("--template-ref needs one of --trust-policy (verify Sigstore signatures) or --allow-unsigned (serve packages unverified)")
+	packages := len(o.templateRefs) > 0 || o.watchPackages
+	if !packages && (o.trustPolicy != "" || o.allowUnsigned) {
+		return errors.New("--trust-policy and --allow-unsigned apply only to --template-ref or --watch-packages")
 	}
-	if len(o.templateRefs) > 0 && o.resolveInterval <= 0 {
+	if packages && (o.trustPolicy == "") == !o.allowUnsigned {
+		return errors.New("template packages need one of --trust-policy (verify Sigstore signatures) or --allow-unsigned (serve packages unverified)")
+	}
+	if o.packagesNS != "" && !o.watchPackages {
+		return errors.New("--packages-namespace applies only to --watch-packages")
+	}
+	if packages && o.resolveInterval <= 0 {
 		return fmt.Errorf("--template-resolve-interval %s must be positive", o.resolveInterval)
 	}
 	switch o.transport {
@@ -129,7 +145,15 @@ func (o *serveOptions) validate() error {
 	return nil
 }
 
-func (o *serveOptions) run(ctx context.Context) error {
+func (o *serveOptions) run(ctx context.Context) (err error) {
+	// A background part that can't continue (the Package watch) stops the
+	// server with its reason, so the process exits and gets restarted
+	// instead of serving no templates.
+	ctx, stop := context.WithCancelCause(ctx)
+	defer func() {
+		err = withCause(err, context.Cause(ctx))
+		stop(nil)
+	}()
 	// stdout belongs to the MCP protocol under stdio, so log to stderr.
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	slog.SetDefault(log)
@@ -158,8 +182,18 @@ func (o *serveOptions) run(ctx context.Context) error {
 	}
 
 	var src templates.Source = templates.DirSource{Root: o.templatesDir}
-	if len(o.templateRefs) > 0 {
+	if len(o.templateRefs) > 0 || o.watchPackages {
 		opts := oci.Options{Refs: o.templateRefs, AllowUnsigned: o.allowUnsigned, ResolveInterval: o.resolveInterval}
+		var conn *kube.Connection
+		if o.watchPackages {
+			var err error
+			if conn, err = kube.Connect(o.packagesNS); err != nil {
+				return err
+			}
+			if err := kube.Check(ctx, conn); err != nil {
+				return err
+			}
+		}
 		if o.trustPolicy != "" {
 			p, err := oci.LoadPolicy(o.trustPolicy)
 			if err != nil {
@@ -168,13 +202,22 @@ func (o *serveOptions) run(ctx context.Context) error {
 			if opts.Verifier, err = oci.NewVerifier(ctx, p); err != nil {
 				return err
 			}
-			log.Info("templates: OCI packages, verified", "refs", len(o.templateRefs), "trust_policy", o.trustPolicy)
+			log.Info("templates: OCI packages, verified", "trust_policy", o.trustPolicy)
 		} else {
-			log.Warn("templates: OCI packages, unsigned (signatures are not checked)", "refs", len(o.templateRefs))
+			log.Warn("templates: OCI packages, unsigned (signatures are not checked)")
 		}
 		s, err := oci.New(opts)
 		if err != nil {
 			return err
+		}
+		// Registry calls happen here, in the background, until shutdown.
+		go s.Run(ctx)
+		if conn != nil {
+			go func() {
+				if err := kube.WatchPackages(ctx, conn, s.SetRefs); err != nil {
+					stop(fmt.Errorf("watching Package resources: %w", err))
+				}
+			}()
 		}
 		src = s
 	} else {
@@ -202,6 +245,16 @@ func (o *serveOptions) run(ctx context.Context) error {
 		return server.Run(ctx, &mcp.StdioTransport{})
 	}
 	return serveHTTP(ctx, log, server, o.addr)
+}
+
+// withCause reports why the server stopped: cause, when a background part
+// stopped it, in place of a nil error or the bare context.Canceled the stdio
+// server returns. A plain cancellation (a signal) leaves err as it is.
+func withCause(err, cause error) error {
+	if cause != nil && !errors.Is(cause, context.Canceled) && (err == nil || errors.Is(err, context.Canceled)) {
+		return cause
+	}
+	return err
 }
 
 func isLoopback(host string) bool {

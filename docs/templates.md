@@ -265,6 +265,17 @@ feanor templates push templates/python-service ghcr.io/acme/feanor-templates/pyt
 
 - **The repository's last path segment must be the template's `name`.** A package that declares another name is refused, so one repository can't stand in for another template.
 - **Serve it** with `feanor serve --template-ref REF`, once per package, plus exactly one of `--trust-policy FILE` (verify signatures, below) or `--allow-unsigned` (don't). A tag is re-resolved every `--template-resolve-interval` (5 minutes); a reference pinned with `@sha256:…` never is. A preview made before a tag moved can still be created while Feanor has the old build cached.
+- **In a cluster**, install packages as `Package` resources instead of flags: apply `deploy/k8s/crd-package.yaml`, then serve with `feanor serve --watch-packages` plus `--trust-policy` or `--allow-unsigned`. The server reads the Packages in its own namespace and follows them as they change; promote one by changing its `ref` through Flux or Argo CD.
+
+  ```yaml
+  apiVersion: feanor.blakepettersson.github.io/v1alpha1
+  kind: Package
+  metadata:
+    name: python-service      # the template name the package must declare
+  spec:
+    type: template
+    ref: ghcr.io/acme/feanor-templates/python-service:1.4.0   # optionally @sha256:…
+  ```
 - **Credentials** come from the Docker config (`docker login`, `oras login`). Registries on `localhost` are reached over plain HTTP.
 - **Limits:** one gzipped tar layer of at most 16 MiB, unpacking to at most 64 MiB and 10,000 entries, holding only regular files and directories.
 

@@ -4,6 +4,7 @@
 //	feanor serve --transport http --addr :8080       # in-cluster, Streamable HTTP at /mcp
 //	feanor serve --template-ref ghcr.io/acme/templates/go-service:1.0 --trust-policy trust.yaml  # templates from OCI, verified
 //	feanor serve --template-ref ghcr.io/acme/templates/go-service:1.0 --allow-unsigned           # ... or unverified
+//	feanor serve --watch-packages --trust-policy trust.yaml   # templates from Package resources (in-cluster)
 //	feanor templates push templates/go-service ghcr.io/acme/templates/go-service       # publish one
 //	feanor version
 //
@@ -11,6 +12,7 @@
 //
 //	DATABASE_URL   Postgres connection string. Unset: in-memory catalog (lost on restart).
 //	GITHUB_TOKEN   Token for --provider github.
+//	KUBECONFIG     Kubeconfig for --watch-packages outside a cluster (in-cluster: the service account).
 //	DOCKER_CONFIG  Directory of the Docker config holding registry credentials for --template-ref
 //	               and templates push (default ~/.docker).
 package main

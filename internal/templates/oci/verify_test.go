@@ -235,13 +235,13 @@ func packageLayer(t *testing.T, target oras.Target, desc ocispec.Descriptor) dig
 	return m.Layers[0].Digest
 }
 
-func mustNewVerified(t *testing.T, o Options) *Source {
+func mustNewVerified(t *testing.T, o Options) testSource {
 	t.Helper()
 	s, err := New(o)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return s
+	return testSource{s}
 }
 
 func TestNewRequiresExactlyOneMode(t *testing.T) {

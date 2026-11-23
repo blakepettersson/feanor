@@ -127,7 +127,7 @@ func TestTrustPolicyRefusesUnsignedPackage(t *testing.T) {
 // than choose for the operator whether packages are verified.
 func TestTemplateRefRequiresAMode(t *testing.T) {
 	out, err := exec.CommandContext(t.Context(), feanorBin, "serve", "--template-ref", "localhost:1/feanor/go-service:0.1").CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "needs one of --trust-policy") {
+	if err == nil || !strings.Contains(string(out), "need one of --trust-policy") {
 		t.Errorf("serve with neither --trust-policy nor --allow-unsigned: %v\n%s", err, out)
 	}
 }

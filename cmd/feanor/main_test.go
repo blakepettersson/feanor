@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -233,20 +235,26 @@ func TestTemplatesRender(t *testing.T) {
 	}
 }
 
-func TestTemplateRefFlags(t *testing.T) {
+func TestTemplateSourceFlags(t *testing.T) {
 	ref := []string{"ghcr.io/acme/templates/svc:1"}
 	for _, tc := range []struct {
 		name string
 		o    serveOptions
 		want string // "" = valid
 	}{
-		{"refs need a mode", serveOptions{templateRefs: ref, resolveInterval: time.Minute}, "needs one of --trust-policy"},
+		{"refs need a mode", serveOptions{templateRefs: ref, resolveInterval: time.Minute}, "need one of --trust-policy"},
 		{"refs with --allow-unsigned", serveOptions{templateRefs: ref, allowUnsigned: true, resolveInterval: time.Minute}, ""},
 		{"refs with --trust-policy", serveOptions{templateRefs: ref, trustPolicy: "trust.yaml", resolveInterval: time.Minute}, ""},
-		{"not both modes", serveOptions{templateRefs: ref, trustPolicy: "trust.yaml", allowUnsigned: true, resolveInterval: time.Minute}, "needs one of --trust-policy"},
-		{"trust policy without refs", serveOptions{trustPolicy: "trust.yaml"}, "apply only to --template-ref"},
-		{"allow-unsigned without refs", serveOptions{allowUnsigned: true}, "apply only to --template-ref"},
-		{"not both sources", serveOptions{templateRefs: ref, allowUnsigned: true, resolveInterval: time.Minute, templatesSet: true}, "not both"},
+		{"not both modes", serveOptions{templateRefs: ref, trustPolicy: "trust.yaml", allowUnsigned: true, resolveInterval: time.Minute}, "need one of --trust-policy"},
+		{"watch needs a mode", serveOptions{watchPackages: true, resolveInterval: time.Minute}, "need one of --trust-policy"},
+		{"watch with --allow-unsigned", serveOptions{watchPackages: true, allowUnsigned: true, resolveInterval: time.Minute}, ""},
+		{"watch with a namespace", serveOptions{watchPackages: true, packagesNS: "feanor", allowUnsigned: true, resolveInterval: time.Minute}, ""},
+		{"namespace without watch", serveOptions{packagesNS: "feanor"}, "applies only to --watch-packages"},
+		{"trust policy alone", serveOptions{trustPolicy: "trust.yaml"}, "apply only to --template-ref or --watch-packages"},
+		{"allow-unsigned alone", serveOptions{allowUnsigned: true}, "apply only to --template-ref or --watch-packages"},
+		{"templates and refs", serveOptions{templateRefs: ref, allowUnsigned: true, resolveInterval: time.Minute, templatesSet: true}, "choose one template source"},
+		{"templates and watch", serveOptions{watchPackages: true, allowUnsigned: true, resolveInterval: time.Minute, templatesSet: true}, "choose one template source"},
+		{"refs and watch", serveOptions{templateRefs: ref, watchPackages: true, allowUnsigned: true, resolveInterval: time.Minute}, "choose one template source"},
 		{"interval must be positive", serveOptions{templateRefs: ref, allowUnsigned: true}, "must be positive"},
 	} {
 		tc.o.transport, tc.o.provider = "stdio", "local"
@@ -271,5 +279,28 @@ func TestTemplatesPushChecksBeforeContactingARegistry(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want %q", tc.ref, err, tc.want)
 		}
+	}
+}
+
+func TestWithCause(t *testing.T) {
+	watch := errors.New("watching Package resources: gone")
+	other := errors.New("listen: address in use")
+	for _, tc := range []struct {
+		name       string
+		err, cause error
+		want       error
+	}{
+		{"http: nil error", nil, watch, watch},
+		{"stdio: bare Canceled", context.Canceled, watch, watch},
+		{"own error wins", other, watch, other},
+		{"signal keeps nil", nil, context.Canceled, nil},
+		{"signal keeps Canceled", context.Canceled, context.Canceled, context.Canceled},
+		{"no cause", other, nil, other},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := withCause(tc.err, tc.cause); !errors.Is(got, tc.want) || (got == nil) != (tc.want == nil) {
+				t.Errorf("withCause(%v, %v) = %v, want %v", tc.err, tc.cause, got, tc.want)
+			}
+		})
 	}
 }

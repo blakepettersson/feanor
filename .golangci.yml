@@ -40,6 +40,16 @@ linters:
           deny:
             - pkg: github.com/modelcontextprotocol/go-sdk
               desc: only internal/mcpserver may import the MCP SDK; core packages stay SDK-free
+        kubernetes-client-only-in-kube:
+          files:
+            - "$all"
+            - "!**/internal/kube/**"
+            - "!**/e2e/**"
+          deny:
+            - pkg: k8s.io/client-go
+              desc: only internal/kube talks to Kubernetes; the rest of Feanor stays free of client-go
+            - pkg: k8s.io/apimachinery
+              desc: only internal/kube talks to Kubernetes; the rest of Feanor stays free of client-go
         docker-only-in-e2e:
           files:
             - "$all"

@@ -88,9 +88,11 @@ feanor version
 | `--addr` | `127.0.0.1:8080` | listen address for `http`; `:8080` listens on all interfaces (as in the container image) |
 | `--templates` | `./templates` | template directory |
 | `--template-ref` | | OCI template package to serve instead of `--templates` (repeatable), e.g. `ghcr.io/acme/templates/go-service:1.0`; pin with `@sha256:…` |
-| `--trust-policy` | | YAML file of signers whose Sigstore signatures (cosign v3) every `--template-ref` package must carry; see `docs/templates.md` |
-| `--allow-unsigned` | `false` | serve `--template-ref` packages without checking signatures; exactly one of this and `--trust-policy` is required |
-| `--template-resolve-interval` | `5m` | how often `--template-ref` tags are re-resolved to digests |
+| `--watch-packages` | `false` | serve the template packages named by `Package` resources (`deploy/k8s/crd-package.yaml`) in the server's own namespace, instead of `--templates`; in-cluster or via kubeconfig |
+| `--packages-namespace` | | namespace to read `Package` resources from; default: the pod's own, or the kubeconfig context's |
+| `--trust-policy` | | YAML file of signers whose Sigstore signatures (cosign v3) every template package (`--template-ref` or `--watch-packages`) must carry; see `docs/templates.md` |
+| `--allow-unsigned` | `false` | serve template packages without checking signatures; with `--template-ref` or `--watch-packages`, exactly one of this and `--trust-policy` is required |
+| `--template-resolve-interval` | `5m` | how often template package tags (`--template-ref` or `Package` refs) are re-resolved to digests |
 | `--allow` | | template allow-list, comma-separated or repeated |
 | `--provider` | `local` | `local` (writes to `--out`) or `github` |
 | `--out` | `./out` | output directory for `local` |
