@@ -212,7 +212,7 @@ and files. With --out, also write the project to <out>/<repo name>, the way
 	}
 	// StringArray, not StringSlice: a value may contain commas.
 	cmd.Flags().StringArrayVar(&sets, "set", nil, "input value as key=value (repeatable)")
-	cmd.Flags().StringVar(&outDir, "out", "", "also write the project to <out>/<repo name>")
+	cmd.Flags().StringVar(&outDir, "out", "", "also write the project, as a git repository, to <out>/<repo name>")
 	return cmd
 }
 

@@ -1,0 +1,5 @@
+FROM python:{{ .python_version }}-slim
+WORKDIR /app
+COPY . .
+RUN pip install --no-cache-dir .
+CMD ["uvicorn", "{{ snakecase .name }}.app:app", "--host", "0.0.0.0", "--port", "8080"]

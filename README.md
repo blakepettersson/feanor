@@ -67,7 +67,7 @@ feanor templates validate ./templates                                  # check e
 feanor templates render templates/go-service --set name=demo --set owner=platform --out ./out
 ```
 
-**[docs/templates.md](docs/templates.md)** is the full guide: the manifest reference, the template language, validating and rendering, versions and publishing. `templates/go-service` is a complete example.
+**[docs/templates.md](docs/templates.md)** is the full guide: the manifest reference, the template language, validating and rendering, versions and publishing. `templates/go-service` and `templates/python-service` are complete examples.
 
 ## Commands and flags
 
@@ -94,7 +94,7 @@ feanor version
 | `--allow-unsigned` | `false` | serve template packages without checking signatures; with `--template-ref` or `--watch-packages`, exactly one of this and `--trust-policy` is required |
 | `--template-resolve-interval` | `5m` | how often template package tags (`--template-ref` or `Package` refs) are re-resolved to digests |
 | `--allow` | | template allow-list, comma-separated or repeated |
-| `--provider` | `local` | `local` (writes to `--out`) or `github` |
+| `--provider` | `local` | `local` (a git repository with one commit under `--out`; plain files, with a warning, if git isn't installed or fails) or `github` |
 | `--out` | `./out` | output directory for `local` |
 | `--github-org` | | org for `github`; empty uses the token's user |
 | `--github-api` | `https://api.github.com` | set for GitHub Enterprise; must be `https` (`http` only for localhost) |

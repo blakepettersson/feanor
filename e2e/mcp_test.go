@@ -244,6 +244,10 @@ func TestCreateProjectFlow(t *testing.T) {
 	if created.Name != "orders" || created.Owner != "payments" || created.TemplateVersion != "0.3.0" || created.CreatedBy != "e2e-user" {
 		t.Errorf("create_project: %+v", created)
 	}
+	// The local provider makes a repository with one commit, as GitHub does.
+	if log, err := exec.CommandContext(t.Context(), "git", "-C", filepath.Join(outDir, "orders"), "log", "--format=%s").Output(); err != nil || strings.TrimSpace(string(log)) != "Initial commit from Feanor" {
+		t.Errorf("git log of the created project: %q, %v", log, err)
+	}
 	answers, err := os.ReadFile(filepath.Join(outDir, "orders", ".feanor", "answers.json"))
 	if err != nil || !strings.Contains(string(answers), `"go-service"`) {
 		t.Errorf("answers.json: %s %v", answers, err)

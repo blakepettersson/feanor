@@ -1,19 +1,18 @@
 package templates
 
 import (
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
-	"text/template"
+
+	"github.com/Masterminds/sprig/v3"
 )
 
-// sprigSubset mirrors the Sprig functions the bundled example uses, so this
-// package's tests stay free of third-party imports. Sprig puts the
-// argument first so it can be piped: {{ .x | trimSuffix "/" }}.
-var sprigSubset = template.FuncMap{
-	"trimSuffix": func(a, s string) string { return strings.TrimSuffix(s, a) },
-	"trimPrefix": func(a, s string) string { return strings.TrimPrefix(s, a) },
-}
+// serverFuncs is what feanor serve renders with, so the bundled templates
+// are tested against exactly the functions they get in production.
+var serverFuncs = sprig.HermeticTxtFuncMap()
 
 // TestBundledTemplates renders every template shipped in ../../templates.
 func TestBundledTemplates(t *testing.T) {
@@ -26,7 +25,7 @@ func TestBundledTemplates(t *testing.T) {
 	}
 	for _, tpl := range ts {
 		t.Run(tpl.Manifest.Name, func(t *testing.T) {
-			r, err := Render(tpl, map[string]any{"name": "demo-svc", "owner": "platform"}, sprigSubset)
+			r, err := Render(tpl, map[string]any{"name": "demo-svc", "owner": "platform"}, serverFuncs)
 			if err != nil {
 				t.Fatalf("render: %v", err)
 			}
@@ -45,7 +44,7 @@ func TestGoServiceExample(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := Render(tpl, map[string]any{"name": "demo-svc", "owner": "platform", "with_docker": false}, sprigSubset)
+	r, err := Render(tpl, map[string]any{"name": "demo-svc", "owner": "platform", "with_docker": false}, serverFuncs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,5 +60,62 @@ func TestGoServiceExample(t *testing.T) {
 	}
 	if s := string(got[".github/workflows/ci.yml"].Content); !strings.Contains(s, "${{ github.sha }}") {
 		t.Error("workflow should be copied verbatim")
+	}
+}
+
+func TestPythonServiceExample(t *testing.T) {
+	tpl, err := DirSource{Root: "../../templates"}.Get(t.Context(), "python-service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := Render(tpl, map[string]any{"name": "billing-api", "owner": "platform", "with_docker": false, "description": `Bills "usage" \ more`}, serverFuncs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := files(r)
+	// billing-api isn't a Python package name; the package is billing_api,
+	// and everything that names it agrees.
+	for _, p := range []string{"src/billing_api/__init__.py", "src/billing_api/app.py", ".gitignore", ".python-version"} {
+		if _, ok := got[p]; !ok {
+			t.Errorf("%s missing", p)
+		}
+	}
+	if s := string(got["src/billing_api/__init__.py"].Content); s != `"billing-api: Bills \"usage\" \\ more"`+"\n" {
+		t.Errorf("__init__.py docstring isn't a quoted literal:\n%s", s)
+	}
+	if s := string(got["tests/test_health.py"].Content); !strings.Contains(s, "from billing_api.app import app") {
+		t.Errorf("test imports the wrong package:\n%s", s)
+	}
+	if s := string(got["pyproject.toml"].Content); !strings.Contains(s, `packages = ["src/billing_api"]`) || !strings.Contains(s, `name = "billing-api"`) || !strings.Contains(s, `description = "Bills \"usage\" \\ more"`) {
+		t.Errorf("pyproject.toml:\n%s", s)
+	}
+	if _, ok := got["Dockerfile"]; ok {
+		t.Error("Dockerfile should be skipped")
+	}
+	if s := string(got[".github/workflows/ci.yml"].Content); !strings.Contains(s, "${{ github.sha }}") {
+		t.Error("workflow should be copied verbatim")
+	}
+	if len(r.Repo.Teams) != 1 || r.Repo.Teams[0] != (TeamAccess{Name: "platform", Permission: "maintain"}) {
+		t.Errorf("teams = %v", r.Repo.Teams)
+	}
+	// Paths must be valid file names on Windows too.
+	for p := range got {
+		if strings.ContainsAny(p, `<>:"|?*`) {
+			t.Errorf("%s isn't a valid Windows file name", p)
+		}
+	}
+}
+
+// Bundled template sources must check out on Windows: no characters there
+// that Windows forbids in file names, which a piped path expression has.
+func TestBundledTemplatePathsAreWindowsSafe(t *testing.T) {
+	err := filepath.WalkDir("../../templates", func(p string, _ fs.DirEntry, err error) error {
+		if err == nil && strings.ContainsAny(p, `<>:"|?*`) {
+			t.Errorf("%s has a character Windows forbids in file names", p)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
