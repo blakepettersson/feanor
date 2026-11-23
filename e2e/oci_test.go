@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/testcontainers/testcontainers-go"
 	tcregistry "github.com/testcontainers/testcontainers-go/modules/registry"
 )
@@ -67,6 +68,23 @@ func TestOCITemplatePackageFlow(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(outDir, "from-oci", ".forge", "answers.json")); err != nil {
 		t.Errorf("answers.json: %v", err)
+	}
+
+	// The audit record names the exact package, which the content digest
+	// alone can't: unsigned here, so no signer.
+	conn, err := pgx.Connect(ctx, dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	var repository, manifestDigest string
+	var signer *string
+	if err := conn.QueryRow(ctx, `SELECT details->>'package_repository', details->>'manifest_digest', details->>'signer'
+		FROM audit_log WHERE action = 'project.create'`).Scan(&repository, &manifestDigest, &signer); err != nil {
+		t.Fatal(err)
+	}
+	if repository != host+"/forge/go-service" || !strings.HasSuffix(pinned, "@"+manifestDigest) || signer != nil {
+		t.Errorf("audit: repository %q, manifest digest %q, signer %v; pushed %s", repository, manifestDigest, signer, pinned)
 	}
 }
 

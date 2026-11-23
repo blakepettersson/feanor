@@ -264,9 +264,17 @@ func (s *Service) Create(ctx context.Context, who principal.Principal, previewID
 		s.audit(ctx, who, "project.register_failed", p.Name, map[string]any{"error": err.Error(), "repo_url": repo.URL})
 		return catalog.Project{}, fmt.Errorf("repository %s was created but registering it failed: %w", repo.URL, err)
 	}
-	s.audit(ctx, who, "project.create", p.ID, map[string]any{
-		"name": p.Name, "repo_url": p.RepoURL, "template": t.Ref(), "digest": t.Digest,
-	})
+	details := map[string]any{"name": p.Name, "repo_url": p.RepoURL, "template": t.Ref(), "digest": t.Digest}
+	// Which package, and who approved it: the content digest alone can't be
+	// looked up in a registry or tied to a signature.
+	if o := t.Origin; o.ManifestDigest != "" {
+		details["package_repository"] = o.Repository
+		details["manifest_digest"] = o.ManifestDigest
+		if o.Signer != "" {
+			details["signer"] = o.Signer
+		}
+	}
+	s.audit(ctx, who, "project.create", p.ID, details)
 	return p, nil
 }
 

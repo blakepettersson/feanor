@@ -103,11 +103,15 @@ func TestPushThenLoadKeepsContentDigest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reg.push(t, repo, fsys, "1.0.0")
+	desc := reg.push(t, repo, fsys, "1.0.0")
 	src := mustNew(t, Options{Refs: []string{repo + ":1.0.0"}, Open: reg.open})
 	got, err := src.Get(t.Context(), "svc")
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Unsigned mode: where it came from, but no signer.
+	if want := (templates.Origin{Repository: repo, ManifestDigest: desc.Digest.String()}); got.Origin != want {
+		t.Errorf("Origin = %+v, want %+v", got.Origin, want)
 	}
 	// Same digest means same paths, contents and executable bits.
 	if got.Digest != want.Digest || got.Ref() != "svc@1.0.0" {

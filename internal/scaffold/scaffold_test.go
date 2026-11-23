@@ -21,7 +21,10 @@ import (
 // mapSource serves in-memory builds of one template, newest last. Editing a
 // build simulates changing a template in place; appending one simulates
 // publishing a new build while the source still holds the old one.
-type mapSource struct{ builds []fstest.MapFS }
+type mapSource struct {
+	builds []fstest.MapFS
+	origin templates.Origin // set on every template, as a registry source would
+}
 
 func (m *mapSource) List(context.Context) ([]*templates.Template, error) {
 	var out []*templates.Template
@@ -30,6 +33,7 @@ func (m *mapSource) List(context.Context) ([]*templates.Template, error) {
 		if err != nil {
 			return nil, err
 		}
+		t.Origin = m.origin
 		out = append(out, t)
 	}
 	return out, nil
@@ -236,5 +240,42 @@ func TestBadPreviewID(t *testing.T) {
 		if _, err := svc.Create(context.Background(), who, id); !errors.Is(err, ErrBadPreview) {
 			t.Errorf("%q: want ErrBadPreview, got %v", id, err)
 		}
+	}
+}
+
+func TestCreateAuditRecordsThePackage(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		origin templates.Origin
+		want   map[string]any // keys absent from want must be absent
+	}{
+		{"directory", templates.Origin{}, map[string]any{}},
+		{"unsigned package", templates.Origin{Repository: "reg.test/acme/svc", ManifestDigest: "sha256:aaa"},
+			map[string]any{"package_repository": "reg.test/acme/svc", "manifest_digest": "sha256:aaa"}},
+		{"signed package", templates.Origin{Repository: "reg.test/acme/svc", ManifestDigest: "sha256:bbb", Signer: "https://github.com/acme/ci"},
+			map[string]any{"package_repository": "reg.test/acme/svc", "manifest_digest": "sha256:bbb", "signer": "https://github.com/acme/ci"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, src, store, _ := newService(t)
+			src.origin = tc.origin
+			pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := svc.Create(ctx, who, pv.PreviewID); err != nil {
+				t.Fatal(err)
+			}
+			a := store.Audit()
+			if len(a) != 1 {
+				t.Fatalf("audit = %+v", a)
+			}
+			for _, k := range []string{"package_repository", "manifest_digest", "signer"} {
+				got, ok := a[0].Details[k]
+				if want, wantOK := tc.want[k]; ok != wantOK || got != want {
+					t.Errorf("details[%q] = %v (present %v), want %v (present %v)", k, got, ok, want, wantOK)
+				}
+			}
+		})
 	}
 }

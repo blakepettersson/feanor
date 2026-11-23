@@ -299,9 +299,9 @@ func (s *Source) fetch(ctx context.Context, r reference, now time.Time) (*templa
 		// Verify before downloading the layer: an unsigned package's
 		// contents are never read. A cached build was verified when loaded,
 		// and the signature covers the digest, wherever it was found.
+		var signer string
 		if s.verifier != nil {
-			signer, err := s.verifier.verify(ctx, target, desc)
-			if err != nil {
+			if signer, err = s.verifier.verify(ctx, target, desc); err != nil {
 				return nil, fmt.Errorf("%s (%s): %w", r.raw, desc.Digest, err)
 			}
 			slog.Info("verified template package", "ref", r.raw, "digest", desc.Digest, "signer", signer)
@@ -310,6 +310,7 @@ func (s *Source) fetch(ctx context.Context, r reference, now time.Time) (*templa
 		if err != nil {
 			return nil, fmt.Errorf("%s (%s): %w", r.raw, desc.Digest, err)
 		}
+		tpl.Origin = templates.Origin{Repository: r.repository, ManifestDigest: desc.Digest.String(), Signer: signer}
 		b = &build{tpl: tpl}
 	}
 	// Checked on cache hits too, since the same manifest can be copied into

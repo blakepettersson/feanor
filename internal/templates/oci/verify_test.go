@@ -27,6 +27,8 @@ import (
 	"github.com/sigstore/sigstore/pkg/httpretry"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
+
+	"github.com/blakepettersson/forge/internal/templates"
 )
 
 const (
@@ -201,6 +203,10 @@ func TestVerifiedPackages(t *testing.T) {
 			if tc.want == "" {
 				if err != nil || tpl.Ref() != "svc@1.0.0" {
 					t.Fatalf("got %v, %v; want svc@1.0.0", tpl, err)
+				}
+				want := templates.Origin{Repository: repo, ManifestDigest: desc.Digest.String(), Signer: ciSubject}
+				if tpl.Origin != want {
+					t.Errorf("Origin = %+v, want %+v", tpl.Origin, want)
 				}
 				return
 			}

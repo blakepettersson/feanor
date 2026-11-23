@@ -35,6 +35,22 @@ type Template struct {
 	// files, never on the source that served them, so the same files have the
 	// same digest wherever they come from.
 	Digest string
+	// Origin is the registry package the template came from, for audit
+	// records; zero for a directory, which has no identity beyond its files.
+	Origin Origin
+}
+
+// Origin identifies the registry package a template was loaded from.
+type Origin struct {
+	// Repository is registry/path, as first loaded: the same manifest in
+	// another repository is the same build, so it isn't loaded twice.
+	Repository string
+	// ManifestDigest is what a signature covers and what fetches the exact
+	// package again, unlike the content digest.
+	ManifestDigest string
+	// Signer is the identity whose signature was verified; empty when
+	// unsigned packages are allowed.
+	Signer string
 }
 
 // Ref returns "name@version".
