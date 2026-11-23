@@ -182,6 +182,9 @@ and files. With --out, also write the project to <out>/<repo name>, the way
 			if len(r.Repo.Topics) > 0 {
 				_, _ = fmt.Fprintf(out, "topics: %s\n", strings.Join(r.Repo.Topics, ", "))
 			}
+			if len(r.Repo.Teams) > 0 {
+				_, _ = fmt.Fprintf(out, "teams:  %s\n", templates.TeamList(r.Repo.Teams))
+			}
 			_, _ = fmt.Fprintln(out, "files:")
 			for _, f := range r.Files {
 				mode := ""
@@ -200,6 +203,9 @@ and files. With --out, also write the project to <out>/<repo name>, the way
 					return err
 				}
 				_, _ = fmt.Fprintf(out, "wrote %s\n", repo.URL)
+				for _, w := range repo.Warnings {
+					_, _ = fmt.Fprintf(out, "warning: %s\n", w)
+				}
 			}
 			return nil
 		},

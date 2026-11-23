@@ -145,18 +145,21 @@ type createIn struct {
 
 type createOut struct {
 	Project projectDTO `json:"project"`
-	Next    string     `json:"next"`
+	// Warnings are parts of the template that weren't applied; empty if none.
+	Warnings []string `json:"warnings"`
+	Next     string   `json:"next"`
 }
 
 func (h *handlers) createProject(ctx context.Context, req *mcp.CallToolRequest, in createIn) (*mcp.CallToolResult, createOut, error) {
-	p, err := h.d.Scaffold.Create(ctx, h.who(req), in.PreviewID)
+	created, err := h.d.Scaffold.Create(ctx, h.who(req), in.PreviewID)
 	if err != nil {
 		return nil, createOut{}, err
 	}
-	return nil, createOut{
-		Project: toDTO(p),
-		Next:    "Share the repository URL with the user. The project is now in the catalog.",
-	}, nil
+	next := "Share the repository URL with the user. The project is now in the catalog."
+	if len(created.Warnings) > 0 {
+		next += " Tell the user about the warnings: part of the template wasn't applied."
+	}
+	return nil, createOut{Project: toDTO(created.Project), Warnings: created.Warnings, Next: next}, nil
 }
 
 // --- list_projects ---

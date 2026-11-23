@@ -117,7 +117,7 @@ func TestWatchPackages(t *testing.T) {
 
 	// The replica holding the Lease (this one) reports what it resolved.
 	waitForStatus(t, cluster, "go-service", `.conditions[?(@.type=="Ready")].reason`, "Loaded")
-	waitForStatus(t, cluster, "go-service", ".version", "0.2.0")
+	waitForStatus(t, cluster, "go-service", ".version", "0.3.0")
 	waitForStatus(t, cluster, "go-service", ".observedGeneration", "1")
 	digest := strings.TrimSpace(kubectl(t, cluster, "", "get", "package", "go-service", "-n", "default", "-o", "jsonpath={.status.manifestDigest}"))
 	if !strings.HasPrefix(digest, "sha256:") {

@@ -97,7 +97,8 @@ func TestPreviewThenCreate(t *testing.T) {
 		t.Fatal("preview must not write anything")
 	}
 
-	p, err := svc.Create(ctx, who, pv.PreviewID)
+	created, err := svc.Create(ctx, who, pv.PreviewID)
+	p := created.Project
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -175,7 +176,8 @@ func TestCreateUsesPreviewedBuild(t *testing.T) {
 	rebuilt["files/README.md.tmpl"] = &fstest.MapFile{Data: []byte("rebuilt")}
 	src.builds = append(src.builds, rebuilt)
 
-	p, err := svc.Create(ctx, who, pv.PreviewID)
+	created, err := svc.Create(ctx, who, pv.PreviewID)
+	p := created.Project
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}

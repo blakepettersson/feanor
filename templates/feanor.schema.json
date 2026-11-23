@@ -303,6 +303,39 @@
             ]
           },
           "description": "GitHub topics. A topic that renders empty is dropped."
+        },
+        "teams": {
+          "type": [
+            "null",
+            "array"
+          ],
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "The team's slug, usually \"{{ .owner }}\". Lowercase letters, digits, - and _.",
+                "pattern": "\\S"
+              },
+              "permission": {
+                "type": "string",
+                "description": "The team's role on the repository: pull, triage, push, maintain or admin.",
+                "enum": [
+                  "pull",
+                  "triage",
+                  "push",
+                  "maintain",
+                  "admin"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "permission"
+            ],
+            "additionalProperties": false
+          },
+          "description": "GitHub teams to give access to the new repository, which must be created in an org (--github-org). A team whose name renders empty is dropped."
         }
       },
       "description": "The repository's settings. Fields may use template expressions.",

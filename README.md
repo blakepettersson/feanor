@@ -28,7 +28,7 @@ Then ask: *"Create a new Go service called billing-api owned by payments."* Fean
 ### Create real GitHub repos
 
 ```sh
-export GITHUB_TOKEN=...   # needs permission to create repos in the org
+export GITHUB_TOKEN=...   # needs permission to create repos in the org, push their files, and read and grant access to its teams (classic: repo, read:org; fine-grained: owned by the org with access to all repositories, Administration and Contents write, org Members read)
 claude mcp add --transport stdio --env GITHUB_TOKEN="$GITHUB_TOKEN" feanor -- \
   "$PWD/bin/feanor" serve --templates "$PWD/templates" --provider github --github-org your-org
 ```
@@ -49,7 +49,7 @@ With it, Feanor applies any pending schema migrations on start ([goose](https://
 | --- | --- |
 | `list_templates` | Standard templates and their inputs |
 | `preview_project` | Render a template (`name`, `name@version`, or `name@sha256:…` with the digest from `list_templates`); returns repo settings, files, key files and a `preview_id`. Writes nothing |
-| `create_project` | Create the repo from a `preview_id` and register it |
+| `create_project` | Create the repo from a `preview_id` and register it; `warnings` lists anything not applied (team access in a user account or with the local provider) |
 | `list_projects` | Filter the catalog by owner, template, template version or name |
 | `get_project` | One project, with the template version and inputs it came from |
 | `get_context_for` | Map a repo URL, git remote (https, ssh or `git@host:owner/repo`), `owner/repo` or name to its project and owner |

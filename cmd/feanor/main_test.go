@@ -204,7 +204,7 @@ func TestTemplatesRender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"repo:   demo (private)", "team-platform", "main.go", ".feanor/answers.json"} {
+	for _, want := range []string{"repo:   demo (private)", "team-platform", "teams:  platform:maintain", "main.go", ".feanor/answers.json"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}
@@ -214,8 +214,13 @@ func TestTemplatesRender(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	if _, err := run(t, "templates", "render", tpl, "--set", "name=demo", "--set", "owner=platform", "--set", "description=a, b and c", "--out", dir); err != nil {
+	out, err = run(t, "templates", "render", tpl, "--set", "name=demo", "--set", "owner=platform", "--set", "description=a, b and c", "--out", dir)
+	if err != nil {
 		t.Fatal(err)
+	}
+	// The local provider can't give teams access; the CLI passes that on.
+	if !strings.Contains(out, "warning: team access (platform:maintain)") {
+		t.Errorf("--out output lacks the team warning:\n%s", out)
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "demo", "go.mod")); err != nil || !strings.Contains(string(b), "module github.com/your-org/demo") {
 		t.Errorf("go.mod: %s %v", b, err)

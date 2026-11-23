@@ -63,6 +63,9 @@ repo:
   description: "{{ .name }}, owned by {{ .owner }}"
   private: true
   topics: [python, "team-{{ .owner }}"]
+  teams:
+    - name: "{{ .owner }}"
+      permission: maintain
 
 conditions:
   Dockerfile.tmpl: "{{ .with_docker }}"
@@ -125,8 +128,9 @@ Things to know:
 | `description` | | One line. GitHub limits it to 350 characters. |
 | `private` | `true` | Repositories are private unless you say otherwise. |
 | `topics` | | GitHub topics. A topic that renders empty is dropped. |
+| `teams` | | GitHub teams given access, each a `name` (the team's slug, usually `"{{ .owner }}"`) and a `permission`: `pull`, `triage`, `push`, `maintain` or `admin`. Applied in an org (`--github-org`); in a user account, which has no teams, or with the local provider, the repo is created without them and `create_project` returns a warning. A team whose name renders empty is dropped. `create_project` checks every team exists before creating anything, so a typo in the owner fails cleanly instead of leaving a half-set-up repo. |
 
-All of these except `private` can use template expressions.
+All of these except `private` and a team's `permission` can use template expressions.
 
 ### `conditions`
 

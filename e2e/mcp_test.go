@@ -27,7 +27,14 @@ type templateOut struct {
 type previewOut struct {
 	PreviewID string `json:"preview_id"`
 	Digest    string `json:"digest"`
-	Files     []struct {
+	Repo      struct {
+		Name  string `json:"name"`
+		Teams []struct {
+			Name       string `json:"name"`
+			Permission string `json:"permission"`
+		} `json:"teams"`
+	} `json:"repo"`
+	Files []struct {
 		Path string `json:"path"`
 	} `json:"files"`
 	KeyFiles map[string]string `json:"key_files"`
@@ -216,15 +223,25 @@ func TestCreateProjectFlow(t *testing.T) {
 	if !paths[".feanor/answers.json"] || paths["Dockerfile"] || pv.KeyFiles["README.md"] == "" {
 		t.Errorf("preview files %v, key files %v", paths, pv.KeyFiles)
 	}
+	// The owner input becomes the team given access, shown before creating.
+	if len(pv.Repo.Teams) != 1 || pv.Repo.Teams[0].Name != "payments" || pv.Repo.Teams[0].Permission != "maintain" {
+		t.Errorf("preview repo.teams = %+v, want payments with maintain", pv.Repo.Teams)
+	}
 	if _, err := os.Stat(filepath.Join(outDir, "orders")); !os.IsNotExist(err) {
 		t.Fatalf("preview wrote to disk: %v", err)
 	}
 
 	// 4. Create.
-	created := call[struct {
-		Project projectOut `json:"project"`
-	}](t, cs, "create_project", map[string]any{"preview_id": pv.PreviewID}).Project
-	if created.Name != "orders" || created.Owner != "payments" || created.TemplateVersion != "0.2.0" || created.CreatedBy != "e2e-user" {
+	createdOut := call[struct {
+		Project  projectOut `json:"project"`
+		Warnings []string   `json:"warnings"`
+	}](t, cs, "create_project", map[string]any{"preview_id": pv.PreviewID})
+	created := createdOut.Project
+	// The local provider can't give the owner team access, and says so.
+	if len(createdOut.Warnings) != 1 || !strings.Contains(createdOut.Warnings[0], "payments:maintain") {
+		t.Errorf("create_project warnings = %v", createdOut.Warnings)
+	}
+	if created.Name != "orders" || created.Owner != "payments" || created.TemplateVersion != "0.3.0" || created.CreatedBy != "e2e-user" {
 		t.Errorf("create_project: %+v", created)
 	}
 	answers, err := os.ReadFile(filepath.Join(outDir, "orders", ".feanor", "answers.json"))

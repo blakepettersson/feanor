@@ -29,6 +29,18 @@ func (g GitHub) CreateRepository(ctx context.Context, spec templates.RepoSpec, f
 	if g.Token == "" {
 		return Repository{}, fmt.Errorf("github: no token configured (set GITHUB_TOKEN)")
 	}
+	// A user account has no teams: the repo is still created, and the agent
+	// is told the template's team access wasn't applied.
+	var warnings []string
+	if len(spec.Teams) > 0 && g.Org == "" {
+		warnings = append(warnings, "team access ("+templates.TeamList(spec.Teams)+") was not applied: the repository is in a user account, which has no teams; serve with --github-org to create repos in an org")
+		spec.Teams = nil
+	}
+	// Checked before anything is created: a team that doesn't exist (often a
+	// typo in the owner input) must not leave a half-set-up repository.
+	if err := g.checkTeams(ctx, spec.Teams); err != nil {
+		return Repository{}, err
+	}
 
 	// 1. Create the repo with an initial commit so a default branch exists.
 	createPath := "/user/repos"
@@ -57,7 +69,7 @@ func (g GitHub) CreateRepository(ctx context.Context, spec templates.RepoSpec, f
 	if err != nil {
 		return Repository{}, fmt.Errorf("create repo: %w", err)
 	}
-	out := Repository{FullName: repo.FullName, URL: repo.HTMLURL}
+	out := Repository{FullName: repo.FullName, URL: repo.HTMLURL, Warnings: warnings}
 	base := "/repos/" + repo.FullName
 
 	// 2. Find the initial commit (auto_init can take a moment to appear).
@@ -129,12 +141,38 @@ func (g GitHub) CreateRepository(ctx context.Context, spec templates.RepoSpec, f
 		return out, fmt.Errorf("update branch: %w", err)
 	}
 
-	// 5. Topics are best-effort.
+	// 5. Team access. Not best-effort: a repo the owning team can't reach
+	// isn't finished.
+	for _, team := range spec.Teams {
+		path := "/orgs/" + url.PathEscape(g.Org) + "/teams/" + url.PathEscape(team.Name) + "/repos/" + repo.FullName
+		if _, err := g.do(ctx, http.MethodPut, path, map[string]any{"permission": team.Permission}, nil); err != nil {
+			return out, fmt.Errorf("give team %s %s access: %w", team.Name, team.Permission, err)
+		}
+	}
+
+	// 6. Topics are best-effort.
 	if len(spec.Topics) > 0 {
 		_, _ = g.do(ctx, http.MethodPut, base+"/topics", map[string]any{"names": spec.Topics}, nil)
 	}
 	// TODO: branch protection once the token's permissions are settled.
 	return out, nil
+}
+
+// checkTeams confirms that every team exists in the org, so CreateRepository
+// can refuse before creating anything.
+func (g GitHub) checkTeams(ctx context.Context, teams []templates.TeamAccess) error {
+	for _, team := range teams {
+		status, err := g.do(ctx, http.MethodGet, "/orgs/"+url.PathEscape(g.Org)+"/teams/"+url.PathEscape(team.Name), nil, nil)
+		switch {
+		case status == http.StatusNotFound:
+			// GitHub also answers 404 for a team the token can't see (a secret
+			// team, or a token without org members read access).
+			return fmt.Errorf("%w: %q in org %s; check the input it comes from (a team slug, such as the owner) and preview again. If the team exists, check that --github-org is the right org and that the configured token can read its teams", ErrTeamNotFound, team.Name, g.Org)
+		case err != nil:
+			return fmt.Errorf("look up team %s in org %s: %w", team.Name, g.Org, err)
+		}
+	}
+	return nil
 }
 
 // do sends a JSON request and decodes a JSON response into out (if non-nil).

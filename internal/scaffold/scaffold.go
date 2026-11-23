@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"text/template"
@@ -201,11 +202,19 @@ func (s *Service) Preview(ctx context.Context, _ principal.Principal, ref string
 	return p, nil
 }
 
+// Created is the result of Create.
+type Created struct {
+	Project catalog.Project
+	// Warnings are parts of the template that weren't applied (team access
+	// for a repository in a user account, say), for the agent to pass on.
+	Warnings []string
+}
+
 // Create re-renders a preview, creates the repository and registers it.
-func (s *Service) Create(ctx context.Context, who principal.Principal, previewID string) (catalog.Project, error) {
+func (s *Service) Create(ctx context.Context, who principal.Principal, previewID string) (Created, error) {
 	tok, err := decodePreview(previewID)
 	if err != nil {
-		return catalog.Project{}, err
+		return Created{}, err
 	}
 	// Fetch by digest, not version: the digest pins exactly the files that
 	// were previewed, so a source still holding them can serve them even if
@@ -213,22 +222,22 @@ func (s *Service) Create(ctx context.Context, who principal.Principal, previewID
 	t, err := s.template(ctx, tok.Template+"@"+tok.Digest)
 	if errors.Is(err, templates.ErrTemplateNotFound) {
 		// Keep the source's error: it says why, e.g. a template that failed to load.
-		return catalog.Project{}, fmt.Errorf("%w: the previewed build of %s@%s is no longer available (%w)", ErrTemplateChanged, tok.Template, tok.Version, err)
+		return Created{}, fmt.Errorf("%w: the previewed build of %s@%s is no longer available (%w)", ErrTemplateChanged, tok.Template, tok.Version, err)
 	}
 	if err != nil {
-		return catalog.Project{}, err
+		return Created{}, err
 	}
 	// The preview ID comes from the caller, and a Source may resolve refs
 	// more loosely than DirSource does, so check the digest itself.
 	if t.Digest != tok.Digest {
-		return catalog.Project{}, ErrTemplateChanged
+		return Created{}, ErrTemplateChanged
 	}
 	r, err := templates.Render(t, tok.Inputs, s.Funcs)
 	if err != nil {
-		return catalog.Project{}, err
+		return Created{}, err
 	}
 	if err := s.checkName(ctx, r.Repo.Name); err != nil {
-		return catalog.Project{}, err
+		return Created{}, err
 	}
 
 	repo, err := s.Provider.CreateRepository(ctx, r.Repo, r.Files)
@@ -239,7 +248,7 @@ func (s *Service) Create(ctx context.Context, who principal.Principal, previewID
 			err = fmt.Errorf("repository %s was created but not finished, and it is not in the catalog; delete it before retrying: %w", repo.URL, err)
 		}
 		s.audit(ctx, who, "project.create_failed", r.Repo.Name, details)
-		return catalog.Project{}, err
+		return Created{}, err
 	}
 
 	// By convention templates declare an "owner" input; fall back to the caller.
@@ -262,7 +271,7 @@ func (s *Service) Create(ctx context.Context, who principal.Principal, previewID
 	}
 	if err := s.Catalog.PutProject(ctx, p); err != nil {
 		s.audit(ctx, who, "project.register_failed", p.Name, map[string]any{"error": err.Error(), "repo_url": repo.URL})
-		return catalog.Project{}, fmt.Errorf("repository %s was created but registering it failed: %w", repo.URL, err)
+		return Created{}, fmt.Errorf("repository %s was created but registering it failed: %w", repo.URL, err)
 	}
 	details := map[string]any{"name": p.Name, "repo_url": p.RepoURL, "template": t.Ref(), "digest": t.Digest}
 	// Which package, and who approved it: the content digest alone can't be
@@ -274,8 +283,18 @@ func (s *Service) Create(ctx context.Context, who principal.Principal, previewID
 			details["signer"] = o.Signer
 		}
 	}
+	if len(repo.Warnings) > 0 {
+		details["warnings"] = repo.Warnings
+		for _, w := range repo.Warnings {
+			slog.Warn("created with a warning", "project", p.Name, "warning", w)
+		}
+	}
 	s.audit(ctx, who, "project.create", p.ID, details)
-	return p, nil
+	warnings := repo.Warnings
+	if warnings == nil {
+		warnings = []string{}
+	}
+	return Created{Project: p, Warnings: warnings}, nil
 }
 
 func (s *Service) audit(ctx context.Context, who principal.Principal, action, subject string, details map[string]any) {

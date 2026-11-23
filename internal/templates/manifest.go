@@ -85,11 +85,21 @@ type Input struct {
 
 // RepoTemplate holds repository settings. String fields may use template syntax.
 type RepoTemplate struct {
-	Name        string   `json:"name" jsonschema:"The repository name, usually \"{{ .name }}\". Letters, digits, . _ and -; at most 100 characters."`
-	Description string   `json:"description,omitempty" jsonschema:"One line; GitHub allows up to 350 characters."`
-	Private     *bool    `json:"private,omitempty" jsonschema:"Defaults to true."`
-	Topics      []string `json:"topics,omitempty" jsonschema:"GitHub topics. A topic that renders empty is dropped."`
+	Name        string         `json:"name" jsonschema:"The repository name, usually \"{{ .name }}\". Letters, digits, . _ and -; at most 100 characters."`
+	Description string         `json:"description,omitempty" jsonschema:"One line; GitHub allows up to 350 characters."`
+	Private     *bool          `json:"private,omitempty" jsonschema:"Defaults to true."`
+	Topics      []string       `json:"topics,omitempty" jsonschema:"GitHub topics. A topic that renders empty is dropped."`
+	Teams       []TeamTemplate `json:"teams,omitempty" jsonschema:"GitHub teams to give access to the new repository, which must be created in an org (--github-org). A team whose name renders empty is dropped."`
 }
+
+// TeamTemplate gives one GitHub team access to the new repository.
+type TeamTemplate struct {
+	Name       string `json:"name" jsonschema:"The team's slug, usually \"{{ .owner }}\". Lowercase letters, digits, - and _."`
+	Permission string `json:"permission" jsonschema:"The team's role on the repository: pull, triage, push, maintain or admin."`
+}
+
+// teamPermissions are GitHub's repository roles for a team, least first.
+var teamPermissions = []string{"pull", "triage", "push", "maintain", "admin"}
 
 // Manifest is the parsed feanor.yaml.
 type Manifest struct {
@@ -227,6 +237,14 @@ func (m *Manifest) validate() error {
 	}
 	if strings.TrimSpace(m.Repo.Name) == "" {
 		errs = append(errs, errors.New("repo.name is required"))
+	}
+	for i, team := range m.Repo.Teams {
+		if strings.TrimSpace(team.Name) == "" {
+			errs = append(errs, fmt.Errorf("repo.teams[%d]: name is required", i))
+		}
+		if !slices.Contains(teamPermissions, team.Permission) {
+			errs = append(errs, fmt.Errorf("repo.teams[%d]: permission %q must be one of %s", i, team.Permission, strings.Join(teamPermissions, ", ")))
+		}
 	}
 	seen := map[string]bool{}
 	for i := range m.Inputs {
