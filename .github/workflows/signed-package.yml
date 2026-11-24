@@ -27,14 +27,23 @@ jobs:
     env:
       # The repository's last path segment must be the template's name.
       PACKAGE: ghcr.io/${{ github.repository_owner }}/feanor-ci/go-service
+      # As in ci.yml's e2e job: the runner is discarded, so no Ryuk pull.
+      TESTCONTAINERS_RYUK_DISABLED: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache-dependency-path: |
-            go.sum
-            e2e/go.sum
+          cache: false
+      # Restore only: ci's e2e job is the one that saves go-build (see ci.yml).
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-build-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/go.mod', 'e2e/go.sum') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
         with:
           cosign-release: v3.1.4
