@@ -1,0 +1,387 @@
+package delivery
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/blakepettersson/feanor/internal/bundle"
+	"github.com/blakepettersson/feanor/internal/gitprovider"
+	"github.com/blakepettersson/feanor/internal/templates"
+)
+
+var t0 = time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+
+func sampleFiles() []templates.File {
+	return []templates.File{
+		{Path: "README.md", Content: []byte("# ledger\n")},
+		{Path: "scripts/run.sh", Content: []byte("#!/bin/sh\necho hi\n"), Executable: true},
+		{Path: ".gitignore", Content: []byte("scripts/\n")},
+	}
+}
+
+// server is a client provider and its download handler, as feanor serve
+// wires them, with a clock the test moves.
+type server struct {
+	t       *testing.T
+	store   *MemoryStore
+	client  Client
+	srv     *httptest.Server
+	mu      sync.Mutex
+	now     time.Time
+	files   func() ([]templates.File, error)
+	audited []map[string]any
+}
+
+func newServer(t *testing.T) *server {
+	t.Helper()
+	s := &server{t: t, store: NewMemoryStore(), now: t0, files: func() ([]templates.File, error) { return sampleFiles(), nil }}
+	clock := func() time.Time { s.mu.Lock(); defer s.mu.Unlock(); return s.now }
+	h := Handler{
+		Store: s.store,
+		Files: func(context.Context, string) ([]templates.File, error) { return s.files() },
+		Audit: func(_ context.Context, _, _ string, d map[string]any) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.audited = append(s.audited, d)
+		},
+		Now: clock,
+		Log: slog.New(slog.DiscardHandler),
+	}
+	mux := http.NewServeMux()
+	mux.Handle("GET /deliveries/{handle}", h)
+	s.srv = httptest.NewServer(mux)
+	t.Cleanup(s.srv.Close)
+	s.client = Client{Store: s.store, PublicURL: s.srv.URL + "/", TTL: time.Hour, MaxUnexpired: 3, Now: clock}
+	return s
+}
+
+func (s *server) advance(d time.Duration) { s.mu.Lock(); s.now = s.now.Add(d); s.mu.Unlock() }
+
+func (s *server) create(dir, preview string) *gitprovider.Download {
+	s.t.Helper()
+	repo, err := s.client.CreateRepository(s.t.Context(), templates.RepoSpec{Name: "ledger"}, sampleFiles(), gitprovider.Options{Directory: dir, Preview: preview})
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if repo.Download == nil || repo.URL != "" {
+		s.t.Fatalf("repo = %+v", repo)
+	}
+	return repo.Download
+}
+
+func get(t *testing.T, url string) (int, string) {
+	t.Helper()
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body)
+}
+
+func TestDownloadOnce(t *testing.T) {
+	s := newServer(t)
+	d := s.create("/code", "pv2_a")
+	want, _ := bundle.Build(sampleFiles())
+	if d.Digest != want.Digest || !d.ExpiresAt.Equal(t0.Add(time.Hour)) || !strings.HasPrefix(d.URL, s.srv.URL+"/deliveries/") {
+		t.Fatalf("download = %+v", d)
+	}
+	code, body := get(t, d.URL)
+	if code != http.StatusOK || body != string(want.Bytes) {
+		t.Fatalf("first download: %d, %d bytes", code, len(body))
+	}
+	if code, body := get(t, d.URL); code != http.StatusGone || !strings.Contains(body, "already used") {
+		t.Errorf("second download: %d %q", code, body)
+	}
+	if len(s.audited) != 1 || s.audited[0]["completed"] != true {
+		t.Errorf("audit = %v", s.audited)
+	}
+}
+
+func TestHeadDoesNotUseTheLink(t *testing.T) {
+	s := newServer(t)
+	d := s.create("/code", "pv2_head")
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodHead, d.URL, nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("HEAD: %d", resp.StatusCode)
+	}
+	if code, _ := get(t, d.URL); code != http.StatusOK {
+		t.Errorf("GET after HEAD: %d", code)
+	}
+}
+
+func TestDownloadRefusals(t *testing.T) {
+	s := newServer(t)
+	expired := s.create("/code", "pv2_expired")
+	s.advance(time.Hour)
+	if code, body := get(t, expired.URL); code != http.StatusGone || !strings.Contains(body, "expired") {
+		t.Errorf("expired: %d %q", code, body)
+	}
+
+	if code, _ := get(t, s.srv.URL+"/deliveries/short"); code != http.StatusNotFound {
+		t.Errorf("malformed handle: %d", code)
+	}
+	if code, _ := get(t, s.srv.URL+"/deliveries/"+newHandle()); code != http.StatusNotFound {
+		t.Errorf("unknown handle: %d", code)
+	}
+
+	// Two creates of one preview (two people can share a preview ID) get a
+	// link each; neither cancels the other.
+	first := s.create("/code", "pv2_same")
+	second := s.create("/code", "pv2_same")
+	if code, _ := get(t, first.URL); code != http.StatusOK {
+		t.Errorf("the first of two links: %d", code)
+	}
+
+	// The template's files changed since create: the digest no longer matches.
+	s.files = func() ([]templates.File, error) {
+		f := sampleFiles()
+		f[0].Content = []byte("# changed\n")
+		return f, nil
+	}
+	if code, body := get(t, second.URL); code != http.StatusConflict || !strings.Contains(body, "no longer matches") {
+		t.Errorf("changed files: %d %q", code, body)
+	}
+	s.files = func() ([]templates.File, error) { return nil, context.DeadlineExceeded }
+	if code, body := get(t, second.URL); code != http.StatusServiceUnavailable || !strings.Contains(body, "run the command again") {
+		t.Errorf("render timed out: %d %q", code, body)
+	}
+	s.files = func() ([]templates.File, error) { return nil, errors.New("the previewed build is no longer available") }
+	if code, body := get(t, second.URL); code != http.StatusConflict || !strings.Contains(body, "no longer available") {
+		t.Errorf("render error: %d %q", code, body)
+	}
+	// A failed download doesn't use the link up.
+	s.files = func() ([]templates.File, error) { return sampleFiles(), nil }
+	if code, _ := get(t, second.URL); code != http.StatusOK {
+		t.Errorf("retry after failures: %d", code)
+	}
+}
+
+func TestCap(t *testing.T) {
+	s := newServer(t)
+	var first *gitprovider.Download
+	for _, p := range []string{"pv2_1", "pv2_2", "pv2_3"} {
+		if d := s.create("/code", p); first == nil {
+			first = d
+		}
+	}
+	// A downloaded link still counts until it expires, so creating and
+	// downloading in a loop can't grow the store past the cap.
+	if code, _ := get(t, first.URL); code != http.StatusOK {
+		t.Fatalf("download: %d", code)
+	}
+	_, err := s.client.CreateRepository(t.Context(), templates.RepoSpec{Name: "ledger"}, sampleFiles(), gitprovider.Options{Directory: "/code", Preview: "pv2_4"})
+	if !errors.Is(err, ErrTooManyDeliveries) {
+		t.Fatalf("over the cap: %v", err)
+	}
+	// Expired links don't count.
+	s.advance(time.Hour)
+	if _, err := s.client.CreateRepository(t.Context(), templates.RepoSpec{Name: "ledger"}, sampleFiles(), gitprovider.Options{Directory: "/code", Preview: "pv2_4"}); err != nil {
+		t.Errorf("after expiry: %v", err)
+	}
+}
+
+func TestPlan(t *testing.T) {
+	c := Client{Store: NewMemoryStore(), PublicURL: "https://feanor.example", TTL: time.Hour, MaxUnexpired: 1}
+	spec := templates.RepoSpec{Name: "ledger", Teams: []templates.TeamAccess{{Name: "payments", Permission: "maintain"}}}
+	d, err := c.Plan(t.Context(), spec, sampleFiles(), gitprovider.Options{Directory: "~/code/"})
+	want, _ := bundle.Build(sampleFiles())
+	if err != nil || d.Location != "~/code/ledger on your machine" || d.ArchiveDigest != want.Digest || len(d.Warnings) != 1 {
+		t.Errorf("plan = %+v, %v", d, err)
+	}
+	for _, dir := range []string{"", "code", "./code", "C:\\code", "/code\n/x", "~user/code"} {
+		if _, err := c.Plan(t.Context(), spec, sampleFiles(), gitprovider.Options{Directory: dir}); !errors.Is(err, ErrBadDirectory) {
+			t.Errorf("directory %q: %v", dir, err)
+		}
+	}
+	if _, err := c.Plan(t.Context(), spec, []templates.File{{Path: "../x"}}, gitprovider.Options{Directory: "/code"}); !errors.Is(err, bundle.ErrInvalid) {
+		t.Errorf("unbundlable files: %v", err)
+	}
+}
+
+// runCommand runs a download's one-liner with sh, as the caller's agent
+// would, with HOME and git's identity pointed at the test.
+func runCommand(t *testing.T, home, command string, withIdentity bool) (string, error) {
+	t.Helper()
+	for _, tool := range []string{"sh", "curl", "tar", "git"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("no %s on this machine", tool)
+		}
+	}
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", command)
+	cmd.Dir = t.TempDir()
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
+	if withIdentity {
+		cmd.Env = append(cmd.Env, "GIT_AUTHOR_NAME=Dev", "GIT_AUTHOR_EMAIL=dev@example.com", "GIT_COMMITTER_NAME=Dev", "GIT_COMMITTER_EMAIL=dev@example.com")
+	} else {
+		// Without this, git may make up an identity from the host name.
+		cmd.Env = append(cmd.Env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=user.useConfigOnly", "GIT_CONFIG_VALUE_0=true")
+	}
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func TestCommandUnpacksAndCommits(t *testing.T) {
+	s := newServer(t)
+	home := t.TempDir()
+	d := s.create("~/code/new", "pv2_cmd")
+	out, err := runCommand(t, home, d.Command, true)
+	if err != nil {
+		t.Fatalf("command: %v\n%s", err, out)
+	}
+	project := filepath.Join(home, "code", "new", "ledger")
+	if !strings.Contains(out, "Created "+project) {
+		t.Errorf("output %q", out)
+	}
+	for _, f := range sampleFiles() {
+		got, err := os.ReadFile(filepath.Join(project, filepath.FromSlash(f.Path)))
+		if err != nil || !bytes.Equal(got, f.Content) {
+			t.Errorf("%s: %q, %v", f.Path, got, err)
+		}
+	}
+	if fi, err := os.Stat(filepath.Join(project, "scripts", "run.sh")); err != nil || fi.Mode()&0o100 == 0 {
+		t.Errorf("run.sh not executable: %v", err)
+	}
+	// Every file is committed, even one the template's .gitignore skips.
+	ls, err := exec.CommandContext(t.Context(), "git", "-C", project, "ls-files").Output()
+	if err != nil || !strings.Contains(string(ls), "scripts/run.sh") || !strings.Contains(string(ls), "README.md") {
+		t.Errorf("committed files: %q, %v", ls, err)
+	}
+
+	// The same directory again: mkdir stops it, and nothing is overwritten.
+	again := s.create("~/code/new", "pv2_cmd_again")
+	if out, err := runCommand(t, home, again.Command, true); err == nil {
+		t.Errorf("an existing project wasn't refused:\n%s", out)
+	}
+}
+
+func TestCommandQuotesHostileDirectories(t *testing.T) {
+	for _, dir := range []string{
+		`/tmp/x'; touch PWNED; '`,
+		`/tmp/$(touch PWNED)`,
+		"/tmp/`touch PWNED`",
+		`/tmp/a b; touch PWNED`,
+		`/tmp/"quoted" & touch PWNED`,
+		`~/it's $HOME`,
+	} {
+		t.Run(dir, func(t *testing.T) {
+			s := newServer(t)
+			home := t.TempDir()
+			base := t.TempDir()
+			// Re-root absolute directories under a temp dir so the test
+			// writes nowhere else; ~ already goes to home.
+			target := dir
+			if strings.HasPrefix(dir, "/tmp/") {
+				target = base + dir[len("/tmp"):]
+			}
+			d := s.create(target, "pv2_"+dir)
+			out, err := runCommand(t, home, d.Command, true)
+			if err != nil {
+				t.Fatalf("command: %v\n%s", err, out)
+			}
+			literal := target
+			if strings.HasPrefix(target, "~/") {
+				literal = filepath.Join(home, target[2:])
+			}
+			if _, err := os.Stat(filepath.Join(literal, "ledger", "README.md")); err != nil {
+				t.Errorf("project not at the literal path %q: %v\n%s", literal, err, out)
+			}
+			for _, d := range []string{home, base, filepath.Dir(literal)} {
+				if _, err := os.Stat(filepath.Join(d, "PWNED")); err == nil {
+					t.Errorf("the directory ran a command")
+				}
+			}
+		})
+	}
+}
+
+func TestCommandRefusesAWrongDigest(t *testing.T) {
+	s := newServer(t)
+	home := t.TempDir()
+	d := s.create("~/code", "pv2_digest")
+	bad := Command(d.URL, "sha256:"+strings.Repeat("0", 64), "~/code", "ledger")
+	if out, err := runCommand(t, home, bad, true); err == nil {
+		t.Fatalf("a wrong digest wasn't refused:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(home, "code", "ledger")); err == nil {
+		t.Error("the project directory was made before the digest check")
+	}
+}
+
+func TestCommandWithoutGitIdentity(t *testing.T) {
+	s := newServer(t)
+	home := t.TempDir()
+	d := s.create("~/code", "pv2_noid")
+	out, err := runCommand(t, home, d.Command, false)
+	if err == nil {
+		t.Fatalf("committed without an identity:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(home, "code", "ledger", "README.md")); err != nil {
+		t.Errorf("files should be in place when the commit fails: %v", err)
+	}
+}
+
+func TestMemoryStore(t *testing.T) {
+	ctx := t.Context()
+	s := NewMemoryStore()
+	put := func(h, preview string, expires time.Time) {
+		if err := s.PutDelivery(ctx, Delivery{HandleHash: h, PreviewID: preview, CreatedAt: t0, ExpiresAt: expires}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("a", "p1", t0.Add(time.Hour))
+	put("b", "p2", t0.Add(time.Hour))
+	put("c", "p1", t0.Add(time.Hour)) // the same preview: a second link, a kept
+	if _, err := s.GetDelivery(ctx, "a"); err != nil {
+		t.Errorf("a: %v", err)
+	}
+	if n, _ := s.CountUnexpired(ctx, t0); n != 3 {
+		t.Errorf("unexpired = %d", n)
+	}
+	if err := s.MarkUsed(ctx, "b", t0.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkUsed(ctx, "b", t0.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := s.GetDelivery(ctx, "b"); !d.UsedAt.Equal(t0.Add(time.Minute)) {
+		t.Errorf("used at %v, want the first time", d.UsedAt)
+	}
+	// A used link still counts until it expires: it is still stored.
+	if n, _ := s.CountUnexpired(ctx, t0); n != 3 {
+		t.Errorf("unexpired after use = %d", n)
+	}
+	if err := s.MarkUsed(ctx, "zzz", t0); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown: %v", err)
+	}
+
+	// Storing a link drops the expired ones, used or not, and keeps the rest.
+	put("d", "p3", t0.Add(3*time.Hour))
+	if err := s.PutDelivery(ctx, Delivery{HandleHash: "e", PreviewID: "p4", CreatedAt: t0.Add(time.Hour), ExpiresAt: t0.Add(2 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	for h, want := range map[string]bool{"a": false, "b": false, "c": false, "d": true, "e": true} {
+		if _, err := s.GetDelivery(ctx, h); (err == nil) != want {
+			t.Errorf("%s kept = %v, want %v", h, err == nil, want)
+		}
+	}
+}

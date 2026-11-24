@@ -77,7 +77,8 @@ const (
 type PreviewOptions struct {
 	// Provider names one of Service.Providers; empty means the default.
 	Provider string
-	// Directory is where a local provider creates the project.
+	// Directory is where a local provider creates the project, or where a
+	// client provider's caller unpacks it on their own machine.
 	Directory string
 }
 
@@ -102,8 +103,12 @@ type Preview struct {
 	Provider    string `json:"provider"`
 	Destination string `json:"destination"`
 	// Warnings are parts of the template that won't be applied there.
-	Warnings []string   `json:"warnings"`
-	Files    []FileInfo `json:"files"`
+	Warnings []string `json:"warnings"`
+	// ArchiveDigest is the digest of the archive a client provider will
+	// serve, which the caller's machine checks before unpacking; empty for
+	// other providers.
+	ArchiveDigest string     `json:"archive_digest,omitempty"`
+	Files         []FileInfo `json:"files"`
 	// KeyFiles holds the content of a few small, high-signal files so the user
 	// can sanity-check the render before confirming.
 	KeyFiles map[string]string `json:"key_files,omitempty"`
@@ -265,7 +270,7 @@ func (s *Service) Preview(ctx context.Context, _ principal.Principal, ref string
 	if err := s.checkName(ctx, r.Repo.Name); err != nil {
 		return nil, err
 	}
-	dest, err := provider.Plan(ctx, r.Repo, gitprovider.Options{Directory: opts.Directory})
+	dest, err := provider.Plan(ctx, r.Repo, r.Files, gitprovider.Options{Directory: opts.Directory})
 	if err != nil {
 		return nil, err
 	}
@@ -283,6 +288,7 @@ func (s *Service) Preview(ctx context.Context, _ principal.Principal, ref string
 		PreviewID: id, Template: r.Template, Version: r.Version, Digest: r.Digest,
 		Inputs: r.Inputs, Repo: r.Repo, KeyFiles: map[string]string{},
 		Provider: providerName, Destination: dest.Location, Warnings: dest.Warnings,
+		ArchiveDigest: dest.ArchiveDigest,
 	}
 	for _, f := range r.Files {
 		p.Files = append(p.Files, FileInfo{Path: f.Path, Bytes: len(f.Content)})
@@ -297,27 +303,42 @@ func (s *Service) Preview(ctx context.Context, _ principal.Principal, ref string
 
 // Created is the result of Create.
 type Created struct {
+	// Project is the catalog entry; empty when Download is set.
 	Project catalog.Project
 	// Warnings are parts of the template that weren't applied (team access
 	// for a repository in a user account, say), for the agent to pass on.
 	Warnings []string
+	// Download is set when a client provider hands the project to the
+	// caller to unpack on their own machine instead of creating it.
+	Download *gitprovider.Download
 }
 
-// Create re-renders a preview, creates the repository and registers it.
-func (s *Service) Create(ctx context.Context, who principal.Principal, previewID string) (Created, error) {
+// previewed is a preview ID rendered again: exactly the files the preview
+// showed, for the provider it chose.
+type previewed struct {
+	tok          previewToken
+	providerName string
+	provider     gitprovider.Provider
+	t            *templates.Template
+	r            *templates.Rendered
+}
+
+// rerender decodes a preview ID and renders it again, refusing if the
+// template's files are no longer the ones previewed.
+func (s *Service) rerender(ctx context.Context, previewID string) (previewed, error) {
 	tok, err := decodePreview(previewID)
 	if err != nil {
-		return Created{}, err
+		return previewed{}, err
 	}
 	// The preview ID comes from the caller, so bound what Preview bounded.
 	if len(tok.Directory) > maxDirectory || len(tok.Provider) > maxProviderName {
-		return Created{}, ErrBadPreview
+		return previewed{}, ErrBadPreview
 	}
 	// Exactly the provider the preview showed, never another: a provider
 	// removed since then fails rather than sending the repo elsewhere.
 	providerName, provider, err := s.provider(tok.Provider)
 	if err != nil {
-		return Created{}, fmt.Errorf("the previewed provider is no longer configured; preview again: %w", err)
+		return previewed{}, fmt.Errorf("the previewed provider is no longer configured; preview again: %w", err)
 	}
 	// Fetch by digest, not version: the digest pins exactly the files that
 	// were previewed, so a source still holding them can serve them even if
@@ -325,25 +346,46 @@ func (s *Service) Create(ctx context.Context, who principal.Principal, previewID
 	t, err := s.template(ctx, tok.Template+"@"+tok.Digest)
 	if errors.Is(err, templates.ErrTemplateNotFound) {
 		// Keep the source's error: it says why, e.g. a template that failed to load.
-		return Created{}, fmt.Errorf("%w: the previewed build of %s@%s is no longer available (%w)", ErrTemplateChanged, tok.Template, tok.Version, err)
+		return previewed{}, fmt.Errorf("%w: the previewed build of %s@%s is no longer available (%w)", ErrTemplateChanged, tok.Template, tok.Version, err)
 	}
 	if err != nil {
-		return Created{}, err
+		return previewed{}, err
 	}
 	// The preview ID comes from the caller, and a Source may resolve refs
 	// more loosely than DirSource does, so check the digest itself.
 	if t.Digest != tok.Digest {
-		return Created{}, ErrTemplateChanged
+		return previewed{}, ErrTemplateChanged
 	}
 	r, err := templates.Render(t, tok.Inputs, s.Funcs)
 	if err != nil {
+		return previewed{}, err
+	}
+	return previewed{tok: tok, providerName: providerName, provider: provider, t: t, r: r}, nil
+}
+
+// Files renders a preview again and returns its files, for a client
+// provider's download to stream the archive the preview described.
+func (s *Service) Files(ctx context.Context, previewID string) ([]templates.File, error) {
+	p, err := s.rerender(ctx, previewID)
+	if err != nil {
+		return nil, err
+	}
+	return p.r.Files, nil
+}
+
+// Create re-renders a preview, creates the repository and registers it; a
+// client provider instead returns a download for the caller.
+func (s *Service) Create(ctx context.Context, who principal.Principal, previewID string) (Created, error) {
+	pv, err := s.rerender(ctx, previewID)
+	if err != nil {
 		return Created{}, err
 	}
+	tok, providerName, provider, t, r := pv.tok, pv.providerName, pv.provider, pv.t, pv.r
 	if err := s.checkName(ctx, r.Repo.Name); err != nil {
 		return Created{}, err
 	}
 
-	repo, err := provider.CreateRepository(ctx, r.Repo, r.Files, gitprovider.Options{Directory: tok.Directory})
+	repo, err := provider.CreateRepository(ctx, r.Repo, r.Files, gitprovider.Options{Directory: tok.Directory, Preview: previewID})
 	if err != nil {
 		details := map[string]any{"error": err.Error(), "template": t.Ref(), "provider": providerName}
 		if repo.URL != "" {
@@ -352,6 +394,17 @@ func (s *Service) Create(ctx context.Context, who principal.Principal, previewID
 		}
 		s.audit(ctx, who, "project.create_failed", r.Repo.Name, details)
 		return Created{}, err
+	}
+	warnings := repo.Warnings
+	if warnings == nil {
+		warnings = []string{}
+	}
+	if d := repo.Download; d != nil {
+		s.audit(ctx, who, "project.delivery_created", r.Repo.Name, map[string]any{
+			"name": r.Repo.Name, "template": t.Ref(), "digest": t.Digest, "provider": providerName,
+			"archive_digest": d.Digest, "expires_at": d.ExpiresAt.UTC().Format(time.RFC3339),
+		})
+		return Created{Warnings: warnings, Download: d}, nil
 	}
 
 	// By convention templates declare an "owner" input; fall back to the caller.
@@ -393,10 +446,6 @@ func (s *Service) Create(ctx context.Context, who principal.Principal, previewID
 		}
 	}
 	s.audit(ctx, who, "project.create", p.ID, details)
-	warnings := repo.Warnings
-	if warnings == nil {
-		warnings = []string{}
-	}
 	return Created{Project: p, Warnings: warnings}, nil
 }
 

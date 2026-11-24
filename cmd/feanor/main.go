@@ -4,6 +4,7 @@
 //	feanor serve --transport http --addr :8080 --provider github  # in-cluster, Streamable HTTP at /mcp
 //	feanor serve --transport http                    # on this machine only (127.0.0.1:8080); local providers need loopback
 //	feanor serve --provider local --local-root ~/code --provider work=github,org=acme  # callers choose where
+//	feanor serve --transport http --addr :8080 --provider client --public-url https://feanor.corp.example  # projects go to callers' machines
 //	feanor serve --template-ref ghcr.io/acme/templates/go-service:1.0 --trust-policy trust.yaml  # templates from OCI, verified
 //	feanor serve --template-ref ghcr.io/acme/templates/go-service:1.0 --allow-unsigned           # ... or unverified
 //	feanor serve --watch-packages --trust-policy trust.yaml   # templates from Package resources (in-cluster)

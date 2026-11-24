@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -24,7 +25,7 @@ func TestCLI(t *testing.T) {
 	}{
 		{args: []string{"version"}, wantOut: "dev\n"},
 		{args: []string{"serve", "--transport", "bogus"}, wantErr: `unknown --transport "bogus": want stdio or http`},
-		{args: []string{"serve", "--provider", "nope"}, wantErr: `unknown kind "nope", want local or github`},
+		{args: []string{"serve", "--provider", "nope"}, wantErr: `unknown kind "nope", want local, github or client`},
 		{args: []string{"serve", "-transport", "http"}, wantErr: "(did you mean --transport?)"},
 		{args: []string{"serve", "extra"}, wantErr: `unknown command "extra"`},
 		{args: []string{"serv"}, wantErr: `unknown command "serv" (did you mean "serve"?)`},
@@ -359,7 +360,7 @@ func TestProviderSpecs(t *testing.T) {
 
 func TestBuildProvidersDefaultIsFirst(t *testing.T) {
 	o := serveOptions{outDir: t.TempDir(), localRoots: []string{"/code"}}
-	got, def := o.buildProviders([]providerSpec{{name: "work", kind: "github", org: "acme"}, {name: "local", kind: "local"}})
+	got, def := o.buildProviders([]providerSpec{{name: "work", kind: "github", org: "acme"}, {name: "local", kind: "local"}}, nil)
 	if def != "work" || len(got) != 2 {
 		t.Errorf("default %q, providers %v", def, got)
 	}
@@ -427,6 +428,82 @@ func TestAddrMustBeHostPort(t *testing.T) {
 		}
 		if err != nil && !strings.Contains(err.Error(), "want host:port") {
 			t.Errorf("%s %s: the error should say what --addr wants: %v", tc.transport, tc.addr, err)
+		}
+	}
+}
+
+func TestClientProviderFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		transport string
+		providers []string
+		publicURL string
+		insecure  bool
+		want      string // "" for ok
+	}{
+		{"https", "http", []string{"client"}, "https://feanor.corp.example", false, ""},
+		{"https with a path", "http", []string{"laptops=client", "local"}, "https://corp.example/feanor/", false, ""},
+		{"plain http, allowed", "http", []string{"client"}, "http://127.0.0.1:8090", true, ""},
+		{"plain http", "http", []string{"client"}, "http://feanor.corp.example", false, "--insecure-public-url"},
+		{"plain http on loopback still needs the flag", "http", []string{"client"}, "http://127.0.0.1:8090", false, "--insecure-public-url"},
+		{"no public url", "http", []string{"client"}, "", false, "needs --public-url"},
+		{"stdio", "stdio", []string{"client"}, "https://feanor.corp.example", false, "--transport http"},
+		{"relative", "http", []string{"client"}, "feanor.corp.example", false, "absolute URL"},
+		{"query", "http", []string{"client"}, "https://feanor.corp.example/?x=1", false, "absolute URL"},
+		{"ftp", "http", []string{"client"}, "ftp://feanor.corp.example", false, "must be https"},
+		{"insecure with https", "http", []string{"client"}, "https://feanor.corp.example", true, "applies only to an http"},
+		{"public url without a client provider", "http", []string{"local"}, "https://feanor.corp.example", false, "apply only to a client provider"},
+		{"delivery flags without a client provider", "http", []string{"local"}, "", false, "--max-deliveries apply only"},
+		{"client takes no settings", "http", []string{"client,ttl=1h"}, "https://feanor.corp.example", false, "--public-url, --delivery-ttl"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := serveOptions{transport: tc.transport, addr: "127.0.0.1:8080", providers: tc.providers, publicURL: tc.publicURL,
+				insecurePublic: tc.insecure, deliveryTTL: time.Hour, maxDeliveries: 10, githubAPI: "https://api.github.com",
+				deliverySet: tc.name == "delivery flags without a client provider"}
+			err := o.validate()
+			switch {
+			case tc.want == "" && err != nil:
+				t.Errorf("unexpected error: %v", err)
+			case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+				t.Errorf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// The delivery flags have defaults, so only an explicit one is refused
+// without a client provider; this goes through the flag parsing that sets
+// deliverySet. Without either flag the defaults must not be refused.
+func TestDeliveryFlagsNeedAClientProvider(t *testing.T) {
+	// An accepted flag starts the server; keep it off any real Postgres.
+	t.Setenv("DATABASE_URL", "")
+	for _, tc := range []struct {
+		flag    string
+		refused bool
+	}{
+		{"--delivery-ttl=2h", true},
+		{"--max-deliveries=5", true},
+		{"", false},
+	} {
+		// Cancelled, so that if the flag were accepted the server stops
+		// at once instead of hanging the test.
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		args := []string{"serve", "--transport", "http", "--addr", "127.0.0.1:0", "--provider", "local", "--out", t.TempDir()}
+		if tc.flag != "" {
+			args = append(args, tc.flag)
+		}
+		cmd := newRootCmd()
+		cmd.SetArgs(args)
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		err := cmd.ExecuteContext(ctx)
+		switch refused := err != nil && strings.Contains(err.Error(), "apply only to a client provider"); {
+		case refused != tc.refused:
+			t.Errorf("%q: err = %v, want refused=%v", tc.flag, err, tc.refused)
+		case !tc.refused && err != nil:
+			// Any other failure would also mean the server never started.
+			t.Errorf("%q: err = %v, want the server to start", tc.flag, err)
 		}
 	}
 }

@@ -30,7 +30,9 @@ type previewOut struct {
 	Provider    string   `json:"provider"`
 	Destination string   `json:"destination"`
 	Warnings    []string `json:"warnings"`
-	Repo        struct {
+	// ArchiveDigest is set for a client provider only.
+	ArchiveDigest string `json:"archive_digest"`
+	Repo          struct {
 		Name  string `json:"name"`
 		Teams []struct {
 			Name       string `json:"name"`
@@ -76,6 +78,13 @@ func startStdioWith(t *testing.T, dbURL, outDir string, sourceArgs ...string) *m
 // startHTTP runs the feanor binary with Streamable HTTP, as deployed in-cluster.
 func startHTTP(t *testing.T, dbURL, outDir string) (*mcp.ClientSession, string) {
 	t.Helper()
+	return startHTTPWith(t, dbURL, outDir, nil)
+}
+
+// startHTTPWith is startHTTP with more flags, made from the address the
+// server listens on (for --public-url).
+func startHTTPWith(t *testing.T, dbURL, outDir string, extra func(addr string) []string) (*mcp.ClientSession, string) {
+	t.Helper()
 	l, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -83,8 +92,11 @@ func startHTTP(t *testing.T, dbURL, outDir string) (*mcp.ClientSession, string) 
 	addr := l.Addr().String()
 	_ = l.Close()
 
-	cmd := exec.CommandContext(t.Context(), feanorBin, "serve", "--transport", "http", "--addr", addr,
-		"--templates", filepath.Join(repoRoot, "templates"), "--out", outDir)
+	args := []string{"serve", "--transport", "http", "--addr", addr, "--templates", filepath.Join(repoRoot, "templates"), "--out", outDir}
+	if extra != nil {
+		args = append(args, extra(addr)...)
+	}
+	cmd := exec.CommandContext(t.Context(), feanorBin, args...)
 	cmd.Env = append(os.Environ(), "DATABASE_URL="+dbURL)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {

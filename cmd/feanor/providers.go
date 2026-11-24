@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/blakepettersson/feanor/internal/delivery"
 	"github.com/blakepettersson/feanor/internal/gitprovider"
 )
 
@@ -39,10 +40,10 @@ func parseProviderSpec(s string) (providerSpec, error) {
 	if !providerNameRe.MatchString(p.name) {
 		return p, fmt.Errorf("--provider %q: the name %q must be lowercase letters, digits and dashes", s, p.name)
 	}
-	allowed := map[string][]string{"local": nil, "github": {"org", "api", "token-env"}}
+	allowed := map[string][]string{"local": nil, "github": {"org", "api", "token-env"}, "client": nil}
 	keys, ok := allowed[p.kind]
 	if !ok {
-		return p, fmt.Errorf("--provider %q: unknown kind %q, want local or github", s, p.kind)
+		return p, fmt.Errorf("--provider %q: unknown kind %q, want local, github or client", s, p.kind)
 	}
 	if rest == "" {
 		return p, nil
@@ -51,7 +52,11 @@ func parseProviderSpec(s string) (providerSpec, error) {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok || !slices.Contains(keys, k) || v == "" {
 			if len(keys) == 0 {
-				return p, fmt.Errorf("--provider %q: a %s provider takes no settings (its directories come from --out and --local-root)", s, p.kind)
+				from := "its directories come from --out and --local-root"
+				if p.kind == "client" {
+					from = "it is set up with --public-url, --delivery-ttl and --max-deliveries"
+				}
+				return p, fmt.Errorf("--provider %q: a %s provider takes no settings (%s)", s, p.kind, from)
 			}
 			return p, fmt.Errorf("--provider %q: %q isn't a setting; a %s provider takes %s, as key=value", s, kv, p.kind, strings.Join(keys, ", "))
 		}
@@ -107,11 +112,14 @@ func (o *serveOptions) providerSpecs() ([]providerSpec, error) {
 	return specs, errors.Join(errs...)
 }
 
-// buildProviders makes the providers; the first is the default.
-func (o *serveOptions) buildProviders(specs []providerSpec) (map[string]gitprovider.Provider, string) {
+// buildProviders makes the providers; the first is the default. Client
+// providers record their download links in deliveries.
+func (o *serveOptions) buildProviders(specs []providerSpec, deliveries delivery.Store) (map[string]gitprovider.Provider, string) {
 	out := map[string]gitprovider.Provider{}
 	for _, p := range specs {
 		switch p.kind {
+		case "client":
+			out[p.name] = delivery.Client{Store: deliveries, PublicURL: o.publicURL, TTL: o.deliveryTTL, MaxUnexpired: o.maxDeliveries}
 		case "github":
 			out[p.name] = gitprovider.GitHub{BaseURL: p.api, Token: os.Getenv(p.tokenEnv), Org: p.org}
 		case "local":

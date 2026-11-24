@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -18,6 +19,7 @@ import (
 	"github.com/pressly/goose/v3/lock"
 
 	"github.com/blakepettersson/feanor/internal/catalog"
+	"github.com/blakepettersson/feanor/internal/delivery"
 )
 
 // Migrations are forward-only goose files: never edit one that has been
@@ -182,4 +184,61 @@ func scan(row pgx.Row) (catalog.Project, error) {
 		}
 	}
 	return p, nil
+}
+
+// Store also implements delivery.Store, so every replica sees every link.
+var _ delivery.Store = (*Store)(nil)
+
+// PutDelivery drops expired deliveries and stores d, in one transaction.
+func (s *Store) PutDelivery(ctx context.Context, d delivery.Delivery) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM deliveries WHERE expires_at <= $1`, d.CreatedAt); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			INSERT INTO deliveries (handle_hash, preview_id, name, archive_digest, created_at, expires_at)
+			VALUES ($1,$2,$3,$4,$5,$6)`,
+			d.HandleHash, d.PreviewID, d.Name, d.Digest, d.CreatedAt, d.ExpiresAt)
+		return err
+	})
+}
+
+func (s *Store) GetDelivery(ctx context.Context, handleHash string) (delivery.Delivery, error) {
+	d := delivery.Delivery{HandleHash: handleHash}
+	var used *time.Time
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT preview_id, name, archive_digest, created_at, expires_at, used_at
+			FROM deliveries WHERE handle_hash = $1`, handleHash).
+			Scan(&d.PreviewID, &d.Name, &d.Digest, &d.CreatedAt, &d.ExpiresAt, &used)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return delivery.Delivery{}, delivery.ErrNotFound
+	}
+	if used != nil {
+		d.UsedAt = *used
+	}
+	return d, err
+}
+
+// MarkUsed keeps the first time if two downloads finish together.
+func (s *Store) MarkUsed(ctx context.Context, handleHash string, at time.Time) error {
+	var found bool
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			WITH upd AS (UPDATE deliveries SET used_at = $2 WHERE handle_hash = $1 AND used_at IS NULL)
+			SELECT EXISTS (SELECT 1 FROM deliveries WHERE handle_hash = $1)`, handleHash, at).Scan(&found)
+	})
+	if err == nil && !found {
+		return delivery.ErrNotFound
+	}
+	return err
+}
+
+func (s *Store) CountUnexpired(ctx context.Context, now time.Time) (int, error) {
+	var n int
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(*) FROM deliveries WHERE expires_at > $1`, now).Scan(&n)
+	})
+	return n, err
 }

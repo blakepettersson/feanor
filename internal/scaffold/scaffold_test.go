@@ -293,7 +293,7 @@ type fakeProvider struct {
 	fail    error // returned by CreateRepository when set
 }
 
-func (f *fakeProvider) Plan(_ context.Context, spec templates.RepoSpec, opts gitprovider.Options) (gitprovider.Destination, error) {
+func (f *fakeProvider) Plan(_ context.Context, spec templates.RepoSpec, _ []templates.File, opts gitprovider.Options) (gitprovider.Destination, error) {
 	return gitprovider.Destination{Location: f.kind + ":" + opts.Directory + "/" + spec.Name, Warnings: []string{f.kind + " warning"}}, nil
 }
 
@@ -432,5 +432,67 @@ func TestOldPreviewIDsAreRefused(t *testing.T) {
 		if _, err := svc.Create(context.Background(), who, id); !errors.Is(err, ErrBadPreview) {
 			t.Errorf("%.8s…: want ErrBadPreview, got %v", id, err)
 		}
+	}
+}
+
+// downloadProvider stands in for the client provider: it creates nothing
+// and returns a download, and its plan carries an archive digest.
+type downloadProvider struct{ created []gitprovider.Options }
+
+func (*downloadProvider) Plan(_ context.Context, spec templates.RepoSpec, files []templates.File, _ gitprovider.Options) (gitprovider.Destination, error) {
+	return gitprovider.Destination{Location: spec.Name + " on your machine", ArchiveDigest: fmt.Sprintf("sha256:%d-files", len(files))}, nil
+}
+
+func (d *downloadProvider) CreateRepository(_ context.Context, _ templates.RepoSpec, files []templates.File, opts gitprovider.Options) (gitprovider.Repository, error) {
+	d.created = append(d.created, opts)
+	return gitprovider.Repository{Download: &gitprovider.Download{
+		URL: "https://feanor.example/deliveries/x", Digest: fmt.Sprintf("sha256:%d-files", len(files)),
+		Command: "( true )", ExpiresAt: time.Date(2026, 11, 22, 1, 0, 0, 0, time.UTC),
+	}}, nil
+}
+
+func (*downloadProvider) Describe() gitprovider.Description {
+	return gitprovider.Description{Kind: "client", Where: "your machine"}
+}
+
+func TestCreateHandsBackADownload(t *testing.T) {
+	ctx := context.Background()
+	svc, _, store, _ := newService(t)
+	dp := &downloadProvider{}
+	svc.Providers = map[string]gitprovider.Provider{"laptop": dp}
+	svc.DefaultProvider = "laptop"
+
+	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "o"}, PreviewOptions{Directory: "/code"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(pv.ArchiveDigest, "-files") || pv.ArchiveDigest == "sha256:0-files" {
+		t.Errorf("preview archive digest = %q, want the plan's, from the rendered files", pv.ArchiveDigest)
+	}
+	c, err := svc.Create(ctx, who, pv.PreviewID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Download == nil || c.Download.Digest != pv.ArchiveDigest || c.Project.ID != "" || c.Warnings == nil {
+		t.Fatalf("created = %+v", c)
+	}
+	// The provider gets the preview ID to render the archive again from.
+	if len(dp.created) != 1 || dp.created[0].Preview != pv.PreviewID || dp.created[0].Directory != "/code" {
+		t.Errorf("provider options = %+v", dp.created)
+	}
+	if got, _ := store.ListProjects(ctx, catalog.Filter{}); len(got) != 0 {
+		t.Errorf("a download registered %+v", got)
+	}
+	if a := store.Audit(); len(a) != 1 || a[0].Action != "project.delivery_created" || a[0].Details["archive_digest"] != pv.ArchiveDigest || a[0].Details["provider"] != "laptop" {
+		t.Errorf("audit = %+v", a)
+	}
+
+	// Files renders the same preview again, as the download does.
+	files, err := svc.Files(ctx, pv.PreviewID)
+	if err != nil || fmt.Sprintf("sha256:%d-files", len(files)) != pv.ArchiveDigest {
+		t.Errorf("Files = %d files, %v", len(files), err)
+	}
+	if _, err := svc.Files(ctx, "pv2_garbage"); !errors.Is(err, ErrBadPreview) {
+		t.Errorf("Files(garbage) = %v", err)
 	}
 }
