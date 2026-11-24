@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/blakepettersson/feanor/internal/catalog"
 	"github.com/blakepettersson/feanor/internal/catalog/postgres"
+	"github.com/blakepettersson/feanor/internal/delivery"
 	"github.com/blakepettersson/feanor/internal/kube"
 	"github.com/blakepettersson/feanor/internal/mcpserver"
 	"github.com/blakepettersson/feanor/internal/principal"
@@ -45,9 +47,16 @@ type serveOptions struct {
 	providers       []string
 	localRoots      []string
 	allowNetLocal   bool
-	outDir          string
-	githubOrg       string
-	githubAPI       string
+	publicURL       string
+	insecurePublic  bool
+	// deliverySet is whether --delivery-ttl or --max-deliveries was given,
+	// since both have defaults.
+	deliverySet   bool
+	deliveryTTL   time.Duration
+	maxDeliveries int
+	outDir        string
+	githubOrg     string
+	githubAPI     string
 }
 
 func newServeCmd() *cobra.Command {
@@ -70,10 +79,14 @@ another variable.
 
 A local provider writes callers' projects to this machine's disk, so with
 --transport http it needs a loopback --addr (the default), or
---allow-local-on-network for a server only you can reach.`,
+--allow-local-on-network for a server only you can reach. On a shared
+server, a client provider puts projects on the caller's own machine instead:
+create_project returns a single-use link (under --public-url, served at
+/deliveries/) and a command that downloads, checks and unpacks it.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			o.templatesSet = cmd.Flags().Changed("templates")
+			o.deliverySet = cmd.Flags().Changed("delivery-ttl") || cmd.Flags().Changed("max-deliveries")
 			if err := o.validate(); err != nil {
 				return err
 			}
@@ -95,6 +108,10 @@ A local provider writes callers' projects to this machine's disk, so with
 	f.StringVar(&o.outDir, "out", "./out", "default directory for local providers (projects go to <out>/<name>)")
 	f.BoolVar(&o.allowNetLocal, "allow-local-on-network", false, "allow local providers while --transport http listens beyond loopback; they write callers' projects to this machine's disk, so only for a server you alone reach (e.g. a container whose port is published to localhost)")
 	f.StringArrayVar(&o.localRoots, "local-root", nil, "a further directory local providers may create projects under, when a caller names one (repeatable); --out is always allowed")
+	f.StringVar(&o.publicURL, "public-url", "", "the address callers reach this server at, e.g. https://feanor.corp.example; client providers' download links start with it")
+	f.BoolVar(&o.insecurePublic, "insecure-public-url", false, "allow a plain http --public-url (local setups and tests); links then travel unencrypted")
+	f.DurationVar(&o.deliveryTTL, "delivery-ttl", time.Hour, "how long a client provider's download link stays valid")
+	f.IntVar(&o.maxDeliveries, "max-deliveries", 1000, "how many client provider download links may exist before they expire, used or not, across all callers")
 	f.StringVar(&o.githubOrg, "github-org", "", "GitHub org to create repos in (empty: the token's user)")
 	f.StringVar(&o.githubAPI, "github-api", "https://api.github.com", "GitHub API base URL (set for GitHub Enterprise)")
 	return cmd
@@ -152,6 +169,9 @@ func (o *serveOptions) validate() error {
 		return fmt.Errorf("--addr %s listens beyond loopback, and a local provider would write callers' projects to this machine's disk: "+
 			"listen on 127.0.0.1, use only github providers, or pass --allow-local-on-network if only you can reach this server", o.addr)
 	}
+	if err := o.validateClient(slices.ContainsFunc(specs, func(p providerSpec) bool { return p.kind == "client" })); err != nil {
+		return err
+	}
 	// pflag's CSV parsing keeps spaces and empty entries ("a, b", "a,"), and a
 	// list holding only "" would refuse every template.
 	allowed := o.allowed[:0]
@@ -161,6 +181,38 @@ func (o *serveOptions) validate() error {
 		}
 	}
 	o.allowed = allowed
+	return nil
+}
+
+// validateClient checks the settings of client providers: their links are
+// served over HTTP at --public-url, which carries a live link, so it must
+// be https unless explicitly allowed.
+func (o *serveOptions) validateClient(hasClient bool) error {
+	if !hasClient {
+		if o.publicURL != "" || o.insecurePublic || o.deliverySet {
+			return errors.New("--public-url, --insecure-public-url, --delivery-ttl and --max-deliveries apply only to a client provider (--provider client)")
+		}
+		return nil
+	}
+	if o.transport != "http" {
+		return errors.New("a client provider serves its download links over HTTP: use --transport http")
+	}
+	if o.publicURL == "" {
+		return errors.New("a client provider needs --public-url, the address callers reach this server at (e.g. https://feanor.corp.example)")
+	}
+	u, err := url.Parse(o.publicURL)
+	switch {
+	case err != nil || u.Host == "" || u.RawQuery != "" || u.Fragment != "":
+		return fmt.Errorf("--public-url %q must be an absolute URL with no query, e.g. https://feanor.corp.example", o.publicURL)
+	case u.Scheme == "http" && !o.insecurePublic:
+		return fmt.Errorf("--public-url %q is plain http, which sends live download links unencrypted: use https, or pass --insecure-public-url", o.publicURL)
+	case u.Scheme != "https" && u.Scheme != "http":
+		return fmt.Errorf("--public-url %q must be https", o.publicURL)
+	case u.Scheme == "https" && o.insecurePublic:
+		return errors.New("--insecure-public-url applies only to an http --public-url")
+	case o.deliveryTTL <= 0 || o.maxDeliveries <= 0:
+		return errors.New("--delivery-ttl and --max-deliveries must be positive")
+	}
 	return nil
 }
 
@@ -178,16 +230,17 @@ func (o *serveOptions) run(ctx context.Context) (err error) {
 	slog.SetDefault(log)
 
 	var store catalog.Store
+	var deliveries delivery.Store
 	if url := os.Getenv("DATABASE_URL"); url != "" {
 		pg, err := postgres.Open(ctx, url)
 		if err != nil {
 			return err
 		}
 		defer pg.Close()
-		store = pg
+		store, deliveries = pg, pg
 		log.Info("catalog: postgres")
 	} else {
-		store = catalog.NewMemoryStore()
+		store, deliveries = catalog.NewMemoryStore(), delivery.NewMemoryStore()
 		log.Warn("catalog: in-memory (set DATABASE_URL to persist)")
 	}
 
@@ -195,7 +248,10 @@ func (o *serveOptions) run(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	providers, defaultProvider := o.buildProviders(specs)
+	providers, defaultProvider := o.buildProviders(specs, deliveries)
+	if o.insecurePublic {
+		log.Warn("--insecure-public-url: download links are served over plain http", "public_url", o.publicURL)
+	}
 	for _, name := range slices.Sorted(maps.Keys(providers)) {
 		d := providers[name].Describe()
 		log.Info("provider", "name", name, "kind", d.Kind, "where", d.Where, "default", name == defaultProvider)
@@ -279,7 +335,25 @@ func (o *serveOptions) run(ctx context.Context) (err error) {
 	if o.transport == "stdio" {
 		return server.Run(ctx, &mcp.StdioTransport{})
 	}
-	return serveHTTP(ctx, log, server, o.addr)
+	var downloads http.Handler
+	if o.publicURL != "" {
+		replica, _ := os.Hostname()
+		downloads = delivery.Handler{
+			Store: deliveries,
+			Files: svc.Files,
+			// The link holder is anonymous; the replica says which pod served it.
+			Audit: func(ctx context.Context, action, subject string, details map[string]any) {
+				details["replica"] = replica
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), downloadAuditTimeout)
+				defer cancel()
+				if err := store.AppendAudit(ctx, catalog.AuditEvent{At: time.Now().UTC(), Principal: "download link", Action: action, Subject: subject, Details: details}); err != nil {
+					log.Error("audit", "action", action, "err", err)
+				}
+			},
+			Log: log,
+		}
+	}
+	return serveHTTP(ctx, log, server, o.addr, downloads)
 }
 
 // withCause reports why the server stopped: cause, when a background part
@@ -313,7 +387,13 @@ func isLoopback(host string) bool {
 // 30s grace period so the process exits before it is killed.
 const shutdownTimeout = 25 * time.Second
 
-func serveHTTP(ctx context.Context, log *slog.Logger, server *mcp.Server, addr string) error {
+// downloadAuditTimeout bounds recording a download, which runs after the
+// link holder may have gone; it matches scaffold's audit writes.
+const downloadAuditTimeout = 5 * time.Second
+
+// serveHTTP serves MCP at /mcp, and client providers' download links at
+// /deliveries/{handle} when downloads is set.
+func serveHTTP(ctx context.Context, log *slog.Logger, server *mcp.Server, addr string, downloads http.Handler) error {
 	mux := http.NewServeMux()
 	// There is no authentication yet, so a web page in a browser that can reach
 	// this server must not be able to call tools; MCP clients send no Origin.
@@ -322,6 +402,9 @@ func serveHTTP(ctx context.Context, log *slog.Logger, server *mcp.Server, addr s
 		&mcp.StreamableHTTPOptions{Stateless: true},
 	)))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
+	if downloads != nil {
+		mux.Handle("GET /deliveries/{handle}", downloads)
+	}
 	// Read timeouts stop slow or idle clients from holding connections; 10s and
 	// 30s are generous for JSON-RPC bodies (capped at 4 MiB by the SDK). No
 	// WriteTimeout: a create makes several GitHub calls and can take a while.

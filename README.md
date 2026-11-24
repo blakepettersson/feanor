@@ -49,8 +49,8 @@ With it, Feanor applies any pending schema migrations on start ([goose](https://
 | --- | --- |
 | `list_templates` | Standard templates and their inputs |
 | `list_providers` | Where projects can be created (each `--provider`), default first |
-| `preview_project` | Render a template (`name`, `name@version`, or `name@sha256:…` with the digest from `list_templates`) for a `provider` (default: the first) and, for a local one, a `directory`; returns repo settings, the destination, warnings, files, key files and a `preview_id`. Writes nothing |
-| `create_project` | Create the repo from a `preview_id` and register it; `warnings` lists anything not applied (team access in a user account or with the local provider) |
+| `preview_project` | Render a template (`name`, `name@version`, or `name@sha256:…` with the digest from `list_templates`) for a `provider` (default: the first) and, for a local or client one, a `directory`; returns repo settings, the destination, warnings, files, key files, `archive_digest` (client provider) and a `preview_id`. Writes nothing |
+| `create_project` | Create the repo from a `preview_id` and register it; `warnings` lists anything not applied (team access in a user account or with the local provider). A client provider instead returns `download_url` (single use), `archive_digest`, `command` (run it on the caller's machine: download, check, unpack, commit) and `expires_at` |
 | `list_projects` | Filter the catalog by owner, template, template version or name |
 | `get_project` | One project, with the template version and inputs it came from |
 | `get_context_for` | Map a repo URL, git remote (https, ssh or `git@host:owner/repo`), `owner/repo` or name to its project and owner |
@@ -95,8 +95,12 @@ feanor version
 | `--allow-unsigned` | `false` | serve template packages without checking signatures; with `--template-ref` or `--watch-packages`, exactly one of this and `--trust-policy` is required |
 | `--template-resolve-interval` | `5m` | how often template package tags (`--template-ref` or `Package` refs) are re-resolved to digests |
 | `--allow` | | template allow-list, comma-separated or repeated |
-| `--provider` | `local` | where projects can be created, as `[name=]kind[,key=value...]`; repeat for several, the first is the default. `local`: a git repository with one commit under `--out` or a directory the caller picks under a `--local-root` (plain files, with a warning, if git isn't installed or fails). `github`: settings `org`, `api` and `token-env` (the variable holding its token; default `GITHUB_TOKEN`), defaulting to `--github-org` and `--github-api`. E.g. `--provider local --provider work=github,org=acme` |
+| `--provider` | `local` | where projects can be created, as `[name=]kind[,key=value...]`; repeat for several, the first is the default. `local`: a git repository with one commit under `--out` or a directory the caller picks under a `--local-root` (plain files, with a warning, if git isn't installed or fails). `github`: settings `org`, `api` and `token-env` (the variable holding its token; default `GITHUB_TOKEN`), defaulting to `--github-org` and `--github-api`. `client`: the project goes to the caller's own machine through a single-use link and a command they run (needs `--transport http` and `--public-url`). E.g. `--provider local --provider work=github,org=acme` |
 | `--out` | `./out` | default directory for `local` providers (projects go to `<out>/<name>`); always allowed |
+| `--public-url` | | the address callers reach this server at, e.g. `https://feanor.corp.example`; client providers' links are `<public-url>/deliveries/<handle>`. Must be https |
+| `--insecure-public-url` | | allow a plain http `--public-url` (local setups and tests) |
+| `--delivery-ttl` | `1h` | how long a client provider's download link stays valid |
+| `--max-deliveries` | `1000` | how many download links may exist before they expire (used ones count until they expire), across all callers; over it, `create_project` refuses. Only with a client provider |
 | `--allow-local-on-network` | | allow `local` providers while `--transport http` listens beyond loopback. Refused otherwise: a local provider writes callers' projects to this machine's disk, which is wrong for a shared server. For a server only you reach, e.g. a container whose port is published to localhost |
 | `--local-root` | | a further directory callers may ask a `local` provider to create projects under (repeatable; needs a `local` provider); nothing outside these and `--out` is written |
 | `--github-org` | | org for `github`; empty uses the token's user |

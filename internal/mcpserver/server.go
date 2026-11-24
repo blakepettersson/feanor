@@ -30,8 +30,10 @@ To create a project:
 1. Call list_templates and pick one with the user.
 2. Call preview_project with the template and inputs. If it reports invalid inputs, fix all of them and preview again.
    If more than one provider is configured (list_providers), ask the user where the project should go unless they said; for a local provider they may also name a directory.
+   A client provider puts the project on the user's own machine: pass directory, an absolute path there (your working directory unless the user names another).
 3. Show the user the repo name, where it will be created (destination), any warnings, the file list and key files from the preview, and ask them to confirm.
 4. Only after the user confirms, call create_project with the preview_id.
+5. If create_project returns a command (client provider), run it on the user's machine as given: it downloads the project, checks its archive_digest, unpacks it and makes the git repository. The link works once and expires at expires_at.
 
 An input's "example" only illustrates a value. Never send an example as an input unless the user chose that value.
 
@@ -146,7 +148,7 @@ type previewIn struct {
 	Template  string         `json:"template" jsonschema:"template name from list_templates, optionally pinned as name@version or name@digest (the digest from list_templates)"`
 	Inputs    map[string]any `json:"inputs,omitempty" jsonschema:"values for the template's inputs, keyed by input name"`
 	Provider  string         `json:"provider,omitempty" jsonschema:"where to create the project: a name from list_providers; empty means the default"`
-	Directory string         `json:"directory,omitempty" jsonschema:"for a local provider only: the directory to create the project in, as <directory>/<repo name>; an absolute path or ~/..., inside the directories the provider allows (list_providers)"`
+	Directory string         `json:"directory,omitempty" jsonschema:"where the project goes, as <directory>/<repo name>, an absolute path or ~/...: for a local provider, inside the directories it allows (list_providers); for a client provider (required), on the user's own machine"`
 }
 
 func (h *handlers) previewProject(ctx context.Context, req *mcp.CallToolRequest, in previewIn) (*mcp.CallToolResult, scaffold.Preview, error) {
@@ -164,16 +166,34 @@ type createIn struct {
 }
 
 type createOut struct {
+	// Project is the catalog entry; empty for a client provider, which
+	// creates nothing itself.
 	Project projectDTO `json:"project"`
 	// Warnings are parts of the template that weren't applied; empty if none.
 	Warnings []string `json:"warnings"`
 	Next     string   `json:"next"`
+	// A client provider's download: a single-use link, the digest the
+	// archive must match, and the command that fetches and unpacks it.
+	DownloadURL   string `json:"download_url,omitempty"`
+	ArchiveDigest string `json:"archive_digest,omitempty"`
+	Command       string `json:"command,omitempty"`
+	ExpiresAt     string `json:"expires_at,omitempty"`
 }
 
 func (h *handlers) createProject(ctx context.Context, req *mcp.CallToolRequest, in createIn) (*mcp.CallToolResult, createOut, error) {
 	created, err := h.d.Scaffold.Create(ctx, h.who(req), in.PreviewID)
 	if err != nil {
 		return nil, createOut{}, err
+	}
+	if d := created.Download; d != nil {
+		next := "Run command on the user's machine, as given: it downloads the project once, checks it against archive_digest, unpacks it into the directory from the preview and commits it with the user's git identity. Then tell the user where it is."
+		if len(created.Warnings) > 0 {
+			next += " Tell the user about the warnings: part of the template wasn't applied."
+		}
+		return nil, createOut{
+			Warnings: created.Warnings, Next: next,
+			DownloadURL: d.URL, ArchiveDigest: d.Digest, Command: d.Command, ExpiresAt: d.ExpiresAt.UTC().Format(time.RFC3339),
+		}, nil
 	}
 	next := "Share the repository URL with the user. The project is now in the catalog."
 	if len(created.Warnings) > 0 {

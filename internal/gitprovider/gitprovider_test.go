@@ -555,7 +555,7 @@ func TestLocalDirectory(t *testing.T) {
 		{"a name too long", filepath.Join(extra, strings.Repeat("x", 300)), "", nil, nil, true},
 	}, extraCases...) {
 		t.Run(tc.name, func(t *testing.T) {
-			dest, planErr := l.Plan(t.Context(), templates.RepoSpec{Name: "demo"}, Options{Directory: tc.directory})
+			dest, planErr := l.Plan(t.Context(), templates.RepoSpec{Name: "demo"}, nil, Options{Directory: tc.directory})
 			repo, err := l.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles, Options{Directory: tc.directory})
 			if tc.want == "" {
 				if planErr == nil {
@@ -588,7 +588,7 @@ func TestLocalDirectory(t *testing.T) {
 				t.Error(err)
 			}
 			// Planning again sees it exists, before anything is attempted.
-			if _, err := l.Plan(t.Context(), templates.RepoSpec{Name: "demo"}, Options{Directory: tc.directory}); !errors.Is(err, ErrRepoExists) {
+			if _, err := l.Plan(t.Context(), templates.RepoSpec{Name: "demo"}, nil, Options{Directory: tc.directory}); !errors.Is(err, ErrRepoExists) {
 				t.Errorf("plan over an existing project: %v", err)
 			}
 		})
@@ -598,18 +598,18 @@ func TestLocalDirectory(t *testing.T) {
 func TestPlanWarningsAndDescribe(t *testing.T) {
 	teams := templates.RepoSpec{Name: "demo", Teams: []templates.TeamAccess{{Name: "payments", Permission: "maintain"}}}
 	local := Local{Root: t.TempDir()}
-	if d, err := local.Plan(t.Context(), teams, Options{}); err != nil || len(d.Warnings) != 1 || !strings.Contains(d.Warnings[0], "payments:maintain") {
+	if d, err := local.Plan(t.Context(), teams, nil, Options{}); err != nil || len(d.Warnings) != 1 || !strings.Contains(d.Warnings[0], "payments:maintain") {
 		t.Errorf("local plan = %+v, %v", d, err)
 	}
 	org := GitHub{Org: "acme"}
-	if d, err := org.Plan(t.Context(), teams, Options{}); err != nil || d.Location != "acme/demo" || len(d.Warnings) != 0 {
+	if d, err := org.Plan(t.Context(), teams, nil, Options{}); err != nil || d.Location != "acme/demo" || len(d.Warnings) != 0 {
 		t.Errorf("org plan = %+v, %v", d, err)
 	}
 	user := GitHub{}
-	if d, err := user.Plan(t.Context(), teams, Options{}); err != nil || len(d.Warnings) != 1 || !strings.Contains(d.Warnings[0], "user account") {
+	if d, err := user.Plan(t.Context(), teams, nil, Options{}); err != nil || len(d.Warnings) != 1 || !strings.Contains(d.Warnings[0], "user account") {
 		t.Errorf("user-account plan = %+v, %v", d, err)
 	}
-	if _, err := org.Plan(t.Context(), teams, Options{Directory: "/tmp/x"}); err == nil || !strings.Contains(err.Error(), "local provider") {
+	if _, err := org.Plan(t.Context(), teams, nil, Options{Directory: "/tmp/x"}); err == nil || !strings.Contains(err.Error(), "local or client provider") {
 		t.Errorf("GitHub with a directory: %v", err)
 	}
 	if d := org.Describe(); d.Kind != "github" || !strings.Contains(d.Where, "acme") {

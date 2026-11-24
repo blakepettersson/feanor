@@ -37,13 +37,33 @@ type Repository struct {
 	// Warnings are parts of the spec that weren't applied, for the agent
 	// to pass on (teams for a repository in a user account, say).
 	Warnings []string `json:"warnings,omitempty"`
+	// Download is set by a provider that creates nothing itself but hands
+	// the project to the caller to unpack on their own machine; FullName
+	// and URL are then empty, and nothing is registered.
+	Download *Download `json:"download,omitempty"`
+}
+
+// Download is how the caller fetches a project made by a client provider.
+type Download struct {
+	URL string
+	// Digest is "sha256:<hex>" of the archive, as shown at preview.
+	Digest string
+	// Command fetches, checks and unpacks the archive and makes the git
+	// repository, for the agent to run on the caller's machine.
+	Command   string
+	ExpiresAt time.Time
 }
 
 // Options are the caller's choices for one repository, beyond the template.
 type Options struct {
-	// Directory is where the local provider creates the project, as
-	// Directory/<name>; empty means its default. Other providers refuse it.
+	// Directory is where the project goes, as Directory/<name>: on this
+	// machine for a local provider (empty means its default), on the
+	// caller's for a client provider (required). Other providers refuse it.
 	Directory string
+	// Preview is the preview ID the create came from, for a provider that
+	// renders again later (a client provider streams the archive at
+	// download).
+	Preview string
 }
 
 // Destination is where a repository would be created, and what of its spec
@@ -51,13 +71,16 @@ type Options struct {
 type Destination struct {
 	Location string   `json:"location"` // a path, or owner/name
 	Warnings []string `json:"warnings"`
+	// ArchiveDigest is the digest of the archive a client provider will
+	// serve; empty for others.
+	ArchiveDigest string `json:"archive_digest,omitempty"`
 }
 
 // Provider creates a repository and pushes the initial commit.
 type Provider interface {
 	// Plan checks where spec would be created and what wouldn't be applied,
 	// without creating anything, so a preview can say so.
-	Plan(ctx context.Context, spec templates.RepoSpec, opts Options) (Destination, error)
+	Plan(ctx context.Context, spec templates.RepoSpec, files []templates.File, opts Options) (Destination, error)
 	CreateRepository(ctx context.Context, spec templates.RepoSpec, files []templates.File, opts Options) (Repository, error)
 	// Describe is what a caller choosing a provider sees.
 	Describe() Description
@@ -65,7 +88,7 @@ type Provider interface {
 
 // Description describes a provider for list_providers.
 type Description struct {
-	Kind  string // "local" or "github"
+	Kind  string // "local", "github" or "client"
 	Where string // where it creates repositories, in a few words
 }
 
@@ -172,7 +195,7 @@ func localTeamsWarning(spec templates.RepoSpec) []string {
 	return []string{"team access (" + templates.TeamList(spec.Teams) + ") is not applied by the local provider; it only makes a repository on disk"}
 }
 
-func (l Local) Plan(_ context.Context, spec templates.RepoSpec, opts Options) (Destination, error) {
+func (l Local) Plan(_ context.Context, spec templates.RepoSpec, _ []templates.File, opts Options) (Destination, error) {
 	loc, err := l.target(opts.Directory)
 	if err != nil {
 		return Destination{}, err
