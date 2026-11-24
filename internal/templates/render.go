@@ -155,7 +155,7 @@ func renderResolved(t *Template, resolved map[string]any, funcs template.FuncMap
 			return nil
 		}
 		// Writing into .git would plant hooks or config in the new repo.
-		if slices.Contains(strings.Split(clean, "/"), ".git") {
+		if slices.ContainsFunc(strings.Split(clean, "/"), isGitDir) {
 			r.fail(fmt.Errorf("%s: path %q is inside .git", rel, clean))
 			return nil
 		}
@@ -338,4 +338,12 @@ func Check(t *Template, funcs template.FuncMap) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// isGitDir reports whether a path element names .git on some filesystem:
+// macOS and Windows ignore case, and Windows drops trailing dots and spaces,
+// so .GIT and ".git." are .git there and a file under them lands in the
+// repository's own .git.
+func isGitDir(elem string) bool {
+	return strings.EqualFold(strings.TrimRight(elem, ". "), ".git")
 }

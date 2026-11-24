@@ -162,7 +162,7 @@ conditions:
 - **Every other file is copied byte for byte.** GitHub Actions workflows with `${{ github.sha }}` need no escaping, as long as the file doesn't end in `.tmpl`.
 - **Paths can be templated:** `src/{{ .name }}/__init__.py`. A path that renders empty is skipped, which is another way to make a file optional.
 - **The executable bit is kept.** `chmod +x files/scripts/setup.sh` and the generated file is executable too.
-- **Not allowed:** symlinks, paths that escape the project (`../`), paths inside `.git`, and `.feanor/answers.json` (Feanor writes that one).
+- **Not allowed:** symlinks, paths that escape the project (`../`), paths inside `.git` (in any case, and with trailing dots or spaces, which name `.git` on macOS and Windows), and `.feanor/answers.json` (Feanor writes that one).
 
 ## The template language
 
