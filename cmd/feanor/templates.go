@@ -195,7 +195,7 @@ and files. With --out, also write the project to <out>/<repo name>, the way
 			}
 
 			if outDir != "" {
-				repo, err := gitprovider.Local{Root: outDir}.CreateRepository(cmd.Context(), r.Repo, r.Files)
+				repo, err := gitprovider.Local{Root: outDir}.CreateRepository(cmd.Context(), r.Repo, r.Files, gitprovider.Options{})
 				if err != nil && repo.URL != "" {
 					return fmt.Errorf("%s was only partly written; delete it before retrying: %w", repo.URL, err)
 				}

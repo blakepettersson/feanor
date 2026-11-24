@@ -2,6 +2,8 @@ package scaffold
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -73,10 +75,11 @@ func newService(t *testing.T) (*Service, *mapSource, *catalog.MemoryStore, strin
 	store := catalog.NewMemoryStore()
 	out := t.TempDir()
 	return &Service{
-		Templates: src,
-		Catalog:   store,
-		Provider:  gitprovider.Local{Root: out},
-		Now:       func() time.Time { return time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC) },
+		Templates:       src,
+		Catalog:         store,
+		Providers:       map[string]gitprovider.Provider{"local": gitprovider.Local{Root: out}},
+		DefaultProvider: "local",
+		Now:             func() time.Time { return time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC) },
 	}, src, store, out
 }
 
@@ -86,7 +89,7 @@ func TestPreviewThenCreate(t *testing.T) {
 	ctx := context.Background()
 	svc, _, store, out := newService(t)
 
-	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "billing", "owner": "team-pay"})
+	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "billing", "owner": "team-pay"}, PreviewOptions{})
 	if err != nil {
 		t.Fatalf("Preview: %v", err)
 	}
@@ -119,7 +122,7 @@ func TestPreviewThenCreate(t *testing.T) {
 	}
 
 	// A second create with the same name is refused at preview time.
-	if _, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "billing", "owner": "x"}); !errors.Is(err, ErrNameTaken) {
+	if _, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "billing", "owner": "x"}, PreviewOptions{}); !errors.Is(err, ErrNameTaken) {
 		t.Errorf("want ErrNameTaken, got %v", err)
 	}
 }
@@ -127,7 +130,7 @@ func TestPreviewThenCreate(t *testing.T) {
 func TestCreateRefusesChangedTemplate(t *testing.T) {
 	ctx := context.Background()
 	svc, src, _, _ := newService(t)
-	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"})
+	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"}, PreviewOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +153,7 @@ func TestCreateRefusesForgedDigest(t *testing.T) {
 		{"1.0.0", ErrBadPreview},
 		{"sha256:" + strings.Repeat("0", 64), ErrTemplateChanged},
 	} {
-		id, err := encodePreview(previewToken{V: 1, Template: "svc", Version: "1.0.0", Digest: tc.digest, Inputs: map[string]any{"name": "forged", "owner": "o"}})
+		id, err := encodePreview(previewToken{V: previewVersion, Provider: "local", Template: "svc", Version: "1.0.0", Digest: tc.digest, Inputs: map[string]any{"name": "forged", "owner": "o"}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -168,7 +171,7 @@ func TestCreateRefusesForgedDigest(t *testing.T) {
 func TestCreateUsesPreviewedBuild(t *testing.T) {
 	ctx := context.Background()
 	svc, src, _, out := newService(t)
-	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"})
+	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"}, PreviewOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +191,7 @@ func TestCreateUsesPreviewedBuild(t *testing.T) {
 		t.Errorf("README = %q, %v; want the previewed build", b, err)
 	}
 	// A fresh preview picks up the new build.
-	if pv2, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "b", "owner": "o"}); err != nil || pv2.Digest == pv.Digest {
+	if pv2, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "b", "owner": "o"}, PreviewOptions{}); err != nil || pv2.Digest == pv.Digest {
 		t.Errorf("second preview digest %v, %v; want the new build", pv2, err)
 	}
 }
@@ -208,7 +211,7 @@ func TestCreateRefusesLooselyResolvedDigest(t *testing.T) {
 	ctx := context.Background()
 	svc, src, _, out := newService(t)
 	svc.Templates = looseSource{src}
-	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"})
+	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"}, PreviewOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +230,7 @@ func TestCreateRefusesLooselyResolvedDigest(t *testing.T) {
 func TestAllowList(t *testing.T) {
 	svc, _, _, _ := newService(t)
 	svc.Allowed = []string{"other"}
-	if _, err := svc.Preview(context.Background(), who, "svc", nil); !errors.Is(err, ErrNotAllowed) {
+	if _, err := svc.Preview(context.Background(), who, "svc", nil, PreviewOptions{}); !errors.Is(err, ErrNotAllowed) {
 		t.Fatalf("want ErrNotAllowed, got %v", err)
 	}
 	list, _ := svc.ListTemplates(context.Background())
@@ -261,7 +264,7 @@ func TestCreateAuditRecordsThePackage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, src, store, _ := newService(t)
 			src.origin = tc.origin
-			pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"})
+			pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"}, PreviewOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -279,5 +282,155 @@ func TestCreateAuditRecordsThePackage(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// fakeProvider records where it was asked to create, and plans a fixed
+// destination with one warning.
+type fakeProvider struct {
+	kind    string
+	created []gitprovider.Options
+	fail    error // returned by CreateRepository when set
+}
+
+func (f *fakeProvider) Plan(_ context.Context, spec templates.RepoSpec, opts gitprovider.Options) (gitprovider.Destination, error) {
+	return gitprovider.Destination{Location: f.kind + ":" + opts.Directory + "/" + spec.Name, Warnings: []string{f.kind + " warning"}}, nil
+}
+
+func (f *fakeProvider) CreateRepository(_ context.Context, spec templates.RepoSpec, _ []templates.File, opts gitprovider.Options) (gitprovider.Repository, error) {
+	f.created = append(f.created, opts)
+	if f.fail != nil {
+		return gitprovider.Repository{}, f.fail
+	}
+	return gitprovider.Repository{FullName: spec.Name, URL: f.kind + "://" + spec.Name}, nil
+}
+
+func (f *fakeProvider) Describe() gitprovider.Description {
+	return gitprovider.Description{Kind: f.kind, Where: f.kind + " place"}
+}
+
+// failPut is a catalog whose PutProject always fails.
+type failPut struct{ catalog.Store }
+
+func (failPut) PutProject(context.Context, catalog.Project) error { return errors.New("catalog down") }
+
+func TestProviders(t *testing.T) {
+	ctx := context.Background()
+	svc, _, store, _ := newService(t)
+	local, gh := &fakeProvider{kind: "local"}, &fakeProvider{kind: "github"}
+	svc.Providers = map[string]gitprovider.Provider{"disk": local, "work": gh}
+	svc.DefaultProvider = "work"
+	in := func(name string) map[string]any { return map[string]any{"name": name, "owner": "o"} }
+
+	// The default first, then by name.
+	if got := svc.ListProviders(); len(got) != 2 || got[0].Name != "work" || !got[0].Default || got[1].Name != "disk" || got[1].Where != "local place" {
+		t.Errorf("ListProviders = %+v", got)
+	}
+
+	// Chosen at preview, shown there, and used by create with the directory.
+	pv, err := svc.Preview(ctx, who, "svc", in("chosen"), PreviewOptions{Provider: "disk", Directory: "/code"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pv.Provider != "disk" || pv.Destination != "local:/code/chosen" || len(pv.Warnings) != 1 || pv.Warnings[0] != "local warning" {
+		t.Errorf("preview = provider %q, destination %q, warnings %v", pv.Provider, pv.Destination, pv.Warnings)
+	}
+	if _, err := svc.Create(ctx, who, pv.PreviewID); err != nil {
+		t.Fatal(err)
+	}
+	if len(local.created) != 1 || local.created[0].Directory != "/code" || len(gh.created) != 0 {
+		t.Errorf("created on disk %v, work %v; want one on disk in /code", local.created, gh.created)
+	}
+	if a := store.Audit(); a[len(a)-1].Details["provider"] != "disk" {
+		t.Errorf("audit = %+v", a[len(a)-1])
+	}
+
+	// No provider named: the default.
+	pv, err = svc.Preview(ctx, who, "svc", in("defaulted"), PreviewOptions{})
+	if err != nil || pv.Provider != "work" {
+		t.Fatalf("default preview: %v, %v", pv, err)
+	}
+	if _, err := svc.Create(ctx, who, pv.PreviewID); err != nil || len(gh.created) != 1 {
+		t.Errorf("default create: %v, %v", gh.created, err)
+	}
+
+	// A failed create is audited with the provider it went to.
+	pv, err = svc.Preview(ctx, who, "svc", in("broken"), PreviewOptions{Provider: "disk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	local.fail = errors.New("disk full")
+	if _, err := svc.Create(ctx, who, pv.PreviewID); err == nil {
+		t.Fatal("want the provider's error")
+	}
+	local.fail = nil
+	if a := store.Audit(); a[len(a)-1].Action != "project.create_failed" || a[len(a)-1].Details["provider"] != "disk" {
+		t.Errorf("failed-create audit = %+v", a[len(a)-1])
+	}
+
+	// So is one whose repository was made but couldn't be registered.
+	pv, err = svc.Preview(ctx, who, "svc", in("unregistered"), PreviewOptions{Provider: "disk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Catalog = failPut{store}
+	if _, err := svc.Create(ctx, who, pv.PreviewID); err == nil {
+		t.Fatal("want the catalog's error")
+	}
+	svc.Catalog = store
+	if a := store.Audit(); a[len(a)-1].Action != "project.register_failed" || a[len(a)-1].Details["provider"] != "disk" || a[len(a)-1].Details["template"] != pv.Template+"@"+pv.Version {
+		t.Errorf("failed-register audit = %+v", a[len(a)-1])
+	}
+
+	// An unknown provider names the configured ones.
+	if _, err := svc.Preview(ctx, who, "svc", in("x"), PreviewOptions{Provider: "nope"}); !errors.Is(err, ErrUnknownProvider) || !strings.Contains(err.Error(), "disk, work") {
+		t.Errorf("unknown provider: %v", err)
+	}
+
+	// A provider removed between preview and create: refused, not redirected.
+	pv, err = svc.Preview(ctx, who, "svc", in("orphan"), PreviewOptions{Provider: "disk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(svc.Providers, "disk")
+	if _, err := svc.Create(ctx, who, pv.PreviewID); !errors.Is(err, ErrUnknownProvider) || !strings.Contains(err.Error(), "preview again") {
+		t.Errorf("create after the provider went: %v", err)
+	}
+	if len(gh.created) != 1 {
+		t.Errorf("redirected to the default: %v", gh.created)
+	}
+
+	// Caller-controlled sizes are bounded.
+	if _, err := svc.Preview(ctx, who, "svc", in("x"), PreviewOptions{Directory: "/" + strings.Repeat("a", maxDirectory)}); err == nil {
+		t.Error("an oversized directory was accepted")
+	}
+	// ... including in a preview ID the caller made itself, which Preview never saw.
+	tok, err := decodePreview(pv.PreviewID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok.Directory = "/" + strings.Repeat("b", maxDirectory)
+	forged, err := encodePreview(tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Providers["disk"] = gitprovider.Local{Root: t.TempDir()}
+	if _, err := svc.Create(ctx, who, forged); !errors.Is(err, ErrBadPreview) {
+		t.Errorf("forged oversized directory: %v", err)
+	}
+}
+
+// Preview IDs from before providers could be chosen are refused: a replica
+// reading one can't know where it was meant to go.
+func TestOldPreviewIDsAreRefused(t *testing.T) {
+	svc, _, _, _ := newService(t)
+	old, err := json.Marshal(map[string]any{"v": 1, "t": "svc", "ver": "1.0.0", "d": "sha256:" + strings.Repeat("0", 64), "i": map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"pv1_" + base64.RawURLEncoding.EncodeToString(old), "pv2_" + base64.RawURLEncoding.EncodeToString(old)} {
+		if _, err := svc.Create(context.Background(), who, id); !errors.Is(err, ErrBadPreview) {
+			t.Errorf("%.8s…: want ErrBadPreview, got %v", id, err)
+		}
 	}
 }

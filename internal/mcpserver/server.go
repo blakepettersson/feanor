@@ -29,7 +29,8 @@ const instructions = `Feanor creates new projects from standard templates and li
 To create a project:
 1. Call list_templates and pick one with the user.
 2. Call preview_project with the template and inputs. If it reports invalid inputs, fix all of them and preview again.
-3. Show the user the repo name, file list and key files from the preview, and ask them to confirm.
+   If more than one provider is configured (list_providers), ask the user where the project should go unless they said; for a local provider they may also name a directory.
+3. Show the user the repo name, where it will be created (destination), any warnings, the file list and key files from the preview, and ask them to confirm.
 4. Only after the user confirms, call create_project with the preview_id.
 
 An input's "example" only illustrates a value. Never send an example as an input unless the user chose that value.
@@ -51,6 +52,13 @@ func New(d Deps) *mcp.Server {
 		Description: "List the standard templates a new project can be created from, with their inputs.",
 		Annotations: readOnly,
 	}, h.listTemplates)
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "list_providers",
+		Title:       "List providers",
+		Description: "List where projects can be created (for example GitHub, or this machine), with the default first. Pass a provider's name to preview_project to choose it.",
+		Annotations: readOnly,
+	}, h.listProviders)
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:  "preview_project",
@@ -122,15 +130,27 @@ func (h *handlers) listTemplates(ctx context.Context, _ *mcp.CallToolRequest, _ 
 	return nil, listTemplatesOut{Templates: ts}, nil
 }
 
+// --- list_providers ---
+
+type listProvidersOut struct {
+	Providers []scaffold.ProviderInfo `json:"providers"`
+}
+
+func (h *handlers) listProviders(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, listProvidersOut, error) {
+	return nil, listProvidersOut{Providers: h.d.Scaffold.ListProviders()}, nil
+}
+
 // --- preview_project ---
 
 type previewIn struct {
-	Template string         `json:"template" jsonschema:"template name from list_templates, optionally pinned as name@version or name@digest (the digest from list_templates)"`
-	Inputs   map[string]any `json:"inputs,omitempty" jsonschema:"values for the template's inputs, keyed by input name"`
+	Template  string         `json:"template" jsonschema:"template name from list_templates, optionally pinned as name@version or name@digest (the digest from list_templates)"`
+	Inputs    map[string]any `json:"inputs,omitempty" jsonschema:"values for the template's inputs, keyed by input name"`
+	Provider  string         `json:"provider,omitempty" jsonschema:"where to create the project: a name from list_providers; empty means the default"`
+	Directory string         `json:"directory,omitempty" jsonschema:"for a local provider only: the directory to create the project in, as <directory>/<repo name>; an absolute path or ~/..., inside the directories the provider allows (list_providers)"`
 }
 
 func (h *handlers) previewProject(ctx context.Context, req *mcp.CallToolRequest, in previewIn) (*mcp.CallToolResult, scaffold.Preview, error) {
-	p, err := h.d.Scaffold.Preview(ctx, h.who(req), in.Template, in.Inputs)
+	p, err := h.d.Scaffold.Preview(ctx, h.who(req), in.Template, in.Inputs, scaffold.PreviewOptions{Provider: in.Provider, Directory: in.Directory})
 	if err != nil {
 		return nil, scaffold.Preview{}, err
 	}

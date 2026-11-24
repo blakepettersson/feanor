@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/blakepettersson/feanor/internal/templates"
@@ -20,6 +21,10 @@ import (
 
 // ErrRepoExists is returned when the target repository already exists.
 var ErrRepoExists = errors.New("repository already exists")
+
+// ErrDirectoryNotAllowed is returned when a caller asks the local provider
+// for a directory outside the roots it may write to.
+var ErrDirectoryNotAllowed = errors.New("directory not allowed")
 
 // ErrTeamNotFound is returned, before anything is created, when a team the
 // template gives access to doesn't exist.
@@ -34,15 +39,45 @@ type Repository struct {
 	Warnings []string `json:"warnings,omitempty"`
 }
 
-// Provider creates a repository and pushes the initial commit.
-type Provider interface {
-	CreateRepository(ctx context.Context, spec templates.RepoSpec, files []templates.File) (Repository, error)
+// Options are the caller's choices for one repository, beyond the template.
+type Options struct {
+	// Directory is where the local provider creates the project, as
+	// Directory/<name>; empty means its default. Other providers refuse it.
+	Directory string
 }
 
-// Local writes projects into Root/<name>. It is the default for local
+// Destination is where a repository would be created, and what of its spec
+// wouldn't be applied there, as known before creating anything.
+type Destination struct {
+	Location string   `json:"location"` // a path, or owner/name
+	Warnings []string `json:"warnings"`
+}
+
+// Provider creates a repository and pushes the initial commit.
+type Provider interface {
+	// Plan checks where spec would be created and what wouldn't be applied,
+	// without creating anything, so a preview can say so.
+	Plan(ctx context.Context, spec templates.RepoSpec, opts Options) (Destination, error)
+	CreateRepository(ctx context.Context, spec templates.RepoSpec, files []templates.File, opts Options) (Repository, error)
+	// Describe is what a caller choosing a provider sees.
+	Describe() Description
+}
+
+// Description describes a provider for list_providers.
+type Description struct {
+	Kind  string // "local" or "github"
+	Where string // where it creates repositories, in a few words
+}
+
+// Local writes projects into Root/<name>, or into a directory the caller
+// chooses under Root or one of Roots. It is the default for local
 // development: no tokens, nothing leaves the machine.
 type Local struct {
 	Root string
+	// Roots are further directories a caller may choose to create projects
+	// under (Options.Directory); Root is always allowed. Nothing outside
+	// them is written, so the unauthenticated endpoint can't write anywhere.
+	Roots []string
 	// Git is the git binary that makes the project a repository; empty
 	// means "git" on PATH. Without git, only the files are written.
 	Git string
@@ -63,22 +98,152 @@ const maxGitOutput = 1024
 // without storing it.
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
-func (l Local) CreateRepository(ctx context.Context, spec templates.RepoSpec, files []templates.File) (Repository, error) {
-	if err := os.MkdirAll(l.Root, 0o755); err != nil { //nolint:gosec // the output folder holds source checkouts, readable like any clone
-		return Repository{}, err
+// location is where a project goes: the allowed root it's under, and its
+// parent directory relative to that root.
+type location struct {
+	root, parent string
+}
+
+// target resolves a caller's directory to a location. A directory is
+// absolute, or starts with ~/ for the home directory of the user feanor runs as.
+func (l Local) target(directory string) (location, error) {
+	def, err := filepath.Abs(l.Root)
+	if err != nil {
+		return location{}, err
 	}
-	abs, err := filepath.Abs(l.Root)
+	if directory == "" {
+		return location{root: def, parent: "."}, nil
+	}
+	if rest, ok := strings.CutPrefix(directory, "~/"); ok {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return location{}, err
+		}
+		directory = filepath.Join(home, rest)
+	}
+	if !filepath.IsAbs(directory) {
+		return location{}, fmt.Errorf("directory %q must be an absolute path (or start with ~/)", directory)
+	}
+	directory = filepath.Clean(directory)
+	roots := []string{def}
+	for _, r := range l.Roots {
+		abs, err := filepath.Abs(r)
+		if err != nil {
+			return location{}, err
+		}
+		roots = append(roots, abs)
+	}
+	// Lexically inside a root here; os.Root then refuses anything that
+	// leaves it on disk, through .. or a symlink.
+	for _, r := range roots {
+		if rel, err := filepath.Rel(r, directory); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return location{root: r, parent: rel}, nil
+		}
+	}
+	return location{}, fmt.Errorf("%w: %s is outside the directories feanor may write to (%s); start it with --local-root to allow another", ErrDirectoryNotAllowed, directory, strings.Join(roots, ", "))
+}
+
+// Describe gives absolute paths: a caller choosing a directory must send
+// one, and a relative Root means nothing outside the server's process.
+func (l Local) Describe() Description {
+	where := absOrSelf(l.Root)
+	if len(l.Roots) > 0 {
+		roots := make([]string, len(l.Roots))
+		for i, r := range l.Roots {
+			roots[i] = absOrSelf(r)
+		}
+		where += "; or a directory under " + strings.Join(roots, ", ")
+	}
+	return Description{Kind: "local", Where: "git repositories on this machine, under " + where}
+}
+
+func absOrSelf(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return p
+}
+
+// localTeamsWarning says that team access isn't applied, if spec has any.
+func localTeamsWarning(spec templates.RepoSpec) []string {
+	if len(spec.Teams) == 0 {
+		return nil
+	}
+	return []string{"team access (" + templates.TeamList(spec.Teams) + ") is not applied by the local provider; it only makes a repository on disk"}
+}
+
+func (l Local) Plan(_ context.Context, spec templates.RepoSpec, opts Options) (Destination, error) {
+	loc, err := l.target(opts.Directory)
+	if err != nil {
+		return Destination{}, err
+	}
+	dir := filepath.Join(loc.root, loc.parent, spec.Name)
+	// Only a check: Create's Mkdir is what guards against a race. It goes
+	// through os.Root like Create, so a directory that leads out of the root
+	// through a symlink is refused here, before the user confirms.
+	if err := checkFree(loc.root, filepath.Join(loc.parent, spec.Name)); err != nil {
+		return Destination{}, err
+	}
+	warnings := localTeamsWarning(spec)
+	if warnings == nil {
+		warnings = []string{}
+	}
+	return Destination{Location: dir, Warnings: warnings}, nil
+}
+
+// checkFree reports ErrRepoExists if name exists under rootDir, and
+// ErrDirectoryNotAllowed if it can't be reached without leaving rootDir.
+// Directories that don't exist yet are fine: Create makes them.
+func checkFree(rootDir, name string) error {
+	root, err := os.OpenRoot(rootDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	_, err = root.Lstat(name)
+	switch {
+	case err == nil:
+		return fmt.Errorf("%w: %s", ErrRepoExists, filepath.Join(rootDir, name))
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.ENOTDIR) ||
+		errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENAMETOOLONG):
+		// Inside the root but unusable: a file where a directory should be,
+		// no access, a symlink loop or an over-long path. Not
+		// ErrDirectoryNotAllowed, which means outside the roots.
+		return fmt.Errorf("%s can't be created (%w); choose another directory, or fix what is in the way", filepath.Join(rootDir, name), err)
+	}
+	return fmt.Errorf("%w: %s can't be written inside %s (%w)", ErrDirectoryNotAllowed, filepath.Join(rootDir, name), rootDir, err)
+}
+
+func (l Local) CreateRepository(ctx context.Context, spec templates.RepoSpec, files []templates.File, opts Options) (Repository, error) {
+	loc, err := l.target(opts.Directory)
 	if err != nil {
 		return Repository{}, err
 	}
-	// os.Root refuses any path (including through symlinks) that leaves Root.
-	root, err := os.OpenRoot(abs)
+	rootDir, parent := loc.root, loc.parent
+	if err := os.MkdirAll(rootDir, 0o755); err != nil { //nolint:gosec // the output folder holds source checkouts, readable like any clone
+		return Repository{}, err
+	}
+	// os.Root refuses any path (including through symlinks) that leaves the root.
+	top, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return Repository{}, err
+	}
+	defer func() { _ = top.Close() }()
+	if err := top.MkdirAll(parent, 0o755); err != nil {
+		return Repository{}, err
+	}
+	root, err := top.OpenRoot(parent)
 	if err != nil {
 		return Repository{}, err
 	}
 	defer func() { _ = root.Close() }()
 
-	dir := filepath.Join(abs, spec.Name)
+	dir := filepath.Join(rootDir, parent, spec.Name)
 	// Mkdir fails if the directory exists, so check and create can't race.
 	if err := root.Mkdir(spec.Name, 0o755); err != nil {
 		if errors.Is(err, fs.ErrExist) {
@@ -87,10 +252,7 @@ func (l Local) CreateRepository(ctx context.Context, spec templates.RepoSpec, fi
 		return Repository{}, err
 	}
 	// From here on dir exists, so errors return repo to report a half-written project.
-	repo := Repository{FullName: spec.Name, URL: "file://" + filepath.ToSlash(dir)}
-	if len(spec.Teams) > 0 {
-		repo.Warnings = append(repo.Warnings, "team access ("+templates.TeamList(spec.Teams)+") is not applied by the local provider; it only makes a repository on disk")
-	}
+	repo := Repository{FullName: spec.Name, URL: "file://" + filepath.ToSlash(dir), Warnings: localTeamsWarning(spec)}
 	project, err := root.OpenRoot(spec.Name)
 	if err != nil {
 		return repo, err

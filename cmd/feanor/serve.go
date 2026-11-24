@@ -7,10 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,7 +21,6 @@ import (
 
 	"github.com/blakepettersson/feanor/internal/catalog"
 	"github.com/blakepettersson/feanor/internal/catalog/postgres"
-	"github.com/blakepettersson/feanor/internal/gitprovider"
 	"github.com/blakepettersson/feanor/internal/kube"
 	"github.com/blakepettersson/feanor/internal/mcpserver"
 	"github.com/blakepettersson/feanor/internal/principal"
@@ -42,7 +42,8 @@ type serveOptions struct {
 	allowUnsigned   bool
 	resolveInterval time.Duration
 	allowed         []string
-	provider        string
+	providers       []string
+	localRoots      []string
 	outDir          string
 	githubOrg       string
 	githubAPI       string
@@ -63,7 +64,8 @@ written by "docker login" or "oras login". Packages are either verified against
 unverified with --allow-unsigned.
 
 DATABASE_URL selects the Postgres catalog; unset, the catalog is in memory.
-GITHUB_TOKEN is the token for --provider github.`,
+GITHUB_TOKEN is the token for a github provider, unless its token-env names
+another variable.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			o.templatesSet = cmd.Flags().Changed("templates")
@@ -84,8 +86,9 @@ GITHUB_TOKEN is the token for --provider github.`,
 	f.BoolVar(&o.allowUnsigned, "allow-unsigned", false, "serve template packages (--template-ref or --watch-packages) without checking signatures (instead of --trust-policy)")
 	f.DurationVar(&o.resolveInterval, "template-resolve-interval", oci.DefaultResolveInterval, "how often template package tags (--template-ref or Package refs) are re-resolved")
 	f.StringSliceVar(&o.allowed, "allow", nil, "template allow-list, comma-separated or repeated (empty allows all)")
-	f.StringVar(&o.provider, "provider", "local", "local or github")
-	f.StringVar(&o.outDir, "out", "./out", "output directory for --provider local")
+	f.StringArrayVar(&o.providers, "provider", []string{"local"}, "where projects can be created, as [name=]kind[,key=value...]: local, or github (settings org, api, token-env). Repeat for more; the first is the default. E.g. --provider local --provider work=github,org=acme")
+	f.StringVar(&o.outDir, "out", "./out", "default directory for local providers (projects go to <out>/<name>)")
+	f.StringArrayVar(&o.localRoots, "local-root", nil, "a further directory local providers may create projects under, when a caller names one (repeatable); --out is always allowed")
 	f.StringVar(&o.githubOrg, "github-org", "", "GitHub org to create repos in (empty: the token's user)")
 	f.StringVar(&o.githubAPI, "github-api", "https://api.github.com", "GitHub API base URL (set for GitHub Enterprise)")
 	return cmd
@@ -120,20 +123,12 @@ func (o *serveOptions) validate() error {
 	default:
 		return fmt.Errorf("unknown --transport %q: want stdio or http", o.transport)
 	}
-	switch o.provider {
-	case "local":
-	case "github":
-		if os.Getenv("GITHUB_TOKEN") == "" {
-			return errors.New("--provider github needs GITHUB_TOKEN set to a token that can create repositories")
-		}
-		// The token goes in every request, so never over plain HTTP to a remote host.
-		u, err := url.Parse(o.githubAPI)
-		secure := err == nil && (u.Scheme == "https" || (u.Scheme == "http" && isLoopback(u.Hostname())))
-		if !secure || u.Host == "" {
-			return fmt.Errorf("--github-api %q must be an https URL (http only for localhost)", o.githubAPI)
-		}
-	default:
-		return fmt.Errorf("unknown --provider %q: want local or github", o.provider)
+	specs, err := o.providerSpecs()
+	if err != nil {
+		return err
+	}
+	if len(o.localRoots) > 0 && !slices.ContainsFunc(specs, func(p providerSpec) bool { return p.kind == "local" }) {
+		return errors.New("--local-root needs a local provider (--provider local)")
 	}
 	// pflag's CSV parsing keeps spaces and empty entries ("a, b", "a,"), and a
 	// list holding only "" would refuse every template.
@@ -174,13 +169,14 @@ func (o *serveOptions) run(ctx context.Context) (err error) {
 		log.Warn("catalog: in-memory (set DATABASE_URL to persist)")
 	}
 
-	var gp gitprovider.Provider
-	if o.provider == "github" {
-		gp = gitprovider.GitHub{BaseURL: o.githubAPI, Token: os.Getenv("GITHUB_TOKEN"), Org: o.githubOrg}
-		log.Info("provider: github", "org", o.githubOrg)
-	} else {
-		gp = gitprovider.Local{Root: o.outDir}
-		log.Info("provider: local", "out", o.outDir)
+	specs, err := o.providerSpecs()
+	if err != nil {
+		return err
+	}
+	providers, defaultProvider := o.buildProviders(specs)
+	for _, name := range slices.Sorted(maps.Keys(providers)) {
+		d := providers[name].Describe()
+		log.Info("provider", "name", name, "kind", d.Kind, "where", d.Where, "default", name == defaultProvider)
 	}
 
 	var src templates.Source = templates.DirSource{Root: o.templatesDir}
@@ -241,9 +237,10 @@ func (o *serveOptions) run(ctx context.Context) (err error) {
 	}
 
 	svc := &scaffold.Service{
-		Templates: src,
-		Catalog:   store,
-		Provider:  gp,
+		Templates:       src,
+		Catalog:         store,
+		Providers:       providers,
+		DefaultProvider: defaultProvider,
 		// Hermetic: no time, randomness or env lookups, so renders are
 		// reproducible and templates cannot read the server's environment.
 		Funcs:   sprig.HermeticTxtFuncMap(),

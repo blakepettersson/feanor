@@ -6,9 +6,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/blakepettersson/feanor/internal/gitprovider"
 )
 
 // These cases never reach a running server: they stop at flag parsing or
@@ -21,7 +24,7 @@ func TestCLI(t *testing.T) {
 	}{
 		{args: []string{"version"}, wantOut: "dev\n"},
 		{args: []string{"serve", "--transport", "bogus"}, wantErr: `unknown --transport "bogus": want stdio or http`},
-		{args: []string{"serve", "--provider", "nope"}, wantErr: `unknown --provider "nope": want local or github`},
+		{args: []string{"serve", "--provider", "nope"}, wantErr: `unknown kind "nope", want local or github`},
 		{args: []string{"serve", "-transport", "http"}, wantErr: "(did you mean --transport?)"},
 		{args: []string{"serve", "extra"}, wantErr: `unknown command "extra"`},
 		{args: []string{"serv"}, wantErr: `unknown command "serv" (did you mean "serve"?)`},
@@ -82,7 +85,7 @@ func TestAllowListIsCleaned(t *testing.T) {
 		{[]string{"a", ""}, []string{"a"}},
 		{[]string{""}, []string{}},
 	} {
-		o := serveOptions{transport: "stdio", provider: "local", allowed: tc.in}
+		o := serveOptions{transport: "stdio", providers: []string{"local"}, allowed: tc.in}
 		if err := o.validate(); err != nil {
 			t.Fatal(err)
 		}
@@ -117,7 +120,7 @@ func TestGitHubAPIMustBeHTTPS(t *testing.T) {
 		{"ftp://api.github.com", false},
 		{"api.github.com", false},
 	} {
-		o := serveOptions{transport: "http", provider: "github", githubAPI: tc.api}
+		o := serveOptions{transport: "http", providers: []string{"github"}, githubAPI: tc.api}
 		if err := o.validate(); (err == nil) != tc.ok {
 			t.Errorf("%s: err = %v, want ok=%v", tc.api, err, tc.ok)
 		}
@@ -262,7 +265,7 @@ func TestTemplateSourceFlags(t *testing.T) {
 		{"refs and watch", serveOptions{templateRefs: ref, watchPackages: true, allowUnsigned: true, resolveInterval: time.Minute}, "choose one template source"},
 		{"interval must be positive", serveOptions{templateRefs: ref, allowUnsigned: true}, "must be positive"},
 	} {
-		tc.o.transport, tc.o.provider = "stdio", "local"
+		tc.o.transport, tc.o.providers = "stdio", []string{"local"}
 		err := tc.o.validate()
 		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
 			t.Errorf("%s: err = %v, want %q", tc.name, err, tc.want)
@@ -307,5 +310,77 @@ func TestWithCause(t *testing.T) {
 				t.Errorf("withCause(%v, %v) = %v, want %v", tc.err, tc.cause, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestProviderSpecs(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "tok")
+	t.Setenv("WORK_TOKEN", "tok2")
+	t.Setenv("EMPTY_TOKEN", "")
+	for _, tc := range []struct {
+		name    string
+		flags   []string
+		org     string // --github-org
+		want    []providerSpec
+		wantErr string
+	}{
+		{"default", []string{"local"}, "", []providerSpec{{name: "local", kind: "local"}}, ""},
+		{"old single github flags still work", []string{"github"}, "acme",
+			[]providerSpec{{name: "github", kind: "github", org: "acme", api: "https://api.github.com", tokenEnv: "GITHUB_TOKEN"}}, ""},
+		{"several, named", []string{"local", "work=github,org=acme-internal,token-env=WORK_TOKEN", "github,org=acme"}, "",
+			[]providerSpec{
+				{name: "local", kind: "local"},
+				{name: "work", kind: "github", org: "acme-internal", api: "https://api.github.com", tokenEnv: "WORK_TOKEN"},
+				{name: "github", kind: "github", org: "acme", api: "https://api.github.com", tokenEnv: "GITHUB_TOKEN"},
+			}, ""},
+		{"unknown kind", []string{"gitlab"}, "", nil, `unknown kind "gitlab"`},
+		{"bad name", []string{"Work=github"}, "", nil, "lowercase letters"},
+		{"duplicate name", []string{"github", "github,org=x"}, "", nil, "used twice"},
+		{"unknown setting", []string{"github,orgs=acme"}, "", nil, `"orgs=acme" isn't a setting`},
+		{"local takes no settings", []string{"local,root=/x"}, "", nil, "takes no settings"},
+		{"missing token", []string{"github,token-env=EMPTY_TOKEN"}, "", nil, "needs EMPTY_TOKEN set"},
+		{"plain http to a remote API", []string{"github,api=http://ghe.example.com"}, "", nil, "must be https"},
+		{"plain http on loopback is fine", []string{"github,api=http://127.0.0.1:9000"}, "",
+			[]providerSpec{{name: "github", kind: "github", api: "http://127.0.0.1:9000", tokenEnv: "GITHUB_TOKEN"}}, ""},
+	} {
+		o := serveOptions{providers: tc.flags, githubOrg: tc.org, githubAPI: "https://api.github.com"}
+		got, err := o.providerSpecs()
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("%s: err = %v, want %q", tc.name, err, tc.wantErr)
+			}
+			continue
+		}
+		if err != nil || !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %+v, %v; want %+v", tc.name, got, err, tc.want)
+		}
+	}
+}
+
+func TestBuildProvidersDefaultIsFirst(t *testing.T) {
+	o := serveOptions{outDir: t.TempDir(), localRoots: []string{"/code"}}
+	got, def := o.buildProviders([]providerSpec{{name: "work", kind: "github", org: "acme"}, {name: "local", kind: "local"}})
+	if def != "work" || len(got) != 2 {
+		t.Errorf("default %q, providers %v", def, got)
+	}
+	if l, ok := got["local"].(gitprovider.Local); !ok || l.Root != o.outDir || !slices.Equal(l.Roots, []string{"/code"}) {
+		t.Errorf("local = %+v", got["local"])
+	}
+}
+
+func TestLocalRootNeedsALocalProvider(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "tok")
+	for _, tc := range []struct {
+		providers []string
+		ok        bool
+	}{
+		{[]string{"github"}, false},
+		{[]string{"github", "local"}, true},
+		{[]string{"laptop=local"}, true},
+	} {
+		o := serveOptions{transport: "stdio", providers: tc.providers, githubAPI: "https://api.github.com", localRoots: []string{"/code"}}
+		if err := o.validate(); (err == nil) != tc.ok {
+			t.Errorf("%v: err = %v, want ok=%v", tc.providers, err, tc.ok)
+		}
 	}
 }

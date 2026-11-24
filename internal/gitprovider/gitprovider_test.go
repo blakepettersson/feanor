@@ -27,7 +27,7 @@ var testFiles = []templates.File{
 func TestLocal(t *testing.T) {
 	root := t.TempDir()
 	l := Local{Root: root}
-	repo, err := l.CreateRepository(context.Background(), templates.RepoSpec{Name: "demo"}, testFiles)
+	repo, err := l.CreateRepository(context.Background(), templates.RepoSpec{Name: "demo"}, testFiles, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +38,7 @@ func TestLocal(t *testing.T) {
 	if err != nil || fi.Mode().Perm()&0o100 == 0 {
 		t.Errorf("executable not preserved: %v %v", fi, err)
 	}
-	if _, err := l.CreateRepository(context.Background(), templates.RepoSpec{Name: "demo"}, testFiles); !errors.Is(err, ErrRepoExists) {
+	if _, err := l.CreateRepository(context.Background(), templates.RepoSpec{Name: "demo"}, testFiles, Options{}); !errors.Is(err, ErrRepoExists) {
 		t.Errorf("want ErrRepoExists, got %v", err)
 	}
 }
@@ -117,7 +117,7 @@ func fakeGitHubWithGrants(t *testing.T) fakeGH {
 func TestGitHubCreate(t *testing.T) {
 	srv, calls, tree := fakeGitHub(t)
 	g := GitHub{BaseURL: srv.URL, Token: "tok", Org: "acme", Client: srv.Client()}
-	repo, err := g.CreateRepository(context.Background(), templates.RepoSpec{Name: "demo", Private: true, Topics: []string{"feanor"}}, testFiles)
+	repo, err := g.CreateRepository(context.Background(), templates.RepoSpec{Name: "demo", Private: true, Topics: []string{"feanor"}}, testFiles, Options{})
 	if err != nil {
 		t.Fatalf("create: %v (calls %v)", err, *calls)
 	}
@@ -137,7 +137,7 @@ func TestGitHubCreate(t *testing.T) {
 func TestGitHubRepoExists(t *testing.T) {
 	srv, _, _ := fakeGitHub(t)
 	g := GitHub{BaseURL: srv.URL, Token: "tok", Org: "acme", Client: srv.Client()}
-	_, err := g.CreateRepository(context.Background(), templates.RepoSpec{Name: "taken"}, testFiles)
+	_, err := g.CreateRepository(context.Background(), templates.RepoSpec{Name: "taken"}, testFiles, Options{})
 	if !errors.Is(err, ErrRepoExists) {
 		t.Fatalf("want ErrRepoExists, got %v", err)
 	}
@@ -156,7 +156,7 @@ func TestGitHub422(t *testing.T) {
 			_, _ = w.Write([]byte(tc.body))
 		}))
 		g := GitHub{BaseURL: srv.URL, Token: "tok", Org: "acme"}
-		_, err := g.CreateRepository(context.Background(), templates.RepoSpec{Name: "svc"}, testFiles)
+		_, err := g.CreateRepository(context.Background(), templates.RepoSpec{Name: "svc"}, testFiles, Options{})
 		srv.Close()
 		if err == nil || errors.Is(err, ErrRepoExists) != tc.wantExists {
 			t.Errorf("body %s: got %v, want ErrRepoExists=%v", tc.body, err, tc.wantExists)
@@ -173,7 +173,7 @@ func TestLocalStaysInsideRoot(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(root, "demo")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := (Local{Root: root}).CreateRepository(ctx, templates.RepoSpec{Name: "demo"}, testFiles); !errors.Is(err, ErrRepoExists) {
+	if _, err := (Local{Root: root}).CreateRepository(ctx, templates.RepoSpec{Name: "demo"}, testFiles, Options{}); !errors.Is(err, ErrRepoExists) {
 		t.Errorf("symlinked project dir: want ErrRepoExists, got %v", err)
 	}
 
@@ -183,7 +183,7 @@ func TestLocalStaysInsideRoot(t *testing.T) {
 		{{Path: "../../escape", Content: []byte("x")}},
 	} {
 		root := t.TempDir()
-		if _, err := (Local{Root: root}).CreateRepository(ctx, templates.RepoSpec{Name: "demo"}, files); err == nil {
+		if _, err := (Local{Root: root}).CreateRepository(ctx, templates.RepoSpec{Name: "demo"}, files, Options{}); err == nil {
 			t.Errorf("%s: want an error", files[0].Path)
 		}
 		if _, err := os.Stat(filepath.Join(root, "escape")); !os.IsNotExist(err) {
@@ -204,7 +204,7 @@ func TestGitHubTeams(t *testing.T) {
 		f := fakeGitHubWithGrants(t)
 		srv, calls, grants := f.srv, f.calls, f.grants
 		g := GitHub{BaseURL: srv.URL, Token: "tok", Org: "acme", Client: srv.Client()}
-		if _, err := g.CreateRepository(t.Context(), spec(templates.TeamAccess{Name: "payments", Permission: "maintain"}), testFiles); err != nil {
+		if _, err := g.CreateRepository(t.Context(), spec(templates.TeamAccess{Name: "payments", Permission: "maintain"}), testFiles, Options{}); err != nil {
 			t.Fatalf("create: %v (calls %v)", err, *calls)
 		}
 		if grants["payments"] != "maintain" {
@@ -220,7 +220,7 @@ func TestGitHubTeams(t *testing.T) {
 		f := fakeGitHubWithGrants(t)
 		srv, calls := f.srv, f.calls
 		g := GitHub{BaseURL: srv.URL, Token: "tok", Org: "acme", Client: srv.Client()}
-		_, err := g.CreateRepository(t.Context(), spec(templates.TeamAccess{Name: "payments", Permission: "push"}, templates.TeamAccess{Name: "paymnets", Permission: "push"}), testFiles)
+		_, err := g.CreateRepository(t.Context(), spec(templates.TeamAccess{Name: "payments", Permission: "push"}, templates.TeamAccess{Name: "paymnets", Permission: "push"}), testFiles, Options{})
 		if !errors.Is(err, ErrTeamNotFound) || !strings.Contains(err.Error(), `"paymnets"`) {
 			t.Fatalf("want ErrTeamNotFound naming paymnets, got %v", err)
 		}
@@ -241,7 +241,7 @@ func TestGitHubTeams(t *testing.T) {
 		}))
 		t.Cleanup(srv.Close)
 		g := GitHub{BaseURL: srv.URL, Token: "tok", Client: srv.Client()}
-		repo, err := g.CreateRepository(t.Context(), spec(templates.TeamAccess{Name: "payments", Permission: "maintain"}), testFiles)
+		repo, err := g.CreateRepository(t.Context(), spec(templates.TeamAccess{Name: "payments", Permission: "maintain"}), testFiles, Options{})
 		if err != nil {
 			t.Fatalf("create: %v", err)
 		}
@@ -257,7 +257,7 @@ func TestGitHubTeams(t *testing.T) {
 	t.Run("a failed grant leaves an unfinished repo", func(t *testing.T) {
 		srv := fakeGitHubWithGrants(t).srv
 		g := GitHub{BaseURL: srv.URL, Token: "tok", Org: "acme", Client: srv.Client()}
-		repo, err := g.CreateRepository(t.Context(), spec(templates.TeamAccess{Name: "sre", Permission: "admin"}), testFiles)
+		repo, err := g.CreateRepository(t.Context(), spec(templates.TeamAccess{Name: "sre", Permission: "admin"}), testFiles, Options{})
 		if err == nil || repo.URL == "" || !strings.Contains(err.Error(), "admin rights") {
 			t.Errorf("repo %+v, err %v: want the repo reported with the grant's error", repo, err)
 		}
@@ -268,14 +268,14 @@ func TestGitHubTeams(t *testing.T) {
 // have given teams access.
 func TestLocalWarnsAboutTeams(t *testing.T) {
 	repo, err := Local{Root: t.TempDir()}.CreateRepository(t.Context(),
-		templates.RepoSpec{Name: "demo", Teams: []templates.TeamAccess{{Name: "payments", Permission: "push"}}}, testFiles)
+		templates.RepoSpec{Name: "demo", Teams: []templates.TeamAccess{{Name: "payments", Permission: "push"}}}, testFiles, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(repo.Warnings) != 1 || !strings.Contains(repo.Warnings[0], "payments:push") {
 		t.Errorf("warnings = %v", repo.Warnings)
 	}
-	repo, err = Local{Root: t.TempDir()}.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles)
+	repo, err = Local{Root: t.TempDir()}.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles, Options{})
 	if err != nil || len(repo.Warnings) != 0 {
 		t.Errorf("no teams: warnings %v, %v", repo.Warnings, err)
 	}
@@ -350,7 +350,7 @@ func TestLocalMakesAGitRepo(t *testing.T) {
 	)
 
 	root := t.TempDir()
-	repo, err := Local{Root: root}.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, files)
+	repo, err := Local{Root: root}.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, files, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,7 +412,7 @@ func TestLocalMakesAGitRepo(t *testing.T) {
 // repository.
 func TestLocalWithoutGit(t *testing.T) {
 	root := t.TempDir()
-	repo, err := Local{Root: root, Git: "/nonexistent/git"}.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles)
+	repo, err := Local{Root: root, Git: "/nonexistent/git"}.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -440,7 +440,7 @@ func TestLocalGitFailureIsAWarning(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	repo, err := Local{Root: root, Git: bin}.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles)
+	repo, err := Local{Root: root, Git: bin}.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles, Options{})
 	if err != nil {
 		t.Fatalf("a git failure failed the create: %v", err)
 	}
@@ -473,7 +473,7 @@ func TestLocalGitEnvironment(t *testing.T) {
 	t.Setenv("GIT_EXEC_PATH", "/opt/git/libexec/git-core")
 	t.Setenv("GIT_DIR", filepath.Join(tmp, "elsewhere.git"))
 	t.Setenv("GIT_INDEX_FILE", filepath.Join(tmp, "index"))
-	if _, err := (Local{Root: t.TempDir(), Git: bin}).CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles); err != nil {
+	if _, err := (Local{Root: t.TempDir(), Git: bin}).CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles, Options{}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(seen)
@@ -499,4 +499,131 @@ func gitAtLeast(t *testing.T, major, minor int) bool {
 		t.Fatalf("reading %q: %v", out, err)
 	}
 	return gotMajor > major || gotMajor == major && gotMinor >= minor
+}
+
+func TestLocalDirectory(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	out, extra := t.TempDir(), t.TempDir()
+	outside := t.TempDir()
+	// A link inside an allowed root that leads outside it.
+	if err := os.Symlink(outside, filepath.Join(extra, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	// A file where a directory is asked for.
+	if err := os.WriteFile(filepath.Join(extra, "afile"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A symlink loop inside the root, which os.Root reports as ELOOP.
+	if err := os.Symlink("loop", filepath.Join(extra, "loop")); err != nil {
+		t.Fatal(err)
+	}
+	// A directory that can't be searched. The superuser ignores permissions,
+	// so the case only runs as another user.
+	locked := filepath.Join(extra, "locked")
+	if err := os.Mkdir(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) }) //nolint:gosec // so TempDir's cleanup can remove it
+	l := Local{Root: out, Roots: []string{extra, home}, Git: "/nonexistent/git"}
+	type dirCase struct {
+		name, directory string
+		want            string // where the project should be; "" = refused
+		wantErr         error  // from Plan
+		createErr       error  // from Create
+		inside          bool   // Plan must not report it as ErrDirectoryNotAllowed
+	}
+	var extraCases []dirCase
+	if os.Geteuid() > 0 {
+		extraCases = append(extraCases, dirCase{"no access", filepath.Join(locked, "sub"), "", nil, nil, true})
+	}
+	for _, tc := range append([]dirCase{
+		{"default", "", filepath.Join(out, "demo"), nil, nil, false},
+		{"under --out", filepath.Join(out, "team"), filepath.Join(out, "team", "demo"), nil, nil, false},
+		{"under another root, made as needed", filepath.Join(extra, "a", "b"), filepath.Join(extra, "a", "b", "demo"), nil, nil, false},
+		{"home", "~/code", filepath.Join(home, "code", "demo"), nil, nil, false},
+		{"outside every root", filepath.Join(outside, "x"), "", ErrDirectoryNotAllowed, ErrDirectoryNotAllowed, false},
+		// Not filepath.Join, which would clean the ".." away before target sees it.
+		{"climbing out", extra + string(filepath.Separator) + ".." + string(filepath.Separator) + filepath.Base(outside), "", ErrDirectoryNotAllowed, ErrDirectoryNotAllowed, false},
+		{"relative", "code", "", nil, nil, false},
+		// Create's os.Root error has no sentinel to match; Plan's does.
+		{"through a symlink out", filepath.Join(extra, "escape"), "", ErrDirectoryNotAllowed, nil, false},
+		// Inside a root, so not reported as outside one.
+		{"a file in the way", filepath.Join(extra, "afile"), "", nil, nil, true},
+		{"a symlink loop", filepath.Join(extra, "loop"), "", nil, nil, true},
+		// Longer than any filesystem allows for one path component (255 bytes).
+		{"a name too long", filepath.Join(extra, strings.Repeat("x", 300)), "", nil, nil, true},
+	}, extraCases...) {
+		t.Run(tc.name, func(t *testing.T) {
+			dest, planErr := l.Plan(t.Context(), templates.RepoSpec{Name: "demo"}, Options{Directory: tc.directory})
+			repo, err := l.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles, Options{Directory: tc.directory})
+			if tc.want == "" {
+				if planErr == nil {
+					t.Errorf("planned %s; want refused at preview", dest.Location)
+				}
+				if err == nil {
+					t.Fatalf("created %s; want refused", repo.URL)
+				}
+				if tc.wantErr != nil && !errors.Is(planErr, tc.wantErr) {
+					t.Errorf("plan err = %v, want %v", planErr, tc.wantErr)
+				}
+				if tc.inside && (errors.Is(planErr, ErrDirectoryNotAllowed) || !strings.Contains(fmt.Sprint(planErr), "choose another directory")) {
+					t.Errorf("plan err = %v, want it inside the roots and saying what to do", planErr)
+				}
+				if tc.createErr != nil && !errors.Is(err, tc.createErr) {
+					t.Errorf("create err = %v, want %v", err, tc.createErr)
+				}
+				if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+					t.Errorf("wrote outside the roots: %v", entries)
+				}
+				return
+			}
+			if planErr != nil || dest.Location != tc.want {
+				t.Errorf("plan = %q, %v; want %s", dest.Location, planErr, tc.want)
+			}
+			if err != nil || repo.URL != "file://"+filepath.ToSlash(tc.want) {
+				t.Fatalf("created %q, %v; want %s", repo.URL, err, tc.want)
+			}
+			if _, err := os.Stat(filepath.Join(tc.want, testFiles[0].Path)); err != nil {
+				t.Error(err)
+			}
+			// Planning again sees it exists, before anything is attempted.
+			if _, err := l.Plan(t.Context(), templates.RepoSpec{Name: "demo"}, Options{Directory: tc.directory}); !errors.Is(err, ErrRepoExists) {
+				t.Errorf("plan over an existing project: %v", err)
+			}
+		})
+	}
+}
+
+func TestPlanWarningsAndDescribe(t *testing.T) {
+	teams := templates.RepoSpec{Name: "demo", Teams: []templates.TeamAccess{{Name: "payments", Permission: "maintain"}}}
+	local := Local{Root: t.TempDir()}
+	if d, err := local.Plan(t.Context(), teams, Options{}); err != nil || len(d.Warnings) != 1 || !strings.Contains(d.Warnings[0], "payments:maintain") {
+		t.Errorf("local plan = %+v, %v", d, err)
+	}
+	org := GitHub{Org: "acme"}
+	if d, err := org.Plan(t.Context(), teams, Options{}); err != nil || d.Location != "acme/demo" || len(d.Warnings) != 0 {
+		t.Errorf("org plan = %+v, %v", d, err)
+	}
+	user := GitHub{}
+	if d, err := user.Plan(t.Context(), teams, Options{}); err != nil || len(d.Warnings) != 1 || !strings.Contains(d.Warnings[0], "user account") {
+		t.Errorf("user-account plan = %+v, %v", d, err)
+	}
+	if _, err := org.Plan(t.Context(), teams, Options{Directory: "/tmp/x"}); err == nil || !strings.Contains(err.Error(), "local provider") {
+		t.Errorf("GitHub with a directory: %v", err)
+	}
+	if d := org.Describe(); d.Kind != "github" || !strings.Contains(d.Where, "acme") {
+		t.Errorf("describe = %+v", d)
+	}
+	if d := (Local{Root: "/out", Roots: []string{"/code"}}).Describe(); d.Kind != "local" || !strings.Contains(d.Where, "/out") || !strings.Contains(d.Where, "/code") {
+		t.Errorf("describe = %+v", d)
+	}
+	// Callers must send absolute directories, so relative roots are shown absolute.
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := (Local{Root: "out", Roots: []string{"code"}}).Describe(); !strings.Contains(d.Where, filepath.Join(wd, "out")) || !strings.Contains(d.Where, filepath.Join(wd, "code")) {
+		t.Errorf("relative describe = %+v", d)
+	}
 }

@@ -25,15 +25,50 @@ type GitHub struct {
 	Client  *http.Client
 }
 
-func (g GitHub) CreateRepository(ctx context.Context, spec templates.RepoSpec, files []templates.File) (Repository, error) {
+func (g GitHub) Describe() Description {
+	if g.Org == "" {
+		return Description{Kind: "github", Where: "GitHub repositories in the token's own account"}
+	}
+	return Description{Kind: "github", Where: "GitHub repositories in the " + g.Org + " org"}
+}
+
+// noOrgTeamsWarning says that team access isn't applied, if spec has teams
+// and the repository goes to a user account, which has none.
+func (g GitHub) noOrgTeamsWarning(spec templates.RepoSpec) []string {
+	if len(spec.Teams) == 0 || g.Org != "" {
+		return nil
+	}
+	return []string{"team access (" + templates.TeamList(spec.Teams) + ") is not applied: the repository goes to a user account, which has no teams; configure the provider with an org to create repos there"}
+}
+
+// Plan says where the repository would go. It makes no GitHub calls, so a
+// preview stays fast; the team lookups happen when creating.
+func (g GitHub) Plan(_ context.Context, spec templates.RepoSpec, opts Options) (Destination, error) {
+	if opts.Directory != "" {
+		return Destination{}, fmt.Errorf("directory applies only to a local provider; GitHub repositories have no directory")
+	}
+	owner := g.Org
+	if owner == "" {
+		owner = "the token's account"
+	}
+	warnings := g.noOrgTeamsWarning(spec)
+	if warnings == nil {
+		warnings = []string{}
+	}
+	return Destination{Location: owner + "/" + spec.Name, Warnings: warnings}, nil
+}
+
+func (g GitHub) CreateRepository(ctx context.Context, spec templates.RepoSpec, files []templates.File, opts Options) (Repository, error) {
+	if opts.Directory != "" {
+		return Repository{}, fmt.Errorf("directory applies only to a local provider; GitHub repositories have no directory")
+	}
 	if g.Token == "" {
 		return Repository{}, fmt.Errorf("github: no token configured (set GITHUB_TOKEN)")
 	}
 	// A user account has no teams: the repo is still created, and the agent
 	// is told the template's team access wasn't applied.
-	var warnings []string
-	if len(spec.Teams) > 0 && g.Org == "" {
-		warnings = append(warnings, "team access ("+templates.TeamList(spec.Teams)+") was not applied: the repository is in a user account, which has no teams; serve with --github-org to create repos in an org")
+	warnings := g.noOrgTeamsWarning(spec)
+	if warnings != nil {
 		spec.Teams = nil
 	}
 	// Checked before anything is created: a team that doesn't exist (often a
