@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -55,7 +56,10 @@ func newServer(t *testing.T) *server {
 	h := Handler{
 		Store: s.store,
 		Prepare: func(_ context.Context, _, createdBy string) (Prepared, error) {
-			files, err := s.files()
+			s.mu.Lock()
+			filesFn := s.files
+			s.mu.Unlock()
+			files, err := filesFn()
 			return Prepared{Files: files, Register: func(context.Context) error {
 				s.mu.Lock()
 				defer s.mu.Unlock()
@@ -80,6 +84,35 @@ func newServer(t *testing.T) *server {
 }
 
 func (s *server) advance(d time.Duration) { s.mu.Lock(); s.now = s.now.Add(d); s.mu.Unlock() }
+
+func (s *server) setFiles(f func() ([]templates.File, error)) {
+	s.mu.Lock()
+	s.files = f
+	s.mu.Unlock()
+}
+
+func (s *server) setRegister(err error) { s.mu.Lock(); s.register = err; s.mu.Unlock() }
+
+// settled waits until n downloads have finished on the server side and
+// returns what they audited and registered. The handler marks the link
+// used, registers and audits after the response is sent, so a test that
+// has read the response must wait for that before looking.
+func (s *server) settled(n int) ([]map[string]any, []string) {
+	s.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		s.mu.Lock()
+		audited, registered := slices.Clone(s.audited), slices.Clone(s.registered)
+		s.mu.Unlock()
+		if len(audited) >= n {
+			return audited, registered
+		}
+		if time.Now().After(deadline) {
+			s.t.Fatalf("%d downloads finished, want %d", len(audited), n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
 
 func (s *server) create(dir, preview string) *gitprovider.Download {
 	s.t.Helper()
@@ -116,28 +149,29 @@ func TestDownloadOnce(t *testing.T) {
 	if code != http.StatusOK || body != string(want.Bytes) {
 		t.Fatalf("first download: %d, %d bytes", code, len(body))
 	}
+	audited, registered := s.settled(1)
 	if code, body := get(t, d.URL); code != http.StatusGone || !strings.Contains(body, "already used") {
 		t.Errorf("second download: %d %q", code, body)
 	}
-	if len(s.audited) != 1 || s.audited[0]["completed"] != true {
-		t.Errorf("audit = %v", s.audited)
+	if len(audited) != 1 || audited[0]["completed"] != true {
+		t.Errorf("audit = %v", audited)
 	}
 	// The completed download registered the project, for who made the link.
-	if len(s.registered) != 1 || s.registered[0] != "dev" {
-		t.Errorf("registered = %v", s.registered)
+	if len(registered) != 1 || registered[0] != "dev" {
+		t.Errorf("registered = %v", registered)
 	}
 }
 
 func TestRegisterFailureStillDelivers(t *testing.T) {
 	s := newServer(t)
-	s.register = errors.New("name taken while it was downloading")
+	s.setRegister(errors.New("name taken while it was downloading"))
 	d := s.create("/code", "pv2_reg")
 	// The caller gets the project; the failure is in the audit log.
 	if code, _ := get(t, d.URL); code != http.StatusOK {
 		t.Fatalf("download: %d", code)
 	}
-	if len(s.audited) != 1 || s.audited[0]["register_error"] != "name taken while it was downloading" {
-		t.Errorf("audit = %v", s.audited)
+	if audited, _ := s.settled(1); len(audited) != 1 || audited[0]["register_error"] != "name taken while it was downloading" {
+		t.Errorf("audit = %v", audited)
 	}
 }
 
@@ -182,37 +216,37 @@ func TestDownloadRefusals(t *testing.T) {
 	}
 
 	// The template's files changed since create: the digest no longer matches.
-	s.files = func() ([]templates.File, error) {
+	s.setFiles(func() ([]templates.File, error) {
 		f := sampleFiles()
 		f[0].Content = []byte("# changed\n")
 		return f, nil
-	}
+	})
 	if code, body := get(t, second.URL); code != http.StatusConflict || !strings.Contains(body, "no longer matches") {
 		t.Errorf("changed files: %d %q", code, body)
 	}
-	s.files = func() ([]templates.File, error) { return nil, context.DeadlineExceeded }
+	s.setFiles(func() ([]templates.File, error) { return nil, context.DeadlineExceeded })
 	if code, body := get(t, second.URL); code != http.StatusServiceUnavailable || !strings.Contains(body, "run the command again") {
 		t.Errorf("render timed out: %d %q", code, body)
 	}
-	s.files = func() ([]templates.File, error) {
+	s.setFiles(func() ([]templates.File, error) {
 		return nil, fmt.Errorf("%w: the previewed build is no longer available", ErrStale)
-	}
+	})
 	if code, body := get(t, second.URL); code != http.StatusConflict || !strings.Contains(body, "no longer available") || !strings.Contains(body, "preview it again") {
 		t.Errorf("stale preview: %d %q", code, body)
 	}
 	// Anything else may pass (the catalog briefly down): run it again.
-	s.files = func() ([]templates.File, error) { return nil, errors.New("catalog: connection reset") }
+	s.setFiles(func() ([]templates.File, error) { return nil, errors.New("catalog: connection reset") })
 	if code, body := get(t, second.URL); code != http.StatusServiceUnavailable || !strings.Contains(body, "run the command again") || strings.Contains(body, "connection reset") {
 		t.Errorf("transient error: %d %q", code, body)
 	}
 	// A failed download doesn't use the link up, or register anything.
-	before := len(s.registered)
-	s.files = func() ([]templates.File, error) { return sampleFiles(), nil }
+	_, before := s.settled(1) // the first of the two links, above
+	s.setFiles(func() ([]templates.File, error) { return sampleFiles(), nil })
 	if code, _ := get(t, second.URL); code != http.StatusOK {
 		t.Errorf("retry after failures: %d", code)
 	}
-	if len(s.registered) != before+1 {
-		t.Errorf("registered %d times for one completed download", len(s.registered)-before)
+	if _, after := s.settled(2); len(after) != len(before)+1 {
+		t.Errorf("registered %d times for one completed download", len(after)-len(before))
 	}
 }
 
