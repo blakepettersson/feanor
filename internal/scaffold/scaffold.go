@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"text/template"
@@ -31,13 +32,18 @@ var (
 	ErrNameTaken       = errors.New("a project with this name already exists")
 	ErrTemplateChanged = errors.New("the template changed since the preview; preview again")
 	ErrBadPreview      = errors.New("invalid or outdated preview_id; call preview_project again")
+	ErrUnknownProvider = errors.New("no such provider; call list_providers")
 )
 
-// Service wires templates, the catalog and a git provider together.
+// Service wires templates, the catalog and git providers together.
 type Service struct {
 	Templates templates.Source
 	Catalog   catalog.Store
-	Provider  gitprovider.Provider
+	// Providers are where repositories can be created, by name; a preview
+	// picks one, and its create uses the same.
+	Providers map[string]gitprovider.Provider
+	// DefaultProvider is used when a preview names none.
+	DefaultProvider string
 	// Funcs extends text/template; use sprig.HermeticTxtFuncMap().
 	Funcs template.FuncMap
 	// Allowed restricts which templates may be used. Empty allows all.
@@ -61,6 +67,29 @@ type FileInfo struct {
 	Bytes int    `json:"bytes"`
 }
 
+// Bounds on PreviewOptions: a path no file system needs longer, and a name.
+const (
+	maxDirectory    = 1024
+	maxProviderName = 64
+)
+
+// PreviewOptions are the caller's choices beyond the template's inputs.
+type PreviewOptions struct {
+	// Provider names one of Service.Providers; empty means the default.
+	Provider string
+	// Directory is where a local provider creates the project.
+	Directory string
+}
+
+// ProviderInfo describes a configured provider for callers choosing one.
+type ProviderInfo struct {
+	Name    string `json:"name"`
+	Kind    string `json:"kind"`
+	Default bool   `json:"default"`
+	// Where says where it creates repositories (an org, or directories).
+	Where string `json:"where"`
+}
+
 // Preview is the result of rendering without side effects.
 type Preview struct {
 	PreviewID string             `json:"preview_id"`
@@ -69,7 +98,12 @@ type Preview struct {
 	Digest    string             `json:"digest"`
 	Inputs    map[string]any     `json:"inputs"`
 	Repo      templates.RepoSpec `json:"repo"`
-	Files     []FileInfo         `json:"files"`
+	// Provider and Destination say where create_project will put the repo.
+	Provider    string `json:"provider"`
+	Destination string `json:"destination"`
+	// Warnings are parts of the template that won't be applied there.
+	Warnings []string   `json:"warnings"`
+	Files    []FileInfo `json:"files"`
 	// KeyFiles holds the content of a few small, high-signal files so the user
 	// can sanity-check the render before confirming.
 	KeyFiles map[string]string `json:"key_files,omitempty"`
@@ -87,6 +121,38 @@ func (s *Service) allowed(name string) bool {
 		return true
 	}
 	return slices.Contains(s.Allowed, name)
+}
+
+// ListProviders describes the configured providers, default first, then by
+// name.
+func (s *Service) ListProviders() []ProviderInfo {
+	out := make([]ProviderInfo, 0, len(s.Providers))
+	for _, name := range slices.Sorted(maps.Keys(s.Providers)) {
+		d := s.Providers[name].Describe()
+		out = append(out, ProviderInfo{Name: name, Kind: d.Kind, Default: name == s.DefaultProvider, Where: d.Where})
+	}
+	slices.SortStableFunc(out, func(a, b ProviderInfo) int {
+		switch {
+		case a.Default == b.Default:
+			return 0
+		case a.Default:
+			return -1
+		}
+		return 1
+	})
+	return out
+}
+
+// provider resolves a provider name, empty meaning the default.
+func (s *Service) provider(name string) (string, gitprovider.Provider, error) {
+	if name == "" {
+		name = s.DefaultProvider
+	}
+	p, ok := s.Providers[name]
+	if !ok {
+		return "", nil, fmt.Errorf("%w: %q (configured: %s)", ErrUnknownProvider, name, strings.Join(slices.Sorted(maps.Keys(s.Providers)), ", "))
+	}
+	return name, p, nil
 }
 
 // ListTemplates returns the templates a user may choose from.
@@ -139,9 +205,16 @@ type previewToken struct {
 	Version  string         `json:"ver"`
 	Digest   string         `json:"d"`
 	Inputs   map[string]any `json:"i"`
+	// Provider and Directory are the destination the preview showed; a
+	// replica that can't read them must refuse the ID, not guess (hence v2).
+	Provider  string `json:"p"`
+	Directory string `json:"dir,omitempty"`
 }
 
-const previewPrefix = "pv1_"
+const (
+	previewPrefix  = "pv2_"
+	previewVersion = 2
+)
 
 func encodePreview(t previewToken) (string, error) {
 	b, err := json.Marshal(t)
@@ -162,7 +235,7 @@ func decodePreview(id string) (previewToken, error) {
 		return t, ErrBadPreview
 	}
 	// Without a digest, Create could not pin the previewed files.
-	if err := json.Unmarshal(b, &t); err != nil || t.V != 1 || t.Template == "" || !strings.HasPrefix(t.Digest, templates.DigestPrefix) {
+	if err := json.Unmarshal(b, &t); err != nil || t.V != previewVersion || t.Template == "" || t.Provider == "" || !strings.HasPrefix(t.Digest, templates.DigestPrefix) {
 		return t, ErrBadPreview
 	}
 	return t, nil
@@ -170,8 +243,17 @@ func decodePreview(id string) (previewToken, error) {
 
 var keyFiles = []string{"README.md", ".github/CODEOWNERS", "CODEOWNERS"}
 
-// Preview renders a template with inputs. It writes nothing.
-func (s *Service) Preview(ctx context.Context, _ principal.Principal, ref string, inputs map[string]any) (*Preview, error) {
+// Preview renders a template with inputs and checks where it would go. It
+// writes nothing.
+func (s *Service) Preview(ctx context.Context, _ principal.Principal, ref string, inputs map[string]any, opts PreviewOptions) (*Preview, error) {
+	// Caller-controlled, so bounded: a path, and a name from list_providers.
+	if len(opts.Directory) > maxDirectory || len(opts.Provider) > maxProviderName {
+		return nil, fmt.Errorf("provider or directory too long (at most %d and %d characters)", maxProviderName, maxDirectory)
+	}
+	providerName, provider, err := s.provider(opts.Provider)
+	if err != nil {
+		return nil, err
+	}
 	t, err := s.template(ctx, ref)
 	if err != nil {
 		return nil, err
@@ -183,13 +265,24 @@ func (s *Service) Preview(ctx context.Context, _ principal.Principal, ref string
 	if err := s.checkName(ctx, r.Repo.Name); err != nil {
 		return nil, err
 	}
-	id, err := encodePreview(previewToken{V: 1, Template: r.Template, Version: r.Version, Digest: r.Digest, Inputs: r.Inputs})
+	dest, err := provider.Plan(ctx, r.Repo, gitprovider.Options{Directory: opts.Directory})
+	if err != nil {
+		return nil, err
+	}
+	if dest.Warnings == nil {
+		dest.Warnings = []string{}
+	}
+	id, err := encodePreview(previewToken{
+		V: previewVersion, Template: r.Template, Version: r.Version, Digest: r.Digest, Inputs: r.Inputs,
+		Provider: providerName, Directory: opts.Directory,
+	})
 	if err != nil {
 		return nil, err
 	}
 	p := &Preview{
 		PreviewID: id, Template: r.Template, Version: r.Version, Digest: r.Digest,
 		Inputs: r.Inputs, Repo: r.Repo, KeyFiles: map[string]string{},
+		Provider: providerName, Destination: dest.Location, Warnings: dest.Warnings,
 	}
 	for _, f := range r.Files {
 		p.Files = append(p.Files, FileInfo{Path: f.Path, Bytes: len(f.Content)})
@@ -216,6 +309,16 @@ func (s *Service) Create(ctx context.Context, who principal.Principal, previewID
 	if err != nil {
 		return Created{}, err
 	}
+	// The preview ID comes from the caller, so bound what Preview bounded.
+	if len(tok.Directory) > maxDirectory || len(tok.Provider) > maxProviderName {
+		return Created{}, ErrBadPreview
+	}
+	// Exactly the provider the preview showed, never another: a provider
+	// removed since then fails rather than sending the repo elsewhere.
+	providerName, provider, err := s.provider(tok.Provider)
+	if err != nil {
+		return Created{}, fmt.Errorf("the previewed provider is no longer configured; preview again: %w", err)
+	}
 	// Fetch by digest, not version: the digest pins exactly the files that
 	// were previewed, so a source still holding them can serve them even if
 	// the version now points elsewhere.
@@ -240,9 +343,9 @@ func (s *Service) Create(ctx context.Context, who principal.Principal, previewID
 		return Created{}, err
 	}
 
-	repo, err := s.Provider.CreateRepository(ctx, r.Repo, r.Files)
+	repo, err := provider.CreateRepository(ctx, r.Repo, r.Files, gitprovider.Options{Directory: tok.Directory})
 	if err != nil {
-		details := map[string]any{"error": err.Error(), "template": t.Ref()}
+		details := map[string]any{"error": err.Error(), "template": t.Ref(), "provider": providerName}
 		if repo.URL != "" {
 			details["repo_url"] = repo.URL
 			err = fmt.Errorf("repository %s was created but not finished, and it is not in the catalog; delete it before retrying: %w", repo.URL, err)
@@ -270,10 +373,10 @@ func (s *Service) Create(ctx context.Context, who principal.Principal, previewID
 		CreatedAt:       s.now(),
 	}
 	if err := s.Catalog.PutProject(ctx, p); err != nil {
-		s.audit(ctx, who, "project.register_failed", p.Name, map[string]any{"error": err.Error(), "repo_url": repo.URL})
+		s.audit(ctx, who, "project.register_failed", p.Name, map[string]any{"error": err.Error(), "repo_url": repo.URL, "template": t.Ref(), "provider": providerName})
 		return Created{}, fmt.Errorf("repository %s was created but registering it failed: %w", repo.URL, err)
 	}
-	details := map[string]any{"name": p.Name, "repo_url": p.RepoURL, "template": t.Ref(), "digest": t.Digest}
+	details := map[string]any{"name": p.Name, "repo_url": p.RepoURL, "template": t.Ref(), "digest": t.Digest, "provider": providerName}
 	// Which package, and who approved it: the content digest alone can't be
 	// looked up in a registry or tied to a signature.
 	if o := t.Origin; o.ManifestDigest != "" {

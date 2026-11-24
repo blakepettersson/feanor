@@ -2,6 +2,7 @@
 //
 //	feanor serve                                     # stdio, for a local MCP client (Claude Code, Cursor, ...)
 //	feanor serve --transport http --addr :8080       # in-cluster, Streamable HTTP at /mcp
+//	feanor serve --provider local --local-root ~/code --provider work=github,org=acme  # callers choose where
 //	feanor serve --template-ref ghcr.io/acme/templates/go-service:1.0 --trust-policy trust.yaml  # templates from OCI, verified
 //	feanor serve --template-ref ghcr.io/acme/templates/go-service:1.0 --allow-unsigned           # ... or unverified
 //	feanor serve --watch-packages --trust-policy trust.yaml   # templates from Package resources (in-cluster)

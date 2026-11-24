@@ -70,6 +70,11 @@ linters:
       - path: _test\.go
         linters: [gosec]
         text: "G(204|301|304|306|702|703)"
+      # Provider specs in tests name the variables that hold tokens
+      # (token-env=GITHUB_TOKEN), never tokens themselves.
+      - path: _test\.go
+        linters: [gosec]
+        text: "G101"
 
 formatters:
   enable:

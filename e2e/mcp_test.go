@@ -25,9 +25,12 @@ type templateOut struct {
 }
 
 type previewOut struct {
-	PreviewID string `json:"preview_id"`
-	Digest    string `json:"digest"`
-	Repo      struct {
+	PreviewID   string   `json:"preview_id"`
+	Digest      string   `json:"digest"`
+	Provider    string   `json:"provider"`
+	Destination string   `json:"destination"`
+	Warnings    []string `json:"warnings"`
+	Repo        struct {
 		Name  string `json:"name"`
 		Teams []struct {
 			Name       string `json:"name"`
