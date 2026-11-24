@@ -379,7 +379,10 @@ func TestStringInputLimits(t *testing.T) {
 }
 
 func TestGitPathRejected(t *testing.T) {
-	for _, p := range []string{"files/.git/hooks/pre-commit", "files/sub/.git/config", "files/{{ \".git\" }}/config"} {
+	for _, p := range []string{
+		"files/.git/hooks/pre-commit", "files/sub/.git/config", "files/{{ \".git\" }}/config",
+		"files/.GIT/hooks/pre-commit", "files/sub/.Git/config", "files/.git./config", "files/.git /config", "files/{{ \".GIT\" }}/config",
+	} {
 		fsys := testFS()
 		fsys[p] = &fstest.MapFile{Data: []byte("x")}
 		if _, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, nil); err == nil || !strings.Contains(err.Error(), "inside .git") {
@@ -388,6 +391,9 @@ func TestGitPathRejected(t *testing.T) {
 	}
 	fsys := testFS()
 	fsys["files/.gitignore"] = &fstest.MapFile{Data: []byte("x")} // a prefix match is fine
+	fsys["files/.github/workflows/ci.yml"] = &fstest.MapFile{Data: []byte("x")}
+	fsys["files/.GITIGNORE.d/x"] = &fstest.MapFile{Data: []byte("x")}
+	fsys["files/git/x"] = &fstest.MapFile{Data: []byte("x")}
 	if _, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, nil); err != nil {
 		t.Errorf(".gitignore: %v", err)
 	}
