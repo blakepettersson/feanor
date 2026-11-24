@@ -30,7 +30,7 @@ To create a project:
 1. Call list_templates and pick one with the user.
 2. Call preview_project with the template and inputs. If it reports invalid inputs, fix all of them and preview again.
    If more than one provider is configured (list_providers), ask the user where the project should go unless they said; for a local provider they may also name a directory.
-   A client provider puts the project on the user's own machine: pass directory, an absolute path there (your working directory unless the user names another).
+   A client provider puts the project on the user's own machine: pass directory, the absolute path of the parent directory there (your working directory unless the user names another); the server adds the repo name.
 3. Show the user the repo name, where it will be created (destination), any warnings, the file list and key files from the preview, and ask them to confirm.
 4. Only after the user confirms, call create_project with the preview_id.
 5. If create_project returns a command (client provider), run it on the user's machine as given: it downloads the project, checks its archive_digest, unpacks it and makes the git repository. The link works once and expires at expires_at.
@@ -158,7 +158,7 @@ type previewIn struct {
 	Template  string         `json:"template" jsonschema:"template name from list_templates, optionally pinned as name@version or name@digest (the digest from list_templates)"`
 	Inputs    map[string]any `json:"inputs,omitempty" jsonschema:"values for the template's inputs, keyed by input name"`
 	Provider  string         `json:"provider,omitempty" jsonschema:"where to create the project: a name from list_providers; empty means the default"`
-	Directory string         `json:"directory,omitempty" jsonschema:"where the project goes, as <directory>/<repo name>, an absolute path or ~/...: for a local provider, inside the directories it allows (list_providers); for a client provider (required), on the user's own machine"`
+	Directory string         `json:"directory,omitempty" jsonschema:"the parent directory, an absolute path or ~/...; the project goes in a new <repo name> subdirectory of it, so don't append the repo name yourself: for a local provider, inside the directories it allows (list_providers); for a client provider (required), on the user's own machine"`
 }
 
 func (h *handlers) previewProject(ctx context.Context, req *mcp.CallToolRequest, in previewIn) (*mcp.CallToolResult, scaffold.Preview, error) {
@@ -176,9 +176,9 @@ type createIn struct {
 }
 
 type createOut struct {
-	// Project is the catalog entry; empty for a client provider, which
-	// creates nothing itself.
-	Project projectDTO `json:"project"`
+	// Project is the catalog entry. A client provider leaves it out: the
+	// draft is registered only when the download completes.
+	Project *projectDTO `json:"project,omitempty"`
 	// Warnings are parts of the template that weren't applied; empty if none.
 	Warnings []string `json:"warnings"`
 	Next     string   `json:"next"`
@@ -196,7 +196,7 @@ func (h *handlers) createProject(ctx context.Context, req *mcp.CallToolRequest, 
 		return nil, createOut{}, err
 	}
 	if d := created.Download; d != nil {
-		next := "Run command on the user's machine, as given: it downloads the project once, checks it against archive_digest, unpacks it into the directory from the preview and commits it with the user's git identity. Then tell the user where it is. It is now a draft in the catalog; once they push it, call link_repo with the repository URL."
+		next := "Run command on the user's machine, as given: it downloads the project once, checks it against archive_digest, unpacks it into <directory>/<repo name> (the preview's destination) and commits it with the user's git identity. Then tell the user where it is. The project is registered as a draft (list_projects) when the command's download completes, so there is no project here; once they push it, call link_repo with the repository URL."
 		if len(created.Warnings) > 0 {
 			next += " Tell the user about the warnings: part of the template wasn't applied."
 		}
@@ -209,7 +209,8 @@ func (h *handlers) createProject(ctx context.Context, req *mcp.CallToolRequest, 
 	if len(created.Warnings) > 0 {
 		next += " Tell the user about the warnings: part of the template wasn't applied."
 	}
-	return nil, createOut{Project: toDTO(created.Project), Warnings: created.Warnings, Next: next}, nil
+	dto := toDTO(created.Project)
+	return nil, createOut{Project: &dto, Warnings: created.Warnings, Next: next}, nil
 }
 
 // --- list_projects ---
