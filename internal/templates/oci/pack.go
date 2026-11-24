@@ -43,9 +43,9 @@ const (
 // these leave room for real scaffolds while keeping a hostile package from
 // exhausting memory, since a package is unpacked in memory.
 const (
-	maxManifestBytes = 4 << 20 // oras-go's own default for manifests
-	maxLayerBytes    = 16 << 20
-	maxUnpackedBytes = 64 << 20
+	maxManifestBytes = 4 * 1024 * 1024 // oras-go's own default for manifests
+	maxLayerBytes    = 16 * 1024 * 1024
+	maxUnpackedBytes = 64 * 1024 * 1024
 	maxFiles         = 10_000
 )
 
