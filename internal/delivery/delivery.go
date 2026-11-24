@@ -27,6 +27,8 @@ type Delivery struct {
 	PreviewID string
 	// Name is the project's name, for the audit log.
 	Name string
+	// CreatedBy is who asked for the link; the draft it registers says so.
+	CreatedBy string
 	// Digest is "sha256:<hex>" of the archive, as shown at preview.
 	Digest    string
 	CreatedAt time.Time

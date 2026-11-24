@@ -54,7 +54,7 @@ func parseProviderSpec(s string) (providerSpec, error) {
 			if len(keys) == 0 {
 				from := "its directories come from --out and --local-root"
 				if p.kind == "client" {
-					from = "it is set up with --public-url, --delivery-ttl and --max-deliveries"
+					from = "it is set up with --public-url, --delivery-ttl, --max-deliveries and --draft-ttl"
 				}
 				return p, fmt.Errorf("--provider %q: a %s provider takes no settings (%s)", s, p.kind, from)
 			}

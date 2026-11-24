@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -42,6 +43,9 @@ type server struct {
 	now     time.Time
 	files   func() ([]templates.File, error)
 	audited []map[string]any
+	// registered lists who each completed download registered a project for.
+	registered []string
+	register   error // returned by Register when set
 }
 
 func newServer(t *testing.T) *server {
@@ -50,7 +54,15 @@ func newServer(t *testing.T) *server {
 	clock := func() time.Time { s.mu.Lock(); defer s.mu.Unlock(); return s.now }
 	h := Handler{
 		Store: s.store,
-		Files: func(context.Context, string) ([]templates.File, error) { return s.files() },
+		Prepare: func(_ context.Context, _, createdBy string) (Prepared, error) {
+			files, err := s.files()
+			return Prepared{Files: files, Register: func(context.Context) error {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				s.registered = append(s.registered, createdBy)
+				return s.register
+			}}, err
+		},
 		Audit: func(_ context.Context, _, _ string, d map[string]any) {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -71,7 +83,7 @@ func (s *server) advance(d time.Duration) { s.mu.Lock(); s.now = s.now.Add(d); s
 
 func (s *server) create(dir, preview string) *gitprovider.Download {
 	s.t.Helper()
-	repo, err := s.client.CreateRepository(s.t.Context(), templates.RepoSpec{Name: "ledger"}, sampleFiles(), gitprovider.Options{Directory: dir, Preview: preview})
+	repo, err := s.client.CreateRepository(s.t.Context(), templates.RepoSpec{Name: "ledger"}, sampleFiles(), gitprovider.Options{Directory: dir, Preview: preview, CreatedBy: "dev"})
 	if err != nil {
 		s.t.Fatal(err)
 	}
@@ -108,6 +120,23 @@ func TestDownloadOnce(t *testing.T) {
 		t.Errorf("second download: %d %q", code, body)
 	}
 	if len(s.audited) != 1 || s.audited[0]["completed"] != true {
+		t.Errorf("audit = %v", s.audited)
+	}
+	// The completed download registered the project, for who made the link.
+	if len(s.registered) != 1 || s.registered[0] != "dev" {
+		t.Errorf("registered = %v", s.registered)
+	}
+}
+
+func TestRegisterFailureStillDelivers(t *testing.T) {
+	s := newServer(t)
+	s.register = errors.New("name taken while it was downloading")
+	d := s.create("/code", "pv2_reg")
+	// The caller gets the project; the failure is in the audit log.
+	if code, _ := get(t, d.URL); code != http.StatusOK {
+		t.Fatalf("download: %d", code)
+	}
+	if len(s.audited) != 1 || s.audited[0]["register_error"] != "name taken while it was downloading" {
 		t.Errorf("audit = %v", s.audited)
 	}
 }
@@ -165,14 +194,25 @@ func TestDownloadRefusals(t *testing.T) {
 	if code, body := get(t, second.URL); code != http.StatusServiceUnavailable || !strings.Contains(body, "run the command again") {
 		t.Errorf("render timed out: %d %q", code, body)
 	}
-	s.files = func() ([]templates.File, error) { return nil, errors.New("the previewed build is no longer available") }
-	if code, body := get(t, second.URL); code != http.StatusConflict || !strings.Contains(body, "no longer available") {
-		t.Errorf("render error: %d %q", code, body)
+	s.files = func() ([]templates.File, error) {
+		return nil, fmt.Errorf("%w: the previewed build is no longer available", ErrStale)
 	}
-	// A failed download doesn't use the link up.
+	if code, body := get(t, second.URL); code != http.StatusConflict || !strings.Contains(body, "no longer available") || !strings.Contains(body, "preview it again") {
+		t.Errorf("stale preview: %d %q", code, body)
+	}
+	// Anything else may pass (the catalog briefly down): run it again.
+	s.files = func() ([]templates.File, error) { return nil, errors.New("catalog: connection reset") }
+	if code, body := get(t, second.URL); code != http.StatusServiceUnavailable || !strings.Contains(body, "run the command again") || strings.Contains(body, "connection reset") {
+		t.Errorf("transient error: %d %q", code, body)
+	}
+	// A failed download doesn't use the link up, or register anything.
+	before := len(s.registered)
 	s.files = func() ([]templates.File, error) { return sampleFiles(), nil }
 	if code, _ := get(t, second.URL); code != http.StatusOK {
 		t.Errorf("retry after failures: %d", code)
+	}
+	if len(s.registered) != before+1 {
+		t.Errorf("registered %d times for one completed download", len(s.registered)-before)
 	}
 }
 

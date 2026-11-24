@@ -34,6 +34,7 @@ To create a project:
 3. Show the user the repo name, where it will be created (destination), any warnings, the file list and key files from the preview, and ask them to confirm.
 4. Only after the user confirms, call create_project with the preview_id.
 5. If create_project returns a command (client provider), run it on the user's machine as given: it downloads the project, checks its archive_digest, unpacks it and makes the git repository. The link works once and expires at expires_at.
+   The project is then a draft in the catalog (state "client"), holding its name for a while. When the user pushes it somewhere, call link_repo with its name and the repository URL.
 
 An input's "example" only illustrates a value. Never send an example as an input unless the user chose that value.
 
@@ -77,6 +78,15 @@ func New(d Deps) *mcp.Server {
 			"Only call this after the user has seen the preview and confirmed.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &notDestructive},
 	}, h.createProject)
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:  "link_repo",
+		Title: "Link a draft to its repository",
+		Description: "Claim a draft project (one a client provider put on the user's machine) once the user has pushed it: " +
+			"records repo_url and makes it a normal catalog entry. When a configured provider can read the repository, " +
+			"its .feanor/answers.json must match the draft.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: &notDestructive},
+	}, h.linkRepo)
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "list_projects",
@@ -186,7 +196,7 @@ func (h *handlers) createProject(ctx context.Context, req *mcp.CallToolRequest, 
 		return nil, createOut{}, err
 	}
 	if d := created.Download; d != nil {
-		next := "Run command on the user's machine, as given: it downloads the project once, checks it against archive_digest, unpacks it into the directory from the preview and commits it with the user's git identity. Then tell the user where it is."
+		next := "Run command on the user's machine, as given: it downloads the project once, checks it against archive_digest, unpacks it into the directory from the preview and commits it with the user's git identity. Then tell the user where it is. It is now a draft in the catalog; once they push it, call link_repo with the repository URL."
 		if len(created.Warnings) > 0 {
 			next += " Tell the user about the warnings: part of the template wasn't applied."
 		}
@@ -307,13 +317,45 @@ type projectDTO struct {
 	Source          string         `json:"source"`
 	CreatedBy       string         `json:"created_by"`
 	CreatedAt       string         `json:"created_at"`
+	// State is "client" for a draft: a project on a caller's machine, not
+	// yet pushed and claimed with link_repo; it has no repo_url and is
+	// dropped at draft_expires_at unless claimed.
+	State          string `json:"state,omitempty"`
+	DraftExpiresAt string `json:"draft_expires_at,omitempty"`
 }
 
 func toDTO(p catalog.Project) projectDTO {
-	return projectDTO{
+	d := projectDTO{
 		ID: p.ID, Name: p.Name, Owner: p.Owner, RepoURL: p.RepoURL,
 		TemplateName: p.TemplateName, TemplateVersion: p.TemplateVersion, TemplateDigest: p.TemplateDigest,
 		Inputs: p.Inputs, Source: p.Source, CreatedBy: p.CreatedBy,
-		CreatedAt: p.CreatedAt.UTC().Format(time.RFC3339),
+		CreatedAt: p.CreatedAt.UTC().Format(time.RFC3339), State: p.State,
 	}
+	if p.DraftExpiresAt != nil {
+		d.DraftExpiresAt = p.DraftExpiresAt.UTC().Format(time.RFC3339)
+	}
+	return d
+}
+
+// --- link_repo ---
+
+type linkRepoIn struct {
+	Name    string `json:"name" jsonschema:"the draft project's name (list_projects shows drafts with state client)"`
+	RepoURL string `json:"repo_url" jsonschema:"where the user pushed it, an https URL such as https://github.com/acme/ledger"`
+}
+
+type linkRepoOut struct {
+	Project projectDTO `json:"project"`
+	// Verified is whether the repository's .feanor/answers.json was read and
+	// matched the draft; note says how it was checked, or why not.
+	Verified bool   `json:"verified"`
+	Note     string `json:"note"`
+}
+
+func (h *handlers) linkRepo(ctx context.Context, req *mcp.CallToolRequest, in linkRepoIn) (*mcp.CallToolResult, linkRepoOut, error) {
+	l, err := h.d.Scaffold.LinkRepo(ctx, h.who(req), in.Name, in.RepoURL)
+	if err != nil {
+		return nil, linkRepoOut{}, err
+	}
+	return nil, linkRepoOut{Project: toDTO(l.Project), Verified: l.Verified, Note: l.Note}, nil
 }

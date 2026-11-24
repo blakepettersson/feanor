@@ -50,8 +50,9 @@ With it, Feanor applies any pending schema migrations on start ([goose](https://
 | `list_templates` | Standard templates and their inputs |
 | `list_providers` | Where projects can be created (each `--provider`), default first |
 | `preview_project` | Render a template (`name`, `name@version`, or `name@sha256:…` with the digest from `list_templates`) for a `provider` (default: the first) and, for a local or client one, a `directory`; returns repo settings, the destination, warnings, files, key files, `archive_digest` (client provider) and a `preview_id`. Writes nothing |
-| `create_project` | Create the repo from a `preview_id` and register it; `warnings` lists anything not applied (team access in a user account or with the local provider). A client provider instead returns `download_url` (single use), `archive_digest`, `command` (run it on the caller's machine: download, check, unpack, commit) and `expires_at` |
-| `list_projects` | Filter the catalog by owner, template, template version or name |
+| `create_project` | Create the repo from a `preview_id` and register it; `warnings` lists anything not applied (team access in a user account or with the local provider). A client provider instead returns `download_url` (single use), `archive_digest`, `command` (run it on the caller's machine: download, check, unpack, commit) and `expires_at`; the completed download registers the project as a draft (`state: client`, no `repo_url`) |
+| `list_projects` | Filter the catalog by owner, template, template version or name. Drafts show `state: client` and `draft_expires_at` |
+| `link_repo` | Claim a draft once it's pushed: records its `repo_url`. When a configured provider can read the repository, its `.feanor/answers.json` must match (`verified`); otherwise the URL is recorded as given, and `note` says so |
 | `get_project` | One project, with the template version and inputs it came from |
 | `get_context_for` | Map a repo URL, git remote (https, ssh or `git@host:owner/repo`), `owner/repo` or name to its project and owner |
 
@@ -100,6 +101,7 @@ feanor version
 | `--public-url` | | the address callers reach this server at, e.g. `https://feanor.corp.example`; client providers' links are `<public-url>/deliveries/<handle>`. Must be https |
 | `--insecure-public-url` | | allow a plain http `--public-url` (local setups and tests) |
 | `--delivery-ttl` | `1h` | how long a client provider's download link stays valid |
+| `--draft-ttl` | `720h` | how long a delivered project stays a draft, holding its name, unless claimed with `link_repo`. Only with a client provider |
 | `--max-deliveries` | `1000` | how many download links may exist before they expire (used ones count until they expire), across all callers; over it, `create_project` refuses. Only with a client provider |
 | `--allow-local-on-network` | | allow `local` providers while `--transport http` listens beyond loopback. Refused otherwise: a local provider writes callers' projects to this machine's disk, which is wrong for a shared server. For a server only you reach, e.g. a container whose port is published to localhost |
 | `--local-root` | | a further directory callers may ask a `local` provider to create projects under (repeatable; needs a `local` provider); nothing outside these and `--out` is written |

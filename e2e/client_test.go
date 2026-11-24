@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blakepettersson/feanor/internal/catalog"
 	"github.com/blakepettersson/feanor/internal/delivery"
 )
 
@@ -100,12 +101,80 @@ func TestClientProvider(t *testing.T) {
 	if out, err := runAsCaller(t, c.Command); err == nil || !strings.Contains(out, "already used") {
 		t.Errorf("second run: %v\n%s", err, out)
 	}
-	// Nothing is registered by a download yet.
+	// The completed download registered a draft, which holds the name.
 	listed := call[struct {
 		Projects []projectOut `json:"projects"`
-	}](t, cs, "list_projects", nil)
-	if len(listed.Projects) != 0 {
-		t.Errorf("list_projects = %+v", listed.Projects)
+	}](t, cs, "list_projects", nil).Projects
+	if len(listed) != 1 || listed[0].Name != "ledger" || listed[0].State != "client" || listed[0].RepoURL != "" || listed[0].Owner != "payments" {
+		t.Fatalf("list_projects = %+v", listed)
+	}
+	if exp, err := time.Parse(time.RFC3339, listed[0].DraftExpiresAt); err != nil || time.Until(exp) < 29*24*time.Hour {
+		t.Errorf("draft_expires_at %q (%v), want about 30 days away", listed[0].DraftExpiresAt, err)
+	}
+	if msg := toolError(t, cs, "preview_project", map[string]any{"template": "go-service", "inputs": inputs, "directory": dir}); !strings.Contains(msg, "already exists") {
+		t.Errorf("preview of a drafted name: %q", msg)
+	}
+
+	// Pushed somewhere no provider here can read: claimed, unchecked.
+	if msg := toolError(t, cs, "link_repo", map[string]any{"name": "nope", "repo_url": "https://code.example/acme/nope"}); !strings.Contains(msg, "no draft") {
+		t.Errorf("link_repo of an unknown name: %q", msg)
+	}
+	l := call[struct {
+		Project  projectOut `json:"project"`
+		Verified bool       `json:"verified"`
+		Note     string     `json:"note"`
+	}](t, cs, "link_repo", map[string]any{"name": "ledger", "repo_url": "https://code.example/acme/ledger"})
+	if l.Verified || !strings.Contains(l.Note, "not checked") || l.Project.State != "" || l.Project.RepoURL != "https://code.example/acme/ledger" || l.Project.DraftExpiresAt != "" {
+		t.Errorf("link_repo = %+v", l)
+	}
+	got := call[struct {
+		Project projectOut `json:"project"`
+	}](t, cs, "get_project", map[string]any{"id": listed[0].ID}).Project
+	if got.RepoURL != "https://code.example/acme/ledger" || got.State != "" {
+		t.Errorf("get_project after link = %+v", got)
+	}
+}
+
+func TestPostgresDrafts(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t, newDB(t))
+	// Postgres expires drafts by its own clock, so these are relative to now.
+	future, past := time.Now().Add(24*time.Hour), time.Now().Add(-time.Minute)
+	draft := func(id, name string, expires time.Time) catalog.Project {
+		p := project(id, name, "payments", "go-service", "0.3.0", 0)
+		p.RepoURL, p.State, p.DraftExpiresAt = "", catalog.StateClient, &expires
+		return p
+	}
+	for _, p := range []catalog.Project{draft("prj_live", "ledger", future), draft("prj_old", "billing", past)} {
+		if err := s.PutProject(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.GetProject(ctx, "prj_live")
+	if err != nil || got.State != catalog.StateClient || got.DraftExpiresAt == nil || !got.DraftExpiresAt.Equal(future.Truncate(time.Microsecond)) {
+		t.Fatalf("live draft = %+v, %v", got, err)
+	}
+	// An expired draft is invisible, and its name is free again.
+	if _, err := s.GetProject(ctx, "prj_old"); !errors.Is(err, catalog.ErrNotFound) {
+		t.Errorf("expired draft: %v", err)
+	}
+	if list, _ := s.ListProjects(ctx, catalog.Filter{}); len(list) != 1 || list[0].ID != "prj_live" {
+		t.Errorf("list = %+v", list)
+	}
+	if err := s.PutProject(ctx, project("prj_new", "billing", "payments", "go-service", "0.3.0", 0)); err != nil {
+		t.Errorf("the expired draft's name: %v", err)
+	}
+	// A live draft holds its name.
+	if err := s.PutProject(ctx, project("prj_dup", "Ledger", "payments", "go-service", "0.3.0", 0)); !errors.Is(err, catalog.ErrConflict) {
+		t.Errorf("a live draft's name: %v", err)
+	}
+	// Claiming clears the draft fields.
+	got.RepoURL, got.State, got.DraftExpiresAt = "https://github.com/acme/ledger", "", nil
+	if err := s.PutProject(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.GetProject(ctx, "prj_live"); got.State != "" || got.DraftExpiresAt != nil || got.RepoURL != "https://github.com/acme/ledger" {
+		t.Errorf("claimed = %+v", got)
 	}
 }
 

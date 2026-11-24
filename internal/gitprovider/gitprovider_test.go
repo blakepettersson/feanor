@@ -2,6 +2,7 @@ package gitprovider
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -625,5 +626,81 @@ func TestPlanWarningsAndDescribe(t *testing.T) {
 	}
 	if d := (Local{Root: "out", Roots: []string{"code"}}).Describe(); !strings.Contains(d.Where, filepath.Join(wd, "out")) || !strings.Contains(d.Where, filepath.Join(wd, "code")) {
 		t.Errorf("relative describe = %+v", d)
+	}
+}
+
+func TestGitHubReadFile(t *testing.T) {
+	answers := `{"template":"go-service","version":"0.3.0"}`
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			t.Errorf("no token on %s", r.URL.Path)
+		}
+		switch r.URL.Path {
+		case "/repos/acme/ledger/contents/.feanor/answers.json":
+		case "/repos/acme/empty":
+			// Readable, but without the file.
+			_, _ = w.Write([]byte(`{"full_name":"acme/empty"}`))
+			return
+		case "/repos/acme/limited/contents/.feanor/answers.json", "/repos/acme/limited":
+			// Rate limited: says nothing about whether it can be read.
+			http.Error(w, `{"message":"API rate limit exceeded"}`, http.StatusForbidden)
+			return
+		default:
+			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+			return
+		}
+		enc := base64.StdEncoding.EncodeToString([]byte(answers))
+		// GitHub wraps the content; split it to check the decoder copes.
+		_ = json.NewEncoder(w).Encode(map[string]string{"content": enc[:10] + "\n" + enc[10:], "encoding": "base64"})
+	}))
+	defer srv.Close()
+	// srv is http://127.0.0.1:port, so the web host is 127.0.0.1 (as for GitHub Enterprise).
+	g := GitHub{BaseURL: srv.URL, Token: "tok", Client: srv.Client()}
+
+	got, err := g.ReadFile(t.Context(), "https://127.0.0.1/acme/ledger.git", ".feanor/answers.json")
+	if err != nil || string(got) != answers {
+		t.Fatalf("ReadFile = %q, %v", got, err)
+	}
+	// A repository the token can't see is not readable; a readable one
+	// without the file is a plain error.
+	if _, err := g.ReadFile(t.Context(), "https://127.0.0.1/acme/missing", ".feanor/answers.json"); !errors.Is(err, ErrNotReadable) {
+		t.Errorf("unreadable repo: %v", err)
+	}
+	if _, err := g.ReadFile(t.Context(), "https://127.0.0.1/acme/empty", ".feanor/answers.json"); err == nil || errors.Is(err, ErrNotReadable) || !strings.Contains(err.Error(), "404") {
+		t.Errorf("readable repo without the file: %v", err)
+	}
+	if _, err := g.ReadFile(t.Context(), "https://127.0.0.1/acme/limited", ".feanor/answers.json"); err == nil || errors.Is(err, ErrNotReadable) {
+		t.Errorf("rate limited: %v", err)
+	}
+	for _, u := range []string{"https://elsewhere.example/acme/ledger", "https://127.0.0.1/acme", "https://127.0.0.1/acme/ledger/tree/main", "https://127.0.0.1/acme/.git", "https://127.0.0.1/acme/..", "https://127.0.0.1/../ledger", "https://127.0.0.1/acme/."} {
+		if _, err := g.ReadFile(t.Context(), u, ".feanor/answers.json"); err == nil || errors.Is(err, ErrNotReadable) {
+			t.Errorf("read %s: %v", u, err)
+		}
+	}
+	if len(paths) != 7 {
+		t.Errorf("requests %v: another host must not be asked, with the token", paths)
+	}
+
+	public := GitHub{}
+	for url, want := range map[string]bool{
+		"https://github.com/acme/ledger":     true,
+		"https://GitHub.com/acme/ledger.git": true,
+		"https://github.com/acme/ledger/":    true,
+		"http://github.com/acme/ledger":      false,
+		"https://tok@github.com/acme/ledger": false,
+		// On the host but not a repository: owned, so ReadFile refuses it.
+		"https://github.com/acme":             true,
+		"https://github.com/acme/ledger/tree": true,
+		"https://gitlab.com/acme/ledger":      false,
+		"https://api.github.com/acme/ledger":  false,
+	} {
+		if got := public.Owns(url); got != want {
+			t.Errorf("Owns(%s) = %v, want %v", url, got, want)
+		}
+	}
+	if !(GitHub{BaseURL: "https://ghe.corp.example/api/v3"}).Owns("https://ghe.corp.example/acme/ledger") {
+		t.Error("GitHub Enterprise: the web host is the API's host")
 	}
 }

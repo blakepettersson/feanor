@@ -5,13 +5,23 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // MemoryStore is an in-process Store. Data is lost on restart.
 type MemoryStore struct {
+	// Now is the clock drafts expire by; nil means time.Now.
+	Now      func() time.Time
 	mu       sync.RWMutex
 	projects map[string]Project
 	audit    []AuditEvent
+}
+
+func (s *MemoryStore) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -21,7 +31,12 @@ func NewMemoryStore() *MemoryStore {
 func (s *MemoryStore) PutProject(_ context.Context, p Project) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.now()
 	for id, existing := range s.projects {
+		if existing.Expired(now) && id != p.ID {
+			delete(s.projects, id)
+			continue
+		}
 		if strings.EqualFold(existing.Name, p.Name) && id != p.ID {
 			return ErrConflict
 		}
@@ -34,7 +49,7 @@ func (s *MemoryStore) GetProject(_ context.Context, id string) (Project, error) 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p, ok := s.projects[id]
-	if !ok {
+	if !ok || p.Expired(s.now()) {
 		return Project{}, ErrNotFound
 	}
 	return p, nil
@@ -44,8 +59,9 @@ func (s *MemoryStore) ListProjects(_ context.Context, f Filter) ([]Project, erro
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var out []Project
+	now := s.now()
 	for _, p := range s.projects {
-		if f.Matches(p) {
+		if f.Matches(p) && !p.Expired(now) {
 			out = append(out, p)
 		}
 	}

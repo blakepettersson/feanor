@@ -258,3 +258,94 @@ func (g GitHub) do(ctx context.Context, method, path string, body, out any) (int
 	}
 	return resp.StatusCode, nil
 }
+
+// webHost is the host repositories are browsed at: github.com for the
+// public API, the same host for GitHub Enterprise (https://ghe/api/v3).
+func (g GitHub) webHost() string {
+	base := g.BaseURL
+	if base == "" {
+		base = "https://api.github.com"
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return ""
+	}
+	if strings.EqualFold(u.Hostname(), "api.github.com") {
+		return "github.com"
+	}
+	return u.Hostname()
+}
+
+// onHost parses repoURL if it is an https URL, without credentials, on
+// this provider's host.
+func (g GitHub) onHost(repoURL string) (*url.URL, bool) {
+	u, err := url.Parse(repoURL)
+	if err != nil || u.Scheme != "https" || u.User != nil || !strings.EqualFold(u.Hostname(), g.webHost()) {
+		return nil, false
+	}
+	return u, true
+}
+
+// ownerRepo splits https://<host>/<owner>/<repo>[.git] on this provider's
+// host; ok is false for any other URL.
+func (g GitHub) ownerRepo(repoURL string) (owner, repo string, ok bool) {
+	u, ok := g.onHost(repoURL)
+	if !ok {
+		return "", "", false
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) != 2 {
+		return "", "", false
+	}
+	owner, repo = parts[0], strings.TrimSuffix(parts[1], ".git")
+	// "." and ".." survive PathEscape, and the API would resolve them to
+	// some other path whose 404 reads as an unreadable repository.
+	for _, seg := range []string{owner, repo} {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", "", false
+		}
+	}
+	return owner, repo, true
+}
+
+// Owns reports whether repoURL is on this provider's host, whatever its
+// path: a URL there that isn't a repository must fail ReadFile, not pass
+// as one no provider can check.
+func (g GitHub) Owns(repoURL string) bool {
+	_, ok := g.onHost(repoURL)
+	return ok
+}
+
+// ReadFile reads one file from the default branch through the contents
+// API, which returns it base64-encoded (files up to 1 MB).
+func (g GitHub) ReadFile(ctx context.Context, repoURL, path string) ([]byte, error) {
+	owner, repo, ok := g.ownerRepo(repoURL)
+	if !ok {
+		return nil, fmt.Errorf("%s is not a repository URL on %s; give https://%s/<owner>/<repo>", repoURL, g.webHost(), g.webHost())
+	}
+	var out struct {
+		Content  string `json:"content"`
+		Encoding string `json:"encoding"`
+	}
+	repoPath := "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo)
+	if status, err := g.do(ctx, http.MethodGet, repoPath+"/contents/"+path, nil, &out); err != nil {
+		// GitHub answers 404 both for a repository the token can't see and
+		// for a missing file; asking for the repository tells them apart.
+		// Only a 404 means unreadable: a 403 is also a rate limit or an SSO
+		// block, which says nothing about the repository and must not let
+		// it be linked unchecked.
+		if status == http.StatusNotFound || status == http.StatusForbidden {
+			if rs, rerr := g.do(ctx, http.MethodGet, repoPath, nil, nil); rs == http.StatusNotFound {
+				return nil, fmt.Errorf("%w: %s/%s: %w", ErrNotReadable, owner, repo, rerr)
+			}
+		}
+		return nil, err
+	}
+	if out.Encoding != "base64" {
+		return nil, fmt.Errorf("%s in %s/%s: unexpected encoding %q", path, owner, repo, out.Encoding)
+	}
+	// GitHub wraps the base64 at 60 columns.
+	return base64.StdEncoding.DecodeString(strings.ReplaceAll(out.Content, "\n", ""))
+}
+
+var _ RepoReader = GitHub{}
