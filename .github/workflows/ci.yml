@@ -15,6 +15,12 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Go caches: one key per kind of build, each saved by exactly one job, since a
+# cache entry can't be overwritten and the first job to finish would win.
+# -race is part of Go's build ID, so race objects are useless to a plain
+# build and the other way round: test writes go-race, e2e writes go-build
+# (both modules, normal build), and lint only restores go-build.
+# setup-go's own cache is off: it would save the same directories again.
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -24,6 +30,15 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-build-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/go.mod', 'e2e/go.sum') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-
       # Installed only: make lint runs it over both modules.
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
@@ -39,6 +54,16 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-race-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/go.mod', 'e2e/go.sum') }}
+          restore-keys: |
+            go-race-${{ runner.os }}-
+            go-build-${{ runner.os }}-
       - run: go test -race ./...
 
   e2e:
@@ -49,7 +74,13 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache-dependency-path: |
-            go.sum
-            e2e/go.sum
+          cache: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-build-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/go.mod', 'e2e/go.sum') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-
       - run: make test-e2e
