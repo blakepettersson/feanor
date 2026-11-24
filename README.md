@@ -86,7 +86,7 @@ feanor version
 | Flag | Default | |
 | --- | --- | --- |
 | `--transport` | `stdio` | `stdio` or `http` (Streamable HTTP at `/mcp`) |
-| `--addr` | `127.0.0.1:8080` | listen address for `http`; `:8080` listens on all interfaces (as in the container image) |
+| `--addr` | `127.0.0.1:8080` | listen address for `http`; `:8080` listens on all interfaces (as in the container image), which `local` providers allow only with `--allow-local-on-network` |
 | `--templates` | `./templates` | template directory |
 | `--template-ref` | | OCI template package to serve instead of `--templates` (repeatable), e.g. `ghcr.io/acme/templates/go-service:1.0`; pin with `@sha256:…` |
 | `--watch-packages` | `false` | serve the template packages named by `Package` resources (`deploy/k8s/crd-package.yaml`) in the server's own namespace, instead of `--templates`, and report each one's status; in-cluster or via kubeconfig |
@@ -97,6 +97,7 @@ feanor version
 | `--allow` | | template allow-list, comma-separated or repeated |
 | `--provider` | `local` | where projects can be created, as `[name=]kind[,key=value...]`; repeat for several, the first is the default. `local`: a git repository with one commit under `--out` or a directory the caller picks under a `--local-root` (plain files, with a warning, if git isn't installed or fails). `github`: settings `org`, `api` and `token-env` (the variable holding its token; default `GITHUB_TOKEN`), defaulting to `--github-org` and `--github-api`. E.g. `--provider local --provider work=github,org=acme` |
 | `--out` | `./out` | default directory for `local` providers (projects go to `<out>/<name>`); always allowed |
+| `--allow-local-on-network` | | allow `local` providers while `--transport http` listens beyond loopback. Refused otherwise: a local provider writes callers' projects to this machine's disk, which is wrong for a shared server. For a server only you reach, e.g. a container whose port is published to localhost |
 | `--local-root` | | a further directory callers may ask a `local` provider to create projects under (repeatable; needs a `local` provider); nothing outside these and `--out` is written |
 | `--github-org` | | org for `github`; empty uses the token's user |
 | `--github-api` | `https://api.github.com` | set for GitHub Enterprise; must be `https` (`http` only for localhost) |

@@ -120,7 +120,7 @@ func TestGitHubAPIMustBeHTTPS(t *testing.T) {
 		{"ftp://api.github.com", false},
 		{"api.github.com", false},
 	} {
-		o := serveOptions{transport: "http", providers: []string{"github"}, githubAPI: tc.api}
+		o := serveOptions{transport: "http", addr: ":8080", providers: []string{"github"}, githubAPI: tc.api}
 		if err := o.validate(); (err == nil) != tc.ok {
 			t.Errorf("%s: err = %v, want ok=%v", tc.api, err, tc.ok)
 		}
@@ -365,6 +365,69 @@ func TestBuildProvidersDefaultIsFirst(t *testing.T) {
 	}
 	if l, ok := got["local"].(gitprovider.Local); !ok || l.Root != o.outDir || !slices.Equal(l.Roots, []string{"/code"}) {
 		t.Errorf("local = %+v", got["local"])
+	}
+}
+
+func TestLocalProviderOnlyOnLoopback(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "tok")
+	for _, tc := range []struct {
+		transport, addr string
+		providers       []string
+		allow           bool
+		ok              bool
+	}{
+		{"http", "127.0.0.1:8080", []string{"local"}, false, true},
+		{"http", "[::1]:8080", []string{"local"}, false, true},
+		{"http", "localhost:8080", []string{"local"}, false, true},
+		{"stdio", ":8080", []string{"local"}, false, true},
+		{"http", ":8080", []string{"local"}, false, false},
+		{"http", "0.0.0.0:8080", []string{"laptop=local"}, false, false},
+		{"http", "10.0.0.5:8080", []string{"github", "local"}, false, false},
+		{"http", "feanor.corp:8080", []string{"local"}, false, false},
+		{"http", ":8080", []string{"local"}, true, true},
+		{"http", ":8080", []string{"github"}, false, true},
+		// The override alone does nothing, so it is refused.
+		{"http", ":8080", []string{"github"}, true, false},
+		{"stdio", ":8080", []string{"local"}, true, false},
+	} {
+		o := serveOptions{transport: tc.transport, addr: tc.addr, providers: tc.providers, allowNetLocal: tc.allow, githubAPI: "https://api.github.com"}
+		err := o.validate()
+		if (err == nil) != tc.ok {
+			t.Errorf("%s %s %v allow=%v: err = %v, want ok=%v", tc.transport, tc.addr, tc.providers, tc.allow, err, tc.ok)
+		}
+		// Each refusal has its own reason: a misplaced override, or a
+		// local provider beyond loopback.
+		want := "listens beyond loopback"
+		if tc.allow {
+			want = "applies only"
+		}
+		if err != nil && (!strings.Contains(err.Error(), "--allow-local-on-network") || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%s %v allow=%v: the error should name the override and say %q: %v", tc.addr, tc.providers, tc.allow, want, err)
+		}
+	}
+}
+
+func TestAddrMustBeHostPort(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "tok")
+	for _, tc := range []struct {
+		transport, addr string
+		providers       []string
+		ok              bool
+	}{
+		{"http", "8080", []string{"github"}, false},
+		{"http", "8080", []string{"local"}, false},
+		{"http", "127.0.0.1", []string{"local"}, false},
+		{"http", ":8080", []string{"github"}, true},
+		{"stdio", "8080", []string{"local"}, true},
+	} {
+		o := serveOptions{transport: tc.transport, addr: tc.addr, providers: tc.providers, githubAPI: "https://api.github.com"}
+		err := o.validate()
+		if (err == nil) != tc.ok {
+			t.Errorf("%s %s %v: err = %v, want ok=%v", tc.transport, tc.addr, tc.providers, err, tc.ok)
+		}
+		if err != nil && !strings.Contains(err.Error(), "want host:port") {
+			t.Errorf("%s %s: the error should say what --addr wants: %v", tc.transport, tc.addr, err)
+		}
 	}
 }
 
