@@ -42,7 +42,7 @@ const (
 	// package; a registry could otherwise make one load fetch without end.
 	maxReferrers = 32
 	// maxBundleBytes bounds one bundle; real ones are a few KiB.
-	maxBundleBytes = 1 << 20
+	maxBundleBytes = 1 * 1024 * 1024
 	// tufAttemptTimeout bounds the wait for response headers on one attempt
 	// at a Sigstore TUF download, so a stalled attempt is retried (see
 	// tufTransport). sigstore-go's default client has no timeout and its

@@ -21,6 +21,7 @@ internal/kube/             the ONLY package importing client-go: watches Package
 internal/scaffold/         the use case: ListTemplates, Preview, Create
 internal/catalog/          Project, Store interface, MemoryStore, audit events
 internal/catalog/postgres/ Postgres Store (pgx); goose migrations in migrations/, embedded and applied on start
+internal/bundle/           reproducible tar.gz of a rendered project, validated for unpacking on a caller's machine (client provider)
 internal/gitprovider/      Provider interface; Local (writes to ./out) and GitHub (REST, stdlib only)
 internal/principal/        identity seam; StubResolver for the MVP
 internal/mcpserver/        the ONLY package importing the MCP SDK; tool definitions and DTOs
