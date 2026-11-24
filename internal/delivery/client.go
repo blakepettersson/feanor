@@ -108,7 +108,7 @@ func (c Client) CreateRepository(ctx context.Context, spec templates.RepoSpec, f
 	}
 	handle := newHandle()
 	d := Delivery{
-		HandleHash: HashHandle(handle), PreviewID: opts.Preview, Name: spec.Name, Digest: a.Digest,
+		HandleHash: HashHandle(handle), PreviewID: opts.Preview, Name: spec.Name, Digest: a.Digest, CreatedBy: opts.CreatedBy,
 		CreatedAt: now, ExpiresAt: now.Add(c.TTL),
 	}
 	if err := c.Store.PutDelivery(ctx, d); err != nil {

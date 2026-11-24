@@ -55,6 +55,8 @@ type projectOut struct {
 	TemplateDigest  string         `json:"template_digest"`
 	Inputs          map[string]any `json:"inputs"`
 	CreatedBy       string         `json:"created_by"`
+	State           string         `json:"state"`
+	DraftExpiresAt  string         `json:"draft_expires_at"`
 }
 
 // startStdio runs the feanor binary as an MCP server over stdio, the way a

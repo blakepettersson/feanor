@@ -49,11 +49,12 @@ type serveOptions struct {
 	allowNetLocal   bool
 	publicURL       string
 	insecurePublic  bool
-	// deliverySet is whether --delivery-ttl or --max-deliveries was given,
-	// since both have defaults.
+	// deliverySet is whether --delivery-ttl, --max-deliveries or
+	// --draft-ttl was given, since all have defaults.
 	deliverySet   bool
 	deliveryTTL   time.Duration
 	maxDeliveries int
+	draftTTL      time.Duration
 	outDir        string
 	githubOrg     string
 	githubAPI     string
@@ -86,7 +87,7 @@ create_project returns a single-use link (under --public-url, served at
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			o.templatesSet = cmd.Flags().Changed("templates")
-			o.deliverySet = cmd.Flags().Changed("delivery-ttl") || cmd.Flags().Changed("max-deliveries")
+			o.deliverySet = cmd.Flags().Changed("delivery-ttl") || cmd.Flags().Changed("max-deliveries") || cmd.Flags().Changed("draft-ttl")
 			if err := o.validate(); err != nil {
 				return err
 			}
@@ -111,6 +112,7 @@ create_project returns a single-use link (under --public-url, served at
 	f.StringVar(&o.publicURL, "public-url", "", "the address callers reach this server at, e.g. https://feanor.corp.example; client providers' download links start with it")
 	f.BoolVar(&o.insecurePublic, "insecure-public-url", false, "allow a plain http --public-url (local setups and tests); links then travel unencrypted")
 	f.DurationVar(&o.deliveryTTL, "delivery-ttl", time.Hour, "how long a client provider's download link stays valid")
+	f.DurationVar(&o.draftTTL, "draft-ttl", scaffold.DefaultDraftTTL, "how long a project a client provider delivered stays a draft in the catalog, holding its name, unless claimed with link_repo")
 	f.IntVar(&o.maxDeliveries, "max-deliveries", 1000, "how many client provider download links may exist before they expire, used or not, across all callers")
 	f.StringVar(&o.githubOrg, "github-org", "", "GitHub org to create repos in (empty: the token's user)")
 	f.StringVar(&o.githubAPI, "github-api", "https://api.github.com", "GitHub API base URL (set for GitHub Enterprise)")
@@ -190,7 +192,7 @@ func (o *serveOptions) validate() error {
 func (o *serveOptions) validateClient(hasClient bool) error {
 	if !hasClient {
 		if o.publicURL != "" || o.insecurePublic || o.deliverySet {
-			return errors.New("--public-url, --insecure-public-url, --delivery-ttl and --max-deliveries apply only to a client provider (--provider client)")
+			return errors.New("--public-url, --insecure-public-url, --delivery-ttl, --max-deliveries and --draft-ttl apply only to a client provider (--provider client)")
 		}
 		return nil
 	}
@@ -210,8 +212,8 @@ func (o *serveOptions) validateClient(hasClient bool) error {
 		return fmt.Errorf("--public-url %q must be https", o.publicURL)
 	case u.Scheme == "https" && o.insecurePublic:
 		return errors.New("--insecure-public-url applies only to an http --public-url")
-	case o.deliveryTTL <= 0 || o.maxDeliveries <= 0:
-		return errors.New("--delivery-ttl and --max-deliveries must be positive")
+	case o.deliveryTTL <= 0 || o.maxDeliveries <= 0 || o.draftTTL <= 0:
+		return errors.New("--delivery-ttl, --max-deliveries and --draft-ttl must be positive")
 	}
 	return nil
 }
@@ -321,8 +323,9 @@ func (o *serveOptions) run(ctx context.Context) (err error) {
 		DefaultProvider: defaultProvider,
 		// Hermetic: no time, randomness or env lookups, so renders are
 		// reproducible and templates cannot read the server's environment.
-		Funcs:   sprig.HermeticTxtFuncMap(),
-		Allowed: o.allowed,
+		Funcs:    sprig.HermeticTxtFuncMap(),
+		Allowed:  o.allowed,
+		DraftTTL: o.draftTTL,
 	}
 
 	// MVP: no authentication. Under stdio the caller is the local user.
@@ -340,7 +343,17 @@ func (o *serveOptions) run(ctx context.Context) (err error) {
 		replica, _ := os.Hostname()
 		downloads = delivery.Handler{
 			Store: deliveries,
-			Files: svc.Files,
+			Prepare: func(ctx context.Context, previewID, createdBy string) (delivery.Prepared, error) {
+				d, err := svc.Deliver(ctx, previewID, createdBy)
+				// Only these are fixed by a new preview; others may pass.
+				for _, stale := range []error{scaffold.ErrNameTaken, scaffold.ErrTemplateChanged, scaffold.ErrBadPreview, scaffold.ErrUnknownProvider, scaffold.ErrNotAllowed} {
+					if errors.Is(err, stale) {
+						err = fmt.Errorf("%w: %w", delivery.ErrStale, err)
+						break
+					}
+				}
+				return delivery.Prepared{Files: d.Files, Register: d.Register}, err
+			},
 			// The link holder is anonymous; the replica says which pod served it.
 			Audit: func(ctx context.Context, action, subject string, details map[string]any) {
 				details["replica"] = replica

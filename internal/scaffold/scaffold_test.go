@@ -73,12 +73,15 @@ func newService(t *testing.T) (*Service, *mapSource, *catalog.MemoryStore, strin
 	t.Helper()
 	src := &mapSource{builds: []fstest.MapFS{newFS()}}
 	store := catalog.NewMemoryStore()
+	// The catalog's clock is the service's, so drafts expire by test time.
+	store.Now = func() time.Time { return time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC) }
 	out := t.TempDir()
 	return &Service{
 		Templates:       src,
 		Catalog:         store,
 		Providers:       map[string]gitprovider.Provider{"local": gitprovider.Local{Root: out}},
 		DefaultProvider: "local",
+		DraftTTL:        30 * 24 * time.Hour,
 		Now:             func() time.Time { return time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC) },
 	}, src, store, out
 }
@@ -457,7 +460,8 @@ func (*downloadProvider) Describe() gitprovider.Description {
 
 func TestCreateHandsBackADownload(t *testing.T) {
 	ctx := context.Background()
-	svc, _, store, _ := newService(t)
+	svc, src, store, _ := newService(t)
+	src.origin = templates.Origin{Repository: "reg.test/acme/svc", ManifestDigest: "sha256:ccc", Signer: "https://github.com/acme/ci"}
 	dp := &downloadProvider{}
 	svc.Providers = map[string]gitprovider.Provider{"laptop": dp}
 	svc.DefaultProvider = "laptop"
@@ -487,12 +491,207 @@ func TestCreateHandsBackADownload(t *testing.T) {
 		t.Errorf("audit = %+v", a)
 	}
 
-	// Files renders the same preview again, as the download does.
-	files, err := svc.Files(ctx, pv.PreviewID)
-	if err != nil || fmt.Sprintf("sha256:%d-files", len(files)) != pv.ArchiveDigest {
-		t.Errorf("Files = %d files, %v", len(files), err)
+	// Deliver renders the same preview again, as the download does, and
+	// Register records a draft that holds the name.
+	d, err := svc.Deliver(ctx, pv.PreviewID, "dev")
+	if err != nil || fmt.Sprintf("sha256:%d-files", len(d.Files)) != pv.ArchiveDigest {
+		t.Fatalf("Deliver = %d files, %v", len(d.Files), err)
 	}
-	if _, err := svc.Files(ctx, "pv2_garbage"); !errors.Is(err, ErrBadPreview) {
-		t.Errorf("Files(garbage) = %v", err)
+	if _, err := svc.Deliver(ctx, "pv2_garbage", "dev"); !errors.Is(err, ErrBadPreview) {
+		t.Errorf("Deliver(garbage) = %v", err)
+	}
+	if err := d.Register(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := store.ListProjects(ctx, catalog.Filter{Name: "ledger"})
+	if len(got) != 1 || got[0].State != catalog.StateClient || got[0].RepoURL != "" || got[0].CreatedBy != "dev" || got[0].Owner != "o" ||
+		got[0].DraftExpiresAt == nil || !got[0].DraftExpiresAt.Equal(svc.now().Add(svc.DraftTTL)) {
+		t.Fatalf("draft = %+v", got)
+	}
+	// The draft's audit event says which package it came from, as a create's does.
+	var drafted map[string]any
+	for _, e := range store.Audit() {
+		if e.Action == "project.draft" {
+			drafted = e.Details
+		}
+	}
+	if drafted["manifest_digest"] != "sha256:ccc" || drafted["package_repository"] != "reg.test/acme/svc" || drafted["signer"] != "https://github.com/acme/ci" {
+		t.Errorf("draft audit = %v", drafted)
+	}
+	// The draft holds the name: another preview, create or download of it fails.
+	if _, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "o"}, PreviewOptions{Directory: "/code"}); !errors.Is(err, ErrNameTaken) || !strings.Contains(err.Error(), "link_repo") {
+		t.Errorf("preview of a drafted name: %v", err)
+	}
+	if _, err := svc.Deliver(ctx, pv.PreviewID, "dev"); !errors.Is(err, ErrNameTaken) {
+		t.Errorf("deliver of a drafted name: %v", err)
+	}
+	if err := d.Register(ctx); !errors.Is(err, ErrNameTaken) {
+		t.Errorf("registering twice: %v", err)
+	}
+}
+
+// readerProvider is a provider that can read one repository's answers.
+type readerProvider struct {
+	fakeProvider
+	host    string
+	answers []byte
+	err     error
+}
+
+func (r *readerProvider) Owns(repoURL string) bool {
+	return strings.HasPrefix(repoURL, "https://"+r.host+"/")
+}
+func (r *readerProvider) ReadFile(_ context.Context, _, path string) ([]byte, error) {
+	if path != templates.AnswersPath {
+		return nil, fmt.Errorf("unexpected path %s", path)
+	}
+	return r.answers, r.err
+}
+
+func TestLinkRepo(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC)
+	newDraft := func(t *testing.T) (*Service, *catalog.MemoryStore, *readerProvider, catalog.Project) {
+		t.Helper()
+		svc, _, store, _ := newService(t)
+		store.Now = func() time.Time { return now }
+		svc.DraftTTL = 30 * 24 * time.Hour
+		gh := &readerProvider{host: "github.com"}
+		gh.kind = "github"
+		svc.Providers = map[string]gitprovider.Provider{"laptop": &downloadProvider{}, "work": gh}
+		svc.DefaultProvider = "laptop"
+		pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "o"}, PreviewOptions{Directory: "/code"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := svc.Deliver(ctx, pv.PreviewID, "dev")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Register(ctx); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := store.ListProjects(ctx, catalog.Filter{Name: "ledger"})
+		answers, _ := json.Marshal(templates.Answers{Template: got[0].TemplateName, Version: got[0].TemplateVersion, Digest: got[0].TemplateDigest, Inputs: got[0].Inputs})
+		gh.answers = answers
+		return svc, store, gh, got[0]
+	}
+
+	t.Run("checked through a provider", func(t *testing.T) {
+		svc, store, _, draft := newDraft(t)
+		l, err := svc.LinkRepo(ctx, who, "Ledger", "https://github.com/acme/ledger")
+		if err != nil || !l.Verified || !strings.Contains(l.Note, "matches") {
+			t.Fatalf("link = %+v, %v", l, err)
+		}
+		p, err := store.GetProject(ctx, draft.ID)
+		if err != nil || p.State != "" || p.DraftExpiresAt != nil || p.RepoURL != "https://github.com/acme/ledger" {
+			t.Errorf("project = %+v, %v", p, err)
+		}
+		// Claimed, it no longer expires.
+		store.Now = func() time.Time { return now.Add(365 * 24 * time.Hour) }
+		if _, err := store.GetProject(ctx, draft.ID); err != nil {
+			t.Errorf("a claimed project expired: %v", err)
+		}
+		if _, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger"); !errors.Is(err, ErrNoDraft) {
+			t.Errorf("linking twice: %v", err)
+		}
+	})
+	t.Run("answers that don't match", func(t *testing.T) {
+		svc, store, gh, draft := newDraft(t)
+		gh.answers = []byte(`{"template":"svc","version":"1.0.0","digest":"sha256:other","inputs":{"name":"ledger","owner":"o"}}`)
+		if _, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger"); !errors.Is(err, ErrRepoMismatch) {
+			t.Errorf("mismatch: %v", err)
+		}
+		gh.answers = []byte(`not json`)
+		if _, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger"); !errors.Is(err, ErrRepoMismatch) {
+			t.Errorf("bad json: %v", err)
+		}
+		gh.err = errors.New("404 Not Found")
+		if _, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger"); err == nil || !strings.Contains(err.Error(), "push the project first") {
+			t.Errorf("unreadable: %v", err)
+		}
+		if p, _ := store.GetProject(ctx, draft.ID); p.State != catalog.StateClient {
+			t.Errorf("a refused link changed the draft: %+v", p)
+		}
+	})
+	t.Run("a repository the provider can't see", func(t *testing.T) {
+		svc, _, gh, _ := newDraft(t)
+		gh.err = fmt.Errorf("%w: alice/ledger", gitprovider.ErrNotReadable)
+		l, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/alice/ledger")
+		if err != nil || l.Verified || !strings.Contains(l.Note, "can't read") || l.Project.RepoURL != "https://github.com/alice/ledger" {
+			t.Errorf("link = %+v, %v", l, err)
+		}
+	})
+	t.Run("a host no provider reads", func(t *testing.T) {
+		svc, _, _, _ := newDraft(t)
+		l, err := svc.LinkRepo(ctx, who, "ledger", "https://gitlab.example/acme/ledger")
+		if err != nil || l.Verified || !strings.Contains(l.Note, "not checked") || l.Project.RepoURL != "https://gitlab.example/acme/ledger" {
+			t.Errorf("link = %+v, %v", l, err)
+		}
+	})
+	t.Run("refused inputs", func(t *testing.T) {
+		svc, _, _, _ := newDraft(t)
+		for _, tc := range []struct{ name, url, want string }{
+			{"ledger", "http://github.com/acme/ledger", "https URL"},
+			{"ledger", "https://tok@github.com/acme/ledger", "https URL"},
+			{"ledger", "https://github.com/acme/ledger?x=1", "https URL"},
+			{"ledger", "github.com/acme/ledger", "https URL"},
+			{"ledger", "https://gitlab.example/", "https URL"},
+			{"other", "https://github.com/acme/other", "no draft"},
+			{"", "https://github.com/acme/ledger", "name is required"},
+			{"  ", "https://github.com/acme/ledger", "name is required"},
+			{"ledger", "https://github.com/" + strings.Repeat("a", maxLinkURL), "too long"},
+		} {
+			if _, err := svc.LinkRepo(ctx, who, tc.name, tc.url); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s %s: %v, want %q", tc.name, tc.url, err, tc.want)
+			}
+		}
+	})
+	t.Run("a project with a repository isn't a draft", func(t *testing.T) {
+		svc, store, _, _ := newDraft(t)
+		if err := store.PutProject(ctx, catalog.Project{ID: "prj_x", Name: "billing", RepoURL: "https://github.com/acme/billing"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.LinkRepo(ctx, who, "billing", "https://github.com/acme/elsewhere"); !errors.Is(err, ErrNoDraft) ||
+			!strings.Contains(err.Error(), "already linked to https://github.com/acme/billing") {
+			t.Errorf("relinking a real project: %v", err)
+		}
+	})
+	t.Run("an expired draft frees its name", func(t *testing.T) {
+		svc, store, _, _ := newDraft(t)
+		store.Now = func() time.Time { return now.Add(svc.DraftTTL) }
+		if _, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger"); !errors.Is(err, ErrNoDraft) {
+			t.Errorf("an expired draft was claimed: %v", err)
+		}
+		if err := store.PutProject(ctx, catalog.Project{ID: "prj_new", Name: "ledger", RepoURL: "https://github.com/acme/ledger"}); err != nil {
+			t.Errorf("the name stayed taken: %v", err)
+		}
+	})
+}
+
+func TestDraftWithoutTTL(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC)
+	svc, _, store, _ := newService(t)
+	store.Now = func() time.Time { return now }
+	svc.Now = func() time.Time { return now }
+	svc.DraftTTL = 0
+	svc.Providers = map[string]gitprovider.Provider{"laptop": &downloadProvider{}}
+	svc.DefaultProvider = "laptop"
+	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "o"}, PreviewOptions{Directory: "/code"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := svc.Deliver(ctx, pv.PreviewID, "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Register(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Unset, the TTL falls back to the default rather than expiring the draft at once.
+	got, _ := store.ListProjects(ctx, catalog.Filter{Name: "ledger"})
+	if len(got) != 1 || got[0].DraftExpiresAt == nil || !got[0].DraftExpiresAt.Equal(now.Add(DefaultDraftTTL)) {
+		t.Errorf("draft = %+v", got)
 	}
 }

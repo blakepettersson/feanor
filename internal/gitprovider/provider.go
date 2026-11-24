@@ -64,6 +64,8 @@ type Options struct {
 	// renders again later (a client provider streams the archive at
 	// download).
 	Preview string
+	// CreatedBy is who asked, for a provider that records it.
+	CreatedBy string
 }
 
 // Destination is where a repository would be created, and what of its spec
@@ -84,6 +86,21 @@ type Provider interface {
 	CreateRepository(ctx context.Context, spec templates.RepoSpec, files []templates.File, opts Options) (Repository, error)
 	// Describe is what a caller choosing a provider sees.
 	Describe() Description
+}
+
+// ErrNotReadable is returned by RepoReader.ReadFile when the repository
+// itself can't be seen with this provider's credentials (private to
+// someone else, or missing), as opposed to a file missing from a
+// repository it can read.
+var ErrNotReadable = errors.New("repository not readable with this provider's credentials")
+
+// RepoReader is a provider that can read files from repositories it
+// reaches, so a repository someone claims can be checked against what was
+// created.
+type RepoReader interface {
+	// Owns reports whether repoURL is on a host this provider reaches.
+	Owns(repoURL string) bool
+	ReadFile(ctx context.Context, repoURL, path string) ([]byte, error)
 }
 
 // Description describes a provider for list_providers.

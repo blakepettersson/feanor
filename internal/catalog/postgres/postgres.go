@@ -82,22 +82,34 @@ func jsonObject(m map[string]any) ([]byte, error) {
 	return json.Marshal(m)
 }
 
-const cols = `id, name, owner, repo_url, template_name, template_version, template_digest, inputs, source, created_by, created_at`
+const cols = `id, name, owner, repo_url, template_name, template_version, template_digest, inputs, source, created_by, created_at, state, draft_expires_at`
+
+// visible hides expired drafts from every read; PutProject deletes them.
+const visible = `(draft_expires_at IS NULL OR draft_expires_at > now())`
 
 func (s *Store) PutProject(ctx context.Context, p catalog.Project) error {
 	inputs, err := jsonObject(p.Inputs)
 	if err != nil {
 		return err
 	}
-	_, err = s.pool.Exec(ctx, `
-		INSERT INTO projects (`+cols+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-		ON CONFLICT (id) DO UPDATE SET
-			name = EXCLUDED.name, owner = EXCLUDED.owner, repo_url = EXCLUDED.repo_url,
-			template_name = EXCLUDED.template_name, template_version = EXCLUDED.template_version,
-			template_digest = EXCLUDED.template_digest, inputs = EXCLUDED.inputs, source = EXCLUDED.source`,
-		p.ID, p.Name, p.Owner, p.RepoURL, p.TemplateName, p.TemplateVersion, p.TemplateDigest,
-		inputs, p.Source, p.CreatedBy, p.CreatedAt)
+	// Expired drafts go first, in the same transaction, so their names are
+	// free for this insert.
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM projects WHERE draft_expires_at <= now() AND id <> $1`, p.ID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			INSERT INTO projects (`+cols+`)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+			ON CONFLICT (id) DO UPDATE SET
+				name = EXCLUDED.name, owner = EXCLUDED.owner, repo_url = EXCLUDED.repo_url,
+				template_name = EXCLUDED.template_name, template_version = EXCLUDED.template_version,
+				template_digest = EXCLUDED.template_digest, inputs = EXCLUDED.inputs, source = EXCLUDED.source,
+				state = EXCLUDED.state, draft_expires_at = EXCLUDED.draft_expires_at`,
+			p.ID, p.Name, p.Owner, p.RepoURL, p.TemplateName, p.TemplateVersion, p.TemplateDigest,
+			inputs, p.Source, p.CreatedBy, p.CreatedAt, p.State, p.DraftExpiresAt)
+		return err
+	})
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" { // unique_violation (name)
 		return catalog.ErrConflict
@@ -106,7 +118,7 @@ func (s *Store) PutProject(ctx context.Context, p catalog.Project) error {
 }
 
 func (s *Store) GetProject(ctx context.Context, id string) (catalog.Project, error) {
-	row := s.pool.QueryRow(ctx, `SELECT `+cols+` FROM projects WHERE id = $1`, id)
+	row := s.pool.QueryRow(ctx, `SELECT `+cols+` FROM projects WHERE id = $1 AND `+visible, id)
 	p, err := scan(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Project{}, catalog.ErrNotFound
@@ -115,7 +127,7 @@ func (s *Store) GetProject(ctx context.Context, id string) (catalog.Project, err
 }
 
 func (s *Store) ListProjects(ctx context.Context, f catalog.Filter) ([]catalog.Project, error) {
-	var where []string
+	where := []string{visible}
 	var args []any
 	add := func(cond string, v any) {
 		args = append(args, v)
@@ -136,10 +148,7 @@ func (s *Store) ListProjects(ctx context.Context, f catalog.Filter) ([]catalog.P
 	if f.TemplateVersion != "" {
 		add("template_version = $%d", f.TemplateVersion)
 	}
-	q := `SELECT ` + cols + ` FROM projects`
-	if len(where) > 0 {
-		q += " WHERE " + strings.Join(where, " AND ")
-	}
+	q := `SELECT ` + cols + ` FROM projects WHERE ` + strings.Join(where, " AND ")
 	args = append(args, f.EffectiveLimit())
 	q += fmt.Sprintf(" ORDER BY created_at DESC, name LIMIT $%d", len(args))
 
@@ -174,7 +183,7 @@ func scan(row pgx.Row) (catalog.Project, error) {
 	var p catalog.Project
 	var inputs []byte
 	err := row.Scan(&p.ID, &p.Name, &p.Owner, &p.RepoURL, &p.TemplateName, &p.TemplateVersion,
-		&p.TemplateDigest, &inputs, &p.Source, &p.CreatedBy, &p.CreatedAt)
+		&p.TemplateDigest, &inputs, &p.Source, &p.CreatedBy, &p.CreatedAt, &p.State, &p.DraftExpiresAt)
 	if err != nil {
 		return p, err
 	}
@@ -196,9 +205,9 @@ func (s *Store) PutDelivery(ctx context.Context, d delivery.Delivery) error {
 			return err
 		}
 		_, err := tx.Exec(ctx, `
-			INSERT INTO deliveries (handle_hash, preview_id, name, archive_digest, created_at, expires_at)
-			VALUES ($1,$2,$3,$4,$5,$6)`,
-			d.HandleHash, d.PreviewID, d.Name, d.Digest, d.CreatedAt, d.ExpiresAt)
+			INSERT INTO deliveries (handle_hash, preview_id, name, archive_digest, created_at, expires_at, created_by)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+			d.HandleHash, d.PreviewID, d.Name, d.Digest, d.CreatedAt, d.ExpiresAt, d.CreatedBy)
 		return err
 	})
 }
@@ -208,9 +217,9 @@ func (s *Store) GetDelivery(ctx context.Context, handleHash string) (delivery.De
 	var used *time.Time
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
-			SELECT preview_id, name, archive_digest, created_at, expires_at, used_at
+			SELECT preview_id, name, archive_digest, created_at, expires_at, used_at, created_by
 			FROM deliveries WHERE handle_hash = $1`, handleHash).
-			Scan(&d.PreviewID, &d.Name, &d.Digest, &d.CreatedAt, &d.ExpiresAt, &used)
+			Scan(&d.PreviewID, &d.Name, &d.Digest, &d.CreatedAt, &d.ExpiresAt, &used, &d.CreatedBy)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return delivery.Delivery{}, delivery.ErrNotFound

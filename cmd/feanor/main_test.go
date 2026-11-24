@@ -453,12 +453,12 @@ func TestClientProviderFlags(t *testing.T) {
 		{"ftp", "http", []string{"client"}, "ftp://feanor.corp.example", false, "must be https"},
 		{"insecure with https", "http", []string{"client"}, "https://feanor.corp.example", true, "applies only to an http"},
 		{"public url without a client provider", "http", []string{"local"}, "https://feanor.corp.example", false, "apply only to a client provider"},
-		{"delivery flags without a client provider", "http", []string{"local"}, "", false, "--max-deliveries apply only"},
+		{"delivery flags without a client provider", "http", []string{"local"}, "", false, "--draft-ttl apply only"},
 		{"client takes no settings", "http", []string{"client,ttl=1h"}, "https://feanor.corp.example", false, "--public-url, --delivery-ttl"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o := serveOptions{transport: tc.transport, addr: "127.0.0.1:8080", providers: tc.providers, publicURL: tc.publicURL,
-				insecurePublic: tc.insecure, deliveryTTL: time.Hour, maxDeliveries: 10, githubAPI: "https://api.github.com",
+				insecurePublic: tc.insecure, deliveryTTL: time.Hour, maxDeliveries: 10, draftTTL: time.Hour, githubAPI: "https://api.github.com",
 				deliverySet: tc.name == "delivery flags without a client provider"}
 			err := o.validate()
 			switch {
@@ -483,6 +483,7 @@ func TestDeliveryFlagsNeedAClientProvider(t *testing.T) {
 	}{
 		{"--delivery-ttl=2h", true},
 		{"--max-deliveries=5", true},
+		{"--draft-ttl=48h", true},
 		{"", false},
 	} {
 		// Cancelled, so that if the flag were accepted the server stops

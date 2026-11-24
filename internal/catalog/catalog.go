@@ -15,6 +15,12 @@ import (
 	"time"
 )
 
+// StateClient marks a draft: a project a client provider handed to a
+// caller, which lives on their machine until it is pushed and claimed
+// (link_repo, or discovery). It has no repo URL, and it disappears at
+// DraftExpiresAt unless claimed, freeing its name.
+const StateClient = "client"
+
 // Where a project record came from.
 const (
 	SourceFeanor     = "feanor"     // created through Feanor
@@ -39,6 +45,16 @@ type Project struct {
 	Source          string         `json:"source"`
 	CreatedBy       string         `json:"created_by"`
 	CreatedAt       time.Time      `json:"created_at"`
+	// State is StateClient for a draft, empty for a project with a repository.
+	State string `json:"state,omitempty"`
+	// DraftExpiresAt is when an unclaimed draft is dropped; nil otherwise.
+	DraftExpiresAt *time.Time `json:"draft_expires_at,omitempty"`
+}
+
+// Expired reports whether p is a draft past its expiry. Stores hide
+// expired drafts and free their names.
+func (p Project) Expired(now time.Time) bool {
+	return p.DraftExpiresAt != nil && !now.Before(*p.DraftExpiresAt)
 }
 
 // Filter narrows ListProjects. Empty fields match everything.
@@ -87,10 +103,11 @@ type AuditEvent struct {
 }
 
 // Store is the catalog's persistence. Implementations: MemoryStore (tests,
-// quick local runs) and postgres.Store.
+// quick local runs) and postgres.Store. Expired drafts are invisible to
+// every read, and PutProject removes them, so their names are free again.
 type Store interface {
 	// PutProject inserts or updates by ID. A different project with the same
-	// name returns ErrConflict.
+	// name returns ErrConflict, unless it is an expired draft.
 	PutProject(ctx context.Context, p Project) error
 	GetProject(ctx context.Context, id string) (Project, error)
 	// ListProjects returns matches, newest first.
