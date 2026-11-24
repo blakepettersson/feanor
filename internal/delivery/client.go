@@ -47,7 +47,7 @@ func (c Client) now() time.Time {
 }
 
 func (c Client) Describe() gitprovider.Description {
-	return gitprovider.Description{Kind: "client", Where: "your own machine: a single-use download link and a command that unpacks the project into a directory you name"}
+	return gitprovider.Description{Kind: "client", Where: "your own machine: a single-use download link and a command that unpacks the project into a new <repo name> folder inside a directory you name"}
 }
 
 // checkDirectory accepts an absolute POSIX path or one under ~. It is a
@@ -56,7 +56,7 @@ func (c Client) Describe() gitprovider.Description {
 func checkDirectory(dir string) error {
 	switch {
 	case dir == "":
-		return fmt.Errorf("%w: pass directory, the folder on your machine to create the project in (for example your current working directory)", ErrBadDirectory)
+		return fmt.Errorf("%w: pass directory, the parent folder on your machine; the project goes in a <repo name> subdirectory of it (for example your current working directory)", ErrBadDirectory)
 	case strings.ContainsFunc(dir, unicode.IsControl):
 		return fmt.Errorf("%w: it holds a control character", ErrBadDirectory)
 	case dir != "~" && !strings.HasPrefix(dir, "~/") && !strings.HasPrefix(dir, "/"):

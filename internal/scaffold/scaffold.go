@@ -84,8 +84,9 @@ const (
 type PreviewOptions struct {
 	// Provider names one of Service.Providers; empty means the default.
 	Provider string
-	// Directory is where a local provider creates the project, or where a
-	// client provider's caller unpacks it on their own machine.
+	// Directory is the parent directory: a local provider creates the
+	// project in <Directory>/<repo name>, and a client provider's caller
+	// unpacks it there on their own machine.
 	Directory string
 }
 

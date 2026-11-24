@@ -17,15 +17,13 @@ import (
 // clientCreateOut decodes create_project's output for a client provider by
 // its wire names.
 type clientCreateOut struct {
-	Project struct {
-		ID string `json:"id"`
-	} `json:"project"`
-	Warnings      []string `json:"warnings"`
-	Next          string   `json:"next"`
-	DownloadURL   string   `json:"download_url"`
-	ArchiveDigest string   `json:"archive_digest"`
-	Command       string   `json:"command"`
-	ExpiresAt     string   `json:"expires_at"`
+	Project       *struct{} `json:"project"`
+	Warnings      []string  `json:"warnings"`
+	Next          string    `json:"next"`
+	DownloadURL   string    `json:"download_url"`
+	ArchiveDigest string    `json:"archive_digest"`
+	Command       string    `json:"command"`
+	ExpiresAt     string    `json:"expires_at"`
 }
 
 // runAsCaller runs a download command with sh, as the caller's agent would
@@ -77,7 +75,7 @@ func TestClientProvider(t *testing.T) {
 	}
 
 	c := call[clientCreateOut](t, cs, "create_project", map[string]any{"preview_id": pv.PreviewID})
-	if c.ArchiveDigest != pv.ArchiveDigest || !strings.HasPrefix(c.DownloadURL, base+"/deliveries/") || c.Command == "" || c.Project.ID != "" {
+	if c.ArchiveDigest != pv.ArchiveDigest || !strings.HasPrefix(c.DownloadURL, base+"/deliveries/") || c.Command == "" || c.Project != nil {
 		t.Fatalf("create: %+v", c)
 	}
 	if exp, err := time.Parse(time.RFC3339, c.ExpiresAt); err != nil || time.Until(exp) < 50*time.Minute {
