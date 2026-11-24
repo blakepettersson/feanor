@@ -35,6 +35,8 @@ if not is_local(ctx):
 namespace = 'feanor-dev'
 registry_port = os.getenv('FEANOR_DEV_REGISTRY_PORT', '5001')  # 5000 is AirPlay on macOS
 registry = 'localhost:' + registry_port
+# Keep it on loopback: feanor refuses its local provider on a non-loopback
+# address unless --allow-local-on-network is passed.
 addr = os.getenv('FEANOR_DEV_ADDR', '127.0.0.1:8090')
 kubeconfig = '.dev/kubeconfig'
 templates = ['go-service', 'python-service']

@@ -44,6 +44,7 @@ type serveOptions struct {
 	allowed         []string
 	providers       []string
 	localRoots      []string
+	allowNetLocal   bool
 	outDir          string
 	githubOrg       string
 	githubAPI       string
@@ -65,7 +66,11 @@ unverified with --allow-unsigned.
 
 DATABASE_URL selects the Postgres catalog; unset, the catalog is in memory.
 GITHUB_TOKEN is the token for a github provider, unless its token-env names
-another variable.`,
+another variable.
+
+A local provider writes callers' projects to this machine's disk, so with
+--transport http it needs a loopback --addr (the default), or
+--allow-local-on-network for a server only you can reach.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			o.templatesSet = cmd.Flags().Changed("templates")
@@ -77,7 +82,7 @@ another variable.`,
 	}
 	f := cmd.Flags()
 	f.StringVar(&o.transport, "transport", "stdio", "stdio or http")
-	f.StringVar(&o.addr, "addr", "127.0.0.1:8080", "listen address for --transport http (use :8080 to listen on all interfaces, e.g. in a container)")
+	f.StringVar(&o.addr, "addr", "127.0.0.1:8080", "listen address for --transport http (use :8080 to listen on all interfaces, e.g. in a container; local providers then need --allow-local-on-network)")
 	f.StringVar(&o.templatesDir, "templates", "./templates", "directory of templates (one per subdirectory)")
 	f.StringArrayVar(&o.templateRefs, "template-ref", nil, "OCI template package to serve instead of --templates, e.g. ghcr.io/acme/templates/go-service:1.0 (repeat for more; pin with @sha256:…)")
 	f.BoolVar(&o.watchPackages, "watch-packages", false, "serve the template packages named by Package resources (in-cluster, or via kubeconfig), instead of --templates, and report each one's status")
@@ -88,6 +93,7 @@ another variable.`,
 	f.StringSliceVar(&o.allowed, "allow", nil, "template allow-list, comma-separated or repeated (empty allows all)")
 	f.StringArrayVar(&o.providers, "provider", []string{"local"}, "where projects can be created, as [name=]kind[,key=value...]: local, or github (settings org, api, token-env). Repeat for more; the first is the default. E.g. --provider local --provider work=github,org=acme")
 	f.StringVar(&o.outDir, "out", "./out", "default directory for local providers (projects go to <out>/<name>)")
+	f.BoolVar(&o.allowNetLocal, "allow-local-on-network", false, "allow local providers while --transport http listens beyond loopback; they write callers' projects to this machine's disk, so only for a server you alone reach (e.g. a container whose port is published to localhost)")
 	f.StringArrayVar(&o.localRoots, "local-root", nil, "a further directory local providers may create projects under, when a caller names one (repeatable); --out is always allowed")
 	f.StringVar(&o.githubOrg, "github-org", "", "GitHub org to create repos in (empty: the token's user)")
 	f.StringVar(&o.githubAPI, "github-api", "https://api.github.com", "GitHub API base URL (set for GitHub Enterprise)")
@@ -127,8 +133,24 @@ func (o *serveOptions) validate() error {
 	if err != nil {
 		return err
 	}
-	if len(o.localRoots) > 0 && !slices.ContainsFunc(specs, func(p providerSpec) bool { return p.kind == "local" }) {
+	hasLocal := slices.ContainsFunc(specs, func(p providerSpec) bool { return p.kind == "local" })
+	if len(o.localRoots) > 0 && !hasLocal {
 		return errors.New("--local-root needs a local provider (--provider local)")
+	}
+	if o.transport == "http" {
+		if _, _, err := net.SplitHostPort(o.addr); err != nil {
+			return fmt.Errorf("--addr %q: want host:port, e.g. 127.0.0.1:8080 or :8080: %w", o.addr, err)
+		}
+	}
+	if o.allowNetLocal && (!hasLocal || o.transport != "http") {
+		return errors.New("--allow-local-on-network applies only to a local provider with --transport http")
+	}
+	// A local provider writes to this machine's disk, which is wrong for a
+	// shared server: callers' projects would land on the server, and with no
+	// authentication anyone who can reach it could fill that disk.
+	if hasLocal && o.transport == "http" && !o.allowNetLocal && !listensOnLoopback(o.addr) {
+		return fmt.Errorf("--addr %s listens beyond loopback, and a local provider would write callers' projects to this machine's disk: "+
+			"listen on 127.0.0.1, use only github providers, or pass --allow-local-on-network if only you can reach this server", o.addr)
 	}
 	// pflag's CSV parsing keeps spaces and empty entries ("a, b", "a,"), and a
 	// list holding only "" would refuse every template.
@@ -268,6 +290,14 @@ func withCause(err, cause error) error {
 		return cause
 	}
 	return err
+}
+
+// listensOnLoopback reports whether a listen address only accepts
+// connections from this machine; an empty host (":8080") means every
+// interface.
+func listensOnLoopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	return err == nil && host != "" && isLoopback(host)
 }
 
 func isLoopback(host string) bool {
