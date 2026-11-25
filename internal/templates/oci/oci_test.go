@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -24,6 +25,7 @@ import (
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/content/file"
 	"oras.land/oras-go/v2/content/memory"
+	"oras.land/oras-go/v2/errdef"
 
 	"github.com/blakepettersson/feanor/internal/templates"
 )
@@ -1336,5 +1338,33 @@ func TestCheckTagMove(t *testing.T) {
 		if (err != nil) != tc.refused {
 			t.Errorf("%+v: %v", tc, err)
 		}
+	}
+}
+
+// laggingRegistry serves a manifest only some time after it is pushed, as
+// GHCR did for a new repository: tagging what was just pushed by digest
+// reads it back and fails, while pushing it under the tag directly works.
+type laggingRegistry struct{ *memory.Store }
+
+func (laggingRegistry) Tag(context.Context, ocispec.Descriptor, string) error {
+	return fmt.Errorf("manifest not served yet: %w", errdef.ErrNotFound)
+}
+
+func (l laggingRegistry) PushReference(ctx context.Context, expected ocispec.Descriptor, r io.Reader, reference string) error {
+	if err := l.Push(ctx, expected, r); err != nil && !errors.Is(err, errdef.ErrAlreadyExists) {
+		return err
+	}
+	return l.Store.Tag(ctx, expected, reference)
+}
+
+func TestPushRefPushesUnderTheTag(t *testing.T) {
+	store := memory.New()
+	open := func(string) (oras.Target, error) { return laggingRegistry{store}, nil }
+	pushed, err := PushRef(t.Context(), mustLoad(t, templateFS("1.0.0", "# one\n")), repo, open, PushOptions{})
+	if err != nil {
+		t.Fatalf("push to a registry that lags: %v", err)
+	}
+	if desc, err := store.Resolve(t.Context(), "1.0.0"); err != nil || desc.Digest.String() != pushed.Digest {
+		t.Errorf("tag 1.0.0 = %v, %v; pushed %s", desc.Digest, err, pushed.Digest)
 	}
 }
