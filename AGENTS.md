@@ -31,6 +31,7 @@ scripts/                   dev-only tools, not built into feanor (gitleaks-rules
 templates/                 bundled example templates (one per directory), and feanor.schema.json generated from templates.Manifest (`make schema`)
 deploy/k8s/                minimal in-cluster manifests
 e2e/                       separate Go module: Docker-backed tests (testcontainers Postgres, the feanor binary over MCP stdio and HTTP)
+tools/                     separate Go module for dev tools run with `go tool -modfile=tools/go.mod` (goreleaser), so their dependencies stay out of feanor's go.mod
 ```
 
 Dependency direction: `mcpserver` → `scaffold` → `templates`, `catalog`, `gitprovider`, `principal`; `kube` → `templates/oci`; `templatise` → `templates`, `bundle`; `delivery` → `gitprovider`, `bundle` (wired in by `cmd/feanor`, so `scaffold` never imports it), and `catalog/postgres` → `delivery` for its Store. Core packages must not import the MCP SDK, and only `kube` imports client-go.
@@ -44,6 +45,7 @@ make test-e2e               # needs Docker: Postgres store tests and the full cr
 make lint                   # golangci-lint (.golangci.yml) over both modules; `make fmt` applies gofmt + goimports
 make schema                 # regenerate templates/feanor.schema.json from templates.Manifest
 make secret-rules           # refresh internal/templatise/gitleaks.json from a gitleaks release (GITLEAKS_VERSION; needs Python 3.11+)
+make release-snapshot       # goreleaser (tools/go.mod, .goreleaser.yaml) into dist/ without publishing or signing; refuses an existing dist/. A v* tag releases (.github/workflows/release.yml)
 make run                    # stdio server with local provider and in-memory catalog
 make run-http               # Streamable HTTP on :8080/mcp
 make dev                    # Tilt harness: Package CRD + Packages in your local cluster, in-memory registry, feanor at :8090/mcp (Tiltfile)
@@ -145,8 +147,8 @@ All changes need tests, and tests must be able to fail: use distinct values per 
 | The manifest format or template rules | `docs/templates.md`; `templates.Check` if `validate` should catch it; `make schema` if `templates.Manifest` (fields, `jsonschema` tags or `inputDescriptions`) changed, plus a case in `TestSchemaAgreesWithLoader` |
 | A flag or env var | The README flags table, the doc comment at the top of `cmd/feanor/main.go` and `feanor serve`'s help text; `deploy/k8s/feanor.yaml` and the `Dockerfile` CMD if in-cluster needs it |
 | A bundled template | Bump its `version` (semver); the digest changes, so earlier previews stop being creatable. `feanor templates validate` (also run by `TestTemplatesValidate`) |
-| Dependencies | `make tidy` (both modules) |
-| The Go version | `go.mod` in both modules, the `Dockerfile` base image, and the README |
+| Dependencies | `make tidy` (all three modules) |
+| The Go version | `go.mod` in all three modules (the root, `e2e/`, `tools/`), the `Dockerfile` base image, and the README |
 
 ## Before you finish
 

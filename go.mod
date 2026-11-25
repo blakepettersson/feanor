@@ -1,6 +1,6 @@
 module github.com/blakepettersson/feanor
 
-go 1.27.0
+go 1.27.4
 
 require (
 	github.com/Masterminds/sprig/v3 v3.3.0

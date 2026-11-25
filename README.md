@@ -6,7 +6,7 @@ An AI-native internal developer portal whose main interface is MCP. Ask your age
 
 ## Quick start
 
-Requires Go 1.27+.
+Requires Go 1.27.4+ (an older Go fetches it on its own, with the default GOTOOLCHAIN=auto).
 
 ```sh
 go mod tidy
@@ -120,8 +120,24 @@ Environment: `DATABASE_URL` (Postgres catalog; unset keeps it in memory), `GITHU
 | `make test-e2e` | Needs Docker. Starts Postgres with [testcontainers](https://golang.testcontainers.org/), tests the store and migrations, and drives the built `feanor` binary over MCP (stdio and HTTP) |
 | `make lint` | [golangci-lint](https://golangci-lint.run/) v2 with `.golangci.yml`, over both modules |
 | `make fmt` | gofmt + goimports |
+| `make release-snapshot` | The release build: [goreleaser](https://goreleaser.com), at the version `tools/go.mod` pins (run with `go tool`), into `dist/` without publishing or signing; refuses an existing `dist/` |
 
 The e2e tests live in `e2e/`, a separate Go module, so testcontainers stays out of the main `go.mod`.
+
+### Releases
+
+Pushing a version tag on `main` (`git tag v0.4.0 && git push origin v0.4.0`) runs `.github/workflows/release.yml`: `make test`, then [goreleaser](https://goreleaser.com) (`.goreleaser.yaml`), which builds the binaries, writes `checksums.txt`, signs it keyless with [cosign](https://docs.sigstore.dev/), and publishes a GitHub release with all three. A tag with a suffix (`v0.4.0-rc.1`) makes a pre-release. To install one and check it:
+
+```sh
+v=v0.4.0; os=darwin; arch=arm64   # or linux, and amd64
+base=https://github.com/blakepettersson/feanor/releases/download/$v
+curl -fsSL -O "$base/feanor_${v}_${os}_${arch}" -O "$base/checksums.txt" -O "$base/checksums.txt.sigstore.json"
+cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/blakepettersson/feanor/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+grep " feanor_${v}_${os}_${arch}\$" checksums.txt | shasum -a 256 -c -
+chmod +x "feanor_${v}_${os}_${arch}" && mv "feanor_${v}_${os}_${arch}" ~/bin/feanor
+```
 
 ### Local harness
 

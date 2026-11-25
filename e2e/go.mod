@@ -3,7 +3,7 @@
 // at the root stays hermetic. Run with `make test-e2e`.
 module github.com/blakepettersson/feanor/e2e
 
-go 1.27.0
+go 1.27.4
 
 replace github.com/blakepettersson/feanor => ../
 
