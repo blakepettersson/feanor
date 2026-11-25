@@ -45,7 +45,7 @@ make test-e2e               # needs Docker: Postgres store tests and the full cr
 make lint                   # golangci-lint (.golangci.yml) over both modules; `make fmt` applies gofmt + goimports
 make schema                 # regenerate templates/feanor.schema.json from templates.Manifest
 make secret-rules           # refresh internal/templatise/gitleaks.json from a gitleaks release (GITLEAKS_VERSION; needs Python 3.11+)
-make release-snapshot       # goreleaser (tools/go.mod, .goreleaser.yaml) into dist/ without publishing or signing; refuses an existing dist/. A v* tag releases (.github/workflows/release.yml)
+make release-snapshot       # goreleaser (tools/go.mod, .goreleaser.yaml) into dist/ without publishing or signing; refuses an existing dist/. A v* tag releases (.github/workflows/release.yml): the bundled templates as signed packages plus packages.yaml, then the binaries
 make run                    # stdio server with local provider and in-memory catalog
 make run-http               # Streamable HTTP on :8080/mcp
 make dev                    # Tilt harness: Package CRD + Packages in your local cluster, in-memory registry, feanor at :8090/mcp (Tiltfile)

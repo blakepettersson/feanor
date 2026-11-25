@@ -1,8 +1,11 @@
-# Publishes a release when a version tag is pushed, with goreleaser
-# (.goreleaser.yaml): the feanor binaries for each platform, checksums.txt,
-# and a keyless cosign signature of checksums.txt made with this workflow's
-# OIDC identity, so an install can check both what it downloaded and who
-# built it. Tag a commit on main: git tag v0.4.0 && git push origin v0.4.0.
+# Publishes a release when a version tag is pushed:
+# - the bundled templates as OCI packages on GHCR, each signed keyless with
+#   this workflow's OIDC identity, and packages.yaml, their Package
+#   resources pinned to those digests (deploy/k8s trusts this signer);
+# - with goreleaser (.goreleaser.yaml), the feanor binaries for each
+#   platform and checksums.txt, signed the same way, so an install can
+#   check both what it downloaded and who built it.
+# Tag a commit on main: git tag v0.4.0 && git push origin v0.4.0.
 name: release
 
 on:
@@ -11,10 +14,14 @@ on:
 
 permissions:
   contents: write # create the release and upload its files
+  packages: write # push the template packages and their signatures to ghcr.io
   id-token: write # keyless signing: the workflow's OIDC token is the identity
 
+# One release at a time, whatever the tag: two tags released together would
+# race to push (and, for a template's first release, --force) the same
+# template version.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 jobs:
@@ -41,8 +48,66 @@ jobs:
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
         with:
           cosign-release: v3.1.4
+      - name: Log in to GHCR
+        # Writes ~/.docker/config.json, which both feanor and cosign read.
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - run: make build
+      - name: Publish the bundled templates
+        # Before the release: each template is pushed under its own version,
+        # so an unchanged one pushes the same digest again, while one whose
+        # files changed without a version bump is refused, and the release
+        # stops before goreleaser publishes anything (templates earlier in
+        # the loop are already pushed and signed; a later tag pushes them
+        # again unchanged). Each package is signed, and its Package resource,
+        # pinned to that digest, goes into packages.yaml, itself signed so an
+        # install can check it before applying it.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          issuer=https://token.actions.githubusercontent.com
+          identity="^https://github\.com/${GITHUB_REPOSITORY//./\\.}/\.github/workflows/release\.yml@refs/tags/v"
+          # Whether a template's GHCR package is surely missing: the Packages
+          # API answers 404 for it as a user's and as an org's. GHCR may refuse
+          # the lookup push makes in a repository that doesn't exist yet, and a
+          # missing package has no released version to protect, so its first
+          # push takes --force. Any other answer (the API may refuse the
+          # workflow token) means a plain push, whose own registry check never
+          # replaces a released version.
+          missing() {
+            local out kind path="packages/container/feanor-templates%2F$1"
+            for kind in users orgs; do
+              if out="$(gh api "$kind/$owner/$path" 2>&1)"; then return 1; fi
+              if ! grep -q 'HTTP 404' <<<"$out"; then
+                echo "::warning::can't tell whether ghcr.io/$owner/feanor-templates/$1 exists, so pushing it without --force: $out"
+                return 1
+              fi
+            done
+            return 0
+          }
+          mkdir -p build/packages
+          for dir in templates/*/; do
+            name="$(basename "$dir")"
+            force=()
+            if missing "$name"; then force=(--force); fi
+            ./bin/feanor templates push "$dir" "ghcr.io/$owner/feanor-templates/$name" "${force[@]}" \
+              --package-out "build/packages/$name.yaml" | tee "build/packages/$name.out"
+            # push prints the pinned reference on its second line.
+            ref="$(sed -n 2p "build/packages/$name.out")"
+            # An unchanged template is the same digest as last release: sign it
+            # only if this workflow hasn't yet, so its signatures don't pile up
+            # (verification reads a bounded number of them).
+            if ! cosign verify --certificate-identity-regexp "$identity" --certificate-oidc-issuer "$issuer" "$ref" >/dev/null 2>&1; then
+              cosign sign --yes "$ref"
+            fi
+          done
+          for f in build/packages/*.yaml; do echo "---"; cat "$f"; done > build/packages.yaml
+          cosign sign-blob --yes --bundle build/packages.yaml.sigstore.json build/packages.yaml
       # goreleaser at the version tools/go.mod pins, as make release-snapshot
-      # runs it locally.
+      # runs it locally; it attaches build/packages.yaml and its signature.
       - run: go tool -modfile=tools/go.mod goreleaser release
         env:
           GITHUB_TOKEN: ${{ github.token }}

@@ -12,6 +12,22 @@ stringData:
   # e.g. the app secret from a CloudNativePG Cluster named feanor-db.
   DATABASE_URL: "postgres://feanor:replace-me@feanor-db-rw:5432/feanor"
 ---
+# Who may sign the template packages this server serves. The bundled
+# templates are signed by this repository's release workflow on a v* tag;
+# install them with each release's packages.yaml (see README, Releases). To
+# serve your own, add the signer of your publishing workflow. The server reads
+# this at start, so restart it after a change (kubectl rollout restart
+# deployment/feanor).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: feanor-trust
+data:
+  trust.yaml: |
+    signers:
+      - issuer: https://token.actions.githubusercontent.com
+        subjectRegExp: ^https://github\.com/blakepettersson/feanor/\.github/workflows/release\.yml@refs/tags/v
+---
 # Reads Package resources (crd-package.yaml) for --watch-packages and writes
 # their status, in this namespace only: other namespaces can't add templates.
 apiVersion: v1
@@ -71,13 +87,16 @@ spec:
             readOnlyRootFilesystem: true
             capabilities: { drop: ["ALL"] }
           # Serves the Package resources in this namespace (apply
-          # crd-package.yaml first, then a Package per template; `feanor
-          # templates push --package-out` writes one). To verify signatures,
-          # replace "--allow-unsigned" with "--trust-policy",
-          # "/etc/feanor/trust.yaml" and mount it from a ConfigMap. A template
-          # directory (--templates) is a local, unsigned dev mode, refused here.
-          args: ["serve", "--transport", "http", "--addr", ":8080", "--watch-packages", "--allow-unsigned",
+          # crd-package.yaml first, then a release's packages.yaml, or a
+          # Package per template of your own: `feanor templates push
+          # --package-out` writes one), each verified against the trust
+          # policy above. A template directory (--templates) is a local,
+          # unsigned dev mode, refused here.
+          args: ["serve", "--transport", "http", "--addr", ":8080", "--watch-packages",
+                 "--trust-policy", "/etc/feanor/trust.yaml",
                  "--provider", "github", "--github-org", "your-org"]
+          volumeMounts:
+            - { name: trust, mountPath: /etc/feanor, readOnly: true }
           envFrom:
             - secretRef: { name: feanor }
           ports:
@@ -87,6 +106,9 @@ spec:
           resources:
             requests: { cpu: 50m, memory: 64Mi }
             limits: { memory: 256Mi }
+      volumes:
+        - name: trust
+          configMap: { name: feanor-trust }
 ---
 apiVersion: v1
 kind: Service
