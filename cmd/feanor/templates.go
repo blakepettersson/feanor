@@ -246,7 +246,9 @@ It exits non-zero when either check fails.`,
 }
 
 func newTemplatesPushCmd() *cobra.Command {
-	return &cobra.Command{
+	var packageOut string
+	var tagOnly, force bool
+	cmd := &cobra.Command{
 		Use:   "push DIR REF",
 		Short: "Validate a template and publish it as an OCI template package",
 		Long: `Validate the template in DIR as "feanor templates validate" does, then push it
@@ -255,14 +257,42 @@ to the template's version, and the last path segment of REF must be the
 template's name. Prints the pinned reference, ready for "feanor serve
 --template-ref".
 
+A released version is never replaced: when the tag is the template's version,
+or the version of the build it names now, and it already names a different
+build, push refuses. Bump version in feanor.yaml, or push a new version to its
+own tag (or pass --force). Pushing the same template again is fine, and other
+tags, such as dev, move as usual.
+
+With --package-out FILE, it also writes the Package resource that installs
+the template, pinned to the digest it pushed (--package-tag-only leaves the
+digest out, so the server follows the tag). Commit it to the repository your
+GitOps tool applies; the namespace is left for that repository to set.
+
 Registry credentials come from the Docker config ("docker login" or
 "oras login"). Registries on localhost are reached over plain HTTP.
 
-The package is not signed; sign it with cosign separately.`,
+The package is not signed; sign it with cosign separately, before the
+Package is applied to a server with a trust policy.`,
 		Example: `  feanor templates push templates/go-service ghcr.io/acme/feanor-templates/go-service
+  feanor templates push templates/go-service ghcr.io/acme/feanor-templates/go-service --package-out deploy/packages/go-service.yaml
   feanor templates push templates/go-service localhost:5000/templates/go-service:0.1`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if tagOnly && packageOut == "" {
+				return fmt.Errorf("--package-tag-only needs --package-out")
+			}
+			// Before pushing, so a typo doesn't leave a pushed package and
+			// no Package.
+			if packageOut != "" {
+				if info, err := os.Stat(filepath.Dir(packageOut)); err != nil {
+					return fmt.Errorf("--package-out %s: %w", packageOut, err)
+				} else if !info.IsDir() {
+					return fmt.Errorf("--package-out %s: %s is not a directory", packageOut, filepath.Dir(packageOut))
+				}
+				if info, err := os.Stat(packageOut); err == nil && info.IsDir() {
+					return fmt.Errorf("--package-out %s is a directory; name the file to write, e.g. %s", packageOut, filepath.Join(packageOut, "PACKAGE.yaml"))
+				}
+			}
 			t, err := templates.LoadDir(args[0])
 			if err != nil {
 				return err
@@ -270,16 +300,41 @@ The package is not signed; sign it with cosign separately.`,
 			if err := templates.Check(t, templates.Funcs()); err != nil {
 				return fmt.Errorf("%s does not validate:\n%w", args[0], err)
 			}
+			if packageOut != "" {
+				if err := checkPackageName(t.Manifest.Name); err != nil {
+					return err
+				}
+			}
 			open, err := oci.Remote()
 			if err != nil {
 				return err
 			}
-			pushed, err := oci.PushRef(cmd.Context(), t, args[1], open)
+			pushed, err := oci.PushRef(cmd.Context(), t, args[1], open, oci.PushOptions{Force: force})
 			if err != nil {
 				return err
 			}
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "pushed %s  %s\n%s\n", t.Ref(), t.Digest, pushed.Ref)
+			out := cmd.OutOrStdout()
+			_, _ = fmt.Fprintf(out, "pushed %s  %s\n%s\n", t.Ref(), t.Digest, pushed.Ref)
+			if packageOut == "" {
+				return nil
+			}
+			ref := pushed.Ref
+			if tagOnly {
+				ref = pushed.Repository + ":" + pushed.Tag
+			}
+			b, err := packageYAML(t.Manifest.Name, ref)
+			if err != nil {
+				return fmt.Errorf("pushed, but writing the Package failed: %w", err)
+			}
+			if err := os.WriteFile(packageOut, b, 0o644); err != nil { //nolint:gosec // G306: a manifest for a GitOps repository, meant to be read
+				return fmt.Errorf("pushed, but writing the Package failed: %w", err)
+			}
+			_, _ = fmt.Fprintf(out, "wrote %s\n", packageOut)
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&packageOut, "package-out", "", "also write the Package resource that installs the template to FILE, pinned to the pushed digest")
+	cmd.Flags().BoolVar(&tagOnly, "package-tag-only", false, "with --package-out, reference the tag alone, so the server follows it")
+	cmd.Flags().BoolVar(&force, "force", false, "move the version tag even if it already names a different build")
+	return cmd
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -575,6 +576,21 @@ func TestTemplatesPushChecksBeforeContactingARegistry(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want %q", tc.ref, err, tc.want)
 		}
+	}
+	// A --package-out into a directory that isn't there is refused first.
+	_, err := run(t, "templates", "push", filepath.Join("..", "..", "templates", "go-service"), "127.0.0.1:9/acme/go-service",
+		"--package-out", filepath.Join(t.TempDir(), "missing", "go-service.yaml"))
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("--package-out into a missing directory: %v", err)
+	}
+	// So is a --package-out that is itself a directory.
+	_, err = run(t, "templates", "push", filepath.Join("..", "..", "templates", "go-service"), "127.0.0.1:9/acme/go-service",
+		"--package-out", t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Errorf("--package-out naming a directory: %v", err)
+	}
+	if _, err := run(t, "templates", "push", filepath.Join("..", "..", "templates", "go-service"), "127.0.0.1:9/acme/go-service", "--package-tag-only"); err == nil || !strings.Contains(err.Error(), "needs --package-out") {
+		t.Errorf("--package-tag-only alone: %v", err)
 	}
 }
 

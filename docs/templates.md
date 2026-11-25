@@ -326,7 +326,18 @@ feanor templates push templates/python-service ghcr.io/acme/feanor-templates/pyt
 # ghcr.io/acme/feanor-templates/python-service:1.4.0@sha256:…
 ```
 
-`push` validates the template first, tags it with its `version` unless the reference names a tag, and prints a pinned reference. Plain oras produces the same package: `oras push --artifact-type application/vnd.feanor.template.v1 REF python-service/`, run from the directory that contains `python-service/`. Either way:
+`push` validates the template first, tags it with its `version` unless the reference names a tag, and prints a pinned reference.
+
+**A released version is never replaced.** When the tag is the template's `version`, or the version recorded by the build it names now (so `1.0.1` can't be pushed to `:1.0.0`), and it already names a different build, `push` refuses: bump `version` in `feanor.yaml` instead, since previews and pinned `Package`s name that version's build. Pushing the same template again is fine (packing is reproducible, so it gives the same digest), other tags such as `dev` move as usual, and `--force` moves a version tag anyway (without looking it up, for a registry that refuses the lookup). The check is best-effort: registries can't move a tag only if it is unchanged, so two pushes racing for an unused version can both succeed.
+
+**`--package-out FILE`** also writes the `Package` resource that installs the template (below), pinned to the digest it just pushed, ready to commit to the repository your GitOps tool applies; `--package-tag-only` leaves the digest out, so the server follows the tag instead. It leaves out the namespace, which that repository sets:
+
+```sh
+feanor templates push templates/python-service ghcr.io/acme/feanor-templates/python-service \
+  --package-out deploy/packages/python-service.yaml
+```
+
+Plain oras produces the same package: `oras push --artifact-type application/vnd.feanor.template.v1 REF python-service/`, run from the directory that contains `python-service/`. (Its manifest records when it was pushed, so its digest differs from `feanor templates push`'s, and a version first published with oras needs `--force` to push again with Feanor. Nor does it record its version, so `push` can't tell that tag is a release when another version is pushed to it by name.) Either way:
 
 - **The repository's last path segment must be the template's `name`.** A package that declares another name is refused, so one repository can't stand in for another template.
 - **Serve it** with `feanor serve --template-ref REF`, once per package, plus exactly one of `--trust-policy FILE` (verify signatures, below) or `--allow-unsigned` (don't). A tag is re-resolved every `--template-resolve-interval` (5 minutes); a reference pinned with `@sha256:…` never is. A preview made before a tag moved can still be created while Feanor has the old build cached.
