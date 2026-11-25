@@ -57,6 +57,8 @@ func ParseReplace(s string) (Replacement, error) {
 type InitOptions struct {
 	Name, Title, Description string
 	Replacements             []Replacement
+	// AllowFiles are source paths let through despite likely secrets.
+	AllowFiles []string
 }
 
 // OutFile is one file of a planned template, at its path in the template
@@ -90,6 +92,9 @@ type InitPlan struct {
 	// PathsOnly are the replacements made in paths but no file's contents,
 	// which Hits, being per file, don't show.
 	PathsOnly []Replacement
+	// AllowedSecrets are likely secrets in files the author let through
+	// with AllowFiles; they are in the template.
+	AllowedSecrets []Secret
 	// Given are the source's values by input, as --set would give them.
 	Given map[string]any
 }
@@ -125,7 +130,15 @@ func PlanInit(src *Source, opts InitOptions) (InitPlan, error) {
 	if err != nil {
 		return InitPlan{}, err
 	}
-	p := InitPlan{Given: given}
+	found, err := FindSecrets(src)
+	if err != nil {
+		return InitPlan{}, err
+	}
+	allowed, err := screenSecrets(src, found, opts.AllowFiles)
+	if err != nil {
+		return InitPlan{}, err
+	}
+	p := InitPlan{Given: given, AllowedSecrets: allowed}
 	total := map[string]int{}
 	inPath := map[string]bool{}
 	for _, srcPath := range slices.Sorted(maps.Keys(src.Files)) {

@@ -1,4 +1,4 @@
-.PHONY: dev dev-down tidy test test-e2e vet lint fmt schema run run-http build docker
+.PHONY: dev dev-down tidy test test-e2e vet lint fmt schema secret-rules run run-http build docker
 
 VERSION ?= dev
 
@@ -28,6 +28,20 @@ schema:
 	go run ./cmd/feanor templates schema > templates/feanor.schema.json.tmp \
 		&& mv templates/feanor.schema.json.tmp templates/feanor.schema.json \
 		|| { rm -f templates/feanor.schema.json.tmp; exit 1; }
+
+# Refresh the secret rules templates init checks with, from a gitleaks release
+# (MIT; its LICENSE is kept beside the rules). Needs curl and Python 3.11+.
+GITLEAKS_VERSION ?= v8.30.1
+secret-rules:
+	curl -fsSL https://raw.githubusercontent.com/gitleaks/gitleaks/$(GITLEAKS_VERSION)/config/gitleaks.toml -o internal/templatise/gitleaks.toml.tmp \
+		|| { rm -f internal/templatise/gitleaks.toml.tmp; exit 1; }
+	curl -fsSL https://raw.githubusercontent.com/gitleaks/gitleaks/$(GITLEAKS_VERSION)/LICENSE -o internal/templatise/gitleaks.LICENSE.tmp \
+		|| { rm -f internal/templatise/gitleaks.toml.tmp internal/templatise/gitleaks.LICENSE.tmp; exit 1; }
+	python3 scripts/gitleaks-rules.py $(GITLEAKS_VERSION) internal/templatise/gitleaks.toml.tmp internal/templatise/gitleaks.json.tmp \
+		&& mv internal/templatise/gitleaks.json.tmp internal/templatise/gitleaks.json \
+		&& mv internal/templatise/gitleaks.LICENSE.tmp internal/templatise/gitleaks.LICENSE \
+		&& rm -f internal/templatise/gitleaks.toml.tmp \
+		|| { rm -f internal/templatise/gitleaks.toml.tmp internal/templatise/gitleaks.LICENSE.tmp internal/templatise/gitleaks.json.tmp; exit 1; }
 
 fmt:
 	golangci-lint fmt ./...
