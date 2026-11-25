@@ -46,7 +46,7 @@ type Service struct {
 	Providers map[string]gitprovider.Provider
 	// DefaultProvider is used when a preview names none.
 	DefaultProvider string
-	// Funcs extends text/template; use sprig.HermeticTxtFuncMap().
+	// Funcs extends text/template; use templates.Funcs().
 	Funcs template.FuncMap
 	// Allowed restricts which templates may be used. Empty allows all.
 	Allowed []string

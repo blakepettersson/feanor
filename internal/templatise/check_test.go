@@ -23,7 +23,7 @@ func TestSamples(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []Value{
-		{Input: "name", Original: "billing-api", Sample: "zq-name"},
+		{Input: "name", Original: "billing-api", Sample: "zq-name-id"},
 		{Input: "replicas", Original: "3", Sample: "4"},
 		{Input: "port", Original: "8080", Sample: "8081"},
 	}
@@ -102,11 +102,11 @@ func TestCheck(t *testing.T) {
 	if !rep.RoundTrip.OK() || !rep.Git || len(rep.Skipped) != 1 {
 		t.Errorf("round trip = %+v, git %v, skipped %v", rep.RoundTrip, rep.Git, rep.Skipped)
 	}
-	wantLeak := []Leak{{Path: "README.md", Input: "name", Value: "BillingApi", Line: 2}}
+	wantLeak := []Leak{{Path: "README.md", Input: "name", Value: "BillingApi", Form: FormCamel, Line: 2}}
 	if !slices.Equal(rep.LeakCheck.Leaks, wantLeak) || rep.OK() {
 		t.Errorf("leaks = %+v, OK %v; want %+v", rep.LeakCheck.Leaks, rep.OK(), wantLeak)
 	}
-	if want := []Value{{Input: "name", Original: "billing-api", Sample: "zq-name"}}; !slices.Equal(rep.Values, want) {
+	if want := []Value{{Input: "name", Original: "billing-api", Sample: "zq-name-id"}}; !slices.Equal(rep.Values, want) {
 		t.Errorf("values = %+v", rep.Values)
 	}
 

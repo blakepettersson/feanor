@@ -138,7 +138,9 @@ func Samples(m *templates.Manifest, given map[string]any, overrides map[string]s
 	}
 
 	// Then a sample for each. Made-up ints step past clashes (port 8080 with
-	// replicas 1 skips 8081); made-up strings are distinctive and digit-free.
+	// replicas 1 skips 8081); made-up strings are distinctive and digit-free,
+	// and end in an initialism so their camel and go-initialisms spellings
+	// differ: the paths they render map back to one source spelling each.
 	s := Sampled{Inputs: maps.Clone(given)}
 	for _, v := range vs {
 		switch {
@@ -151,7 +153,7 @@ func Samples(m *templates.Manifest, given map[string]any, overrides map[string]s
 				}
 			}
 		default:
-			v.sample = "zq-" + strings.ReplaceAll(v.in.Name, "_", "-")
+			v.sample = "zq-" + strings.ReplaceAll(v.in.Name, "_", "-") + "-id"
 		}
 		if other, spelling, bad := clash(v.sample); bad {
 			what := fmt.Sprintf("--sample %s=%s", v.in.Name, v.sample)

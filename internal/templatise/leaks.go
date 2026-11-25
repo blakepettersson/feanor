@@ -7,8 +7,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/Masterminds/sprig/v3"
-
 	"github.com/blakepettersson/feanor/internal/templates"
 )
 
@@ -47,8 +45,11 @@ type Leak struct {
 	// Path is the file's path in the source (sample values mapped back).
 	Path  string `json:"path"`
 	Input string `json:"input"`
-	// Value is the spelling found, the original or one of its Variants.
+	// Value is the spelling found, the original or one of its Variants,
+	// and Form the form that spells it so: --spelling VALUE=INPUT:FORM
+	// templates it, when it should be.
 	Value string `json:"value"`
+	Form  Form   `json:"form"`
 	// Line is where in the file (1-based), or 0 when it is in the path.
 	Line int `json:"line"`
 }
@@ -60,36 +61,7 @@ type LeakCheck struct {
 	Kept int `json:"kept"`
 }
 
-var funcs = sprig.HermeticTxtFuncMap()
-
-// variant is one of the spellings init writes for a value, named as the
-// template functions that make it.
-func variant(name string) func(string) string { return funcs[name].(func(string) string) }
-
-var (
-	snake = variant("snakecase")
-	camel = variant("camelcase")
-	lower = variant("untitle")
-	upper = variant("upper")
-)
-
-// forms are the spellings of v a template might need, as the template
-// functions write them: v itself, then snake_case, CamelCase, camelCase and
-// UPPER_SNAKE. Some may be equal.
-func forms(v string) []string {
-	return []string{v, snake(v), camel(v), lower(camel(v)), upper(snake(v))}
-}
-
-// Variants are v's distinct, non-empty forms, v first.
-func Variants(v string) []string {
-	var out []string
-	for _, s := range forms(v) {
-		if s != "" && !slices.Contains(out, s) {
-			out = append(out, s)
-		}
-	}
-	return out
-}
+var funcs = templates.Funcs()
 
 // Leaks looks for the source's values, in every spelling, in files rendered
 // with the sample values instead. A hex value with a digit in it, found
@@ -107,13 +79,14 @@ func Leaks(rendered []templates.File, values []Value, keeps []Keep) LeakCheck {
 			continue
 		}
 		for _, v := range values {
-			for _, spelling := range Variants(v.Original) {
+			for _, sp := range Spellings(v.Original) {
+				spelling := sp.Text
 				report := func(line int) {
 					if kept(keeps, spelling, src) {
 						lc.Kept++
 						return
 					}
-					lc.Leaks = append(lc.Leaks, Leak{Path: src, Input: v.Input, Value: spelling, Line: line})
+					lc.Leaks = append(lc.Leaks, Leak{Path: src, Input: v.Input, Value: spelling, Form: sp.Form, Line: line})
 				}
 				if occurs([]byte(f.Path), spelling) {
 					report(0)
@@ -136,10 +109,9 @@ func backMapper(values []Value) *strings.Replacer {
 	type pair struct{ sample, original string }
 	var pairs []pair
 	for _, v := range values {
-		o := forms(v.Original)
-		for i, s := range forms(v.Sample) {
-			if s != "" {
-				pairs = append(pairs, pair{s, o[i]})
+		for _, f := range Forms {
+			if s := f.Apply(v.Sample); s != "" {
+				pairs = append(pairs, pair{s, f.Apply(v.Original)})
 			}
 		}
 	}
