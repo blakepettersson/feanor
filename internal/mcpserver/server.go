@@ -38,7 +38,9 @@ To create a project:
 
 An input's "example" only illustrates a value. Never send an example as an input unless the user chose that value.
 
-Use list_projects / get_project to answer questions about existing projects, and get_context_for to map a repo URL or name to its project.`
+Use list_projects / get_project to answer questions about existing projects, and get_context_for to map a repo URL or name to its project.
+
+To make a new template from an existing project, suggest the user run this server's templatise prompt (their client lists it among prompts or slash commands): it walks you through the feanor CLI on their machine.`
 
 // New builds the MCP server with all v1 tools registered.
 func New(d Deps) *mcp.Server {
@@ -46,6 +48,7 @@ func New(d Deps) *mcp.Server {
 		Instructions: instructions,
 	})
 	h := &handlers{d: d}
+	addPrompts(s, d.Version)
 	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true}
 	notDestructive := false
 

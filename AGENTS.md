@@ -26,7 +26,7 @@ internal/delivery/         the client provider: single-use download links (Store
 internal/bundle/           reproducible tar.gz of a rendered project, validated for unpacking on a caller's machine (client provider)
 internal/gitprovider/      Provider interface; Local (writes to ./out) and GitHub (REST, stdlib only)
 internal/principal/        identity seam; StubResolver for the MVP
-internal/mcpserver/        the ONLY package importing the MCP SDK; tool definitions and DTOs
+internal/mcpserver/        the ONLY package importing the MCP SDK; tool definitions and DTOs, and prompts (templatise)
 scripts/                   dev-only tools, not built into feanor (gitleaks-rules.py: gitleaks' TOML rules to the JSON templatise embeds)
 templates/                 bundled example templates (one per directory), and feanor.schema.json generated from templates.Manifest (`make schema`)
 deploy/k8s/                minimal in-cluster manifests
@@ -144,6 +144,7 @@ All changes need tests, and tests must be able to fail: use distinct values per 
 | The schema | Add a new `NNNNN_name.sql` migration (never edit an applied one); `make test-e2e` |
 | SQL queries in `catalog/postgres` | Same behaviour in `MemoryStore` (`catalog.Filter.Matches`); `make test-e2e` |
 | A tool, its inputs or outputs | The README tools table; the e2e decode structs in `e2e/mcp_test.go` |
+| A prompt | The README prompts table; an e2e test that gets it through the binary (`e2e/mcp_test.go`) |
 | The manifest format or template rules | `docs/templates.md`; `templates.Check` if `validate` should catch it; `make schema` if `templates.Manifest` (fields, `jsonschema` tags or `inputDescriptions`) changed, plus a case in `TestSchemaAgreesWithLoader` |
 | A flag or env var | The README flags table, the doc comment at the top of `cmd/feanor/main.go` and `feanor serve`'s help text; `deploy/k8s/feanor.yaml` and the `Dockerfile` CMD if in-cluster needs it |
 | A bundled template | Bump its `version` (semver); the digest changes, so earlier previews stop being creatable. `feanor templates validate` (also run by `TestTemplatesValidate`) |

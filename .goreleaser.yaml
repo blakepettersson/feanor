@@ -12,7 +12,10 @@ builds:
     # gives the same binaries.
     env: [CGO_ENABLED=0]
     flags: [-trimpath]
-    ldflags: ["-s -w -X main.version={{ .Tag }}"]
+    # The tag for a release; a snapshot gets its own version
+    # (0.1.2-SNAPSHOT-<commit>), so it never claims a release it isn't, and
+    # the templatise prompt treats it as a development build.
+    ldflags: ["-s -w -X main.version={{ if .IsSnapshot }}{{ .Version }}{{ else }}{{ .Tag }}{{ end }}"]
     mod_timestamp: "{{ .CommitTimestamp }}"
     goos: [linux, darwin, windows]
     goarch: [amd64, arm64]
