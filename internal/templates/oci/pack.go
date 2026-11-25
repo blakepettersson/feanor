@@ -250,9 +250,10 @@ func PushRef(ctx context.Context, t *templates.Template, raw string, open Opener
 	tag := cmp.Or(ref.Reference, t.Manifest.Version)
 	repository := ref.Registry + "/" + ref.Repository
 
-	// The manifest this push would make, built locally first: what the tag
-	// names now is compared with it before anything is sent.
-	local, err := Push(ctx, t, memory.New(), tag)
+	// The package is built in memory first: what the tag names now is
+	// compared with it before anything is sent, and then it is copied.
+	staged := memory.New()
+	local, err := Push(ctx, t, staged, tag)
 	if err != nil {
 		return Pushed{}, err
 	}
@@ -283,9 +284,13 @@ func PushRef(ctx context.Context, t *templates.Template, raw string, open Opener
 		}
 	}
 
-	desc, err := Push(ctx, t, target, tag)
+	// Copy uploads the manifest under its tag in one request where the
+	// registry supports it, rather than by digest and then tagging it, which
+	// means reading it back: a registry may not serve a manifest just pushed
+	// to a new repository yet (GHCR answered "not found").
+	desc, err := oras.Copy(ctx, staged, tag, target, tag, oras.DefaultCopyOptions)
 	if err != nil {
-		return Pushed{}, err
+		return Pushed{}, fmt.Errorf("push %s:%s: %w", repository, tag, err)
 	}
 	return Pushed{Ref: repository + ":" + tag + "@" + desc.Digest.String(), Repository: repository, Tag: tag, Digest: desc.Digest.String()}, nil
 }
