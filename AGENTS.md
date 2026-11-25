@@ -68,6 +68,7 @@ make build && claude mcp add --transport stdio feanor -- "$PWD/bin/feanor" serve
 
 - Standard library first; add a dependency only when it clearly pays for itself. Check `go list -deps ./cmd/feanor` to see what actually lands in the binary.
 - Interfaces live with their consumer; keep them small.
+- **Functional core, imperative shell**, where feasible: decisions are pure functions over plain values (parse, plan, check, format), and effects (git, the file system, network, clocks, output) sit in a thin shell that gathers facts for the core and carries out what it decides. Test the core directly, without fakes; cover the shell with a few real end-to-end cases. `internal/templatise` is the example: `select.go` is its only shell.
 - Before writing a helper, search for an existing one (the package you're in, then `internal/`). Only add one when it removes real duplication.
 - Log with `log/slog` to stderr only: stdout is the MCP stream under stdio.
 - `make lint` must pass. depguard enforces the SDK and Docker boundaries above. A `//nolint` needs a specific linter and a reason.
