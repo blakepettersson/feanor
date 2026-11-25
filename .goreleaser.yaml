@@ -16,7 +16,11 @@ builds:
     mod_timestamp: "{{ .CommitTimestamp }}"
     goos: [linux, darwin, windows]
     goarch: [amd64, arm64]
+    # Intel Macs are past their last macOS (26), and Windows on Arm is rare
+    # for this; both can `go install` from source.
     ignore:
+      - goos: darwin
+        goarch: amd64
       - goos: windows
         goarch: arm64
 

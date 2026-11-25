@@ -149,7 +149,7 @@ kubectl apply -f packages.yaml
 To install the binary and check it:
 
 ```sh
-v=v0.4.0; os=darwin; arch=arm64   # or linux, and amd64
+v=v0.4.0; os=darwin; arch=arm64   # or linux with arm64 or amd64; windows amd64 (.exe)
 base=https://github.com/blakepettersson/feanor/releases/download/$v
 curl -fsSL -O "$base/feanor_${v}_${os}_${arch}" -O "$base/checksums.txt" -O "$base/checksums.txt.sigstore.json"
 cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \

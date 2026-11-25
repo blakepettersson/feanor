@@ -106,8 +106,16 @@ jobs:
           done
           for f in build/packages/*.yaml; do echo "---"; cat "$f"; done > build/packages.yaml
           cosign sign-blob --yes --bundle build/packages.yaml.sigstore.json build/packages.yaml
-      # goreleaser at the version tools/go.mod pins, as make release-snapshot
-      # runs it locally; it attaches build/packages.yaml and its signature.
-      - run: go tool -modfile=tools/go.mod goreleaser release
+      # goreleaser at the version tools/go.mod pins (make release-snapshot runs
+      # that same version with go tool), but as its prebuilt binary: compiling
+      # it here fills the runner's disk next to feanor's own builds.
+      - name: goreleaser version from tools/go.mod
+        id: goreleaser
+        run: echo "version=$(go list -modfile=tools/go.mod -m -f '{{.Version}}' github.com/goreleaser/goreleaser/v2)" >> "$GITHUB_OUTPUT"
+      # It attaches build/packages.yaml and its signature to the release.
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: ${{ steps.goreleaser.outputs.version }}
+          args: release
         env:
           GITHUB_TOKEN: ${{ github.token }}
