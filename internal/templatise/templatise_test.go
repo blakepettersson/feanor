@@ -1,11 +1,13 @@
 package templatise
 
 import (
+	"errors"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -276,5 +278,86 @@ func TestLeaksHexRun(t *testing.T) {
 	want := []Leak{{Path: "a.txt", Input: "owner", Value: "feed", Line: 1}}
 	if got := Leaks(rendered, values, nil); !slices.Equal(got.Leaks, want) {
 		t.Errorf("leaks = %+v, want %+v", got.Leaks, want)
+	}
+}
+
+func TestParseLsFiles(t *testing.T) {
+	out := "100644 aaa 0\tmain.go\x00100755 bbb 0\trun.sh\x00100644 ccc 1\tconflict.txt\x00100644 ddd 2\tconflict.txt\x00120000 eee 0\tlink\x00"
+	got, err := parseLsFiles([]byte(out))
+	want := []entry{{path: "main.go", mode: "100644"}, {path: "run.sh", mode: "100755"}, {path: "conflict.txt", mode: "100644"}, {path: "link", mode: modeSymlink}}
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("parseLsFiles = %+v, %v; want %+v", got, err, want)
+	}
+	if _, err := parseLsFiles([]byte("garbage\x00")); err == nil {
+		t.Error("a record without a tab was accepted")
+	}
+	if got, err := parseLsFiles(nil); err != nil || len(got) != 0 {
+		t.Errorf("empty output = %v, %v", got, err)
+	}
+}
+
+// plan decides from facts alone; no file system is involved.
+func TestPlan(t *testing.T) {
+	file := stat{regular: true, size: 10}
+	exe := stat{regular: true, executable: true, size: 10}
+	p, err := plan([]entry{
+		{path: "main.go", stat: file},
+		{path: "run.sh", mode: modeExecutable, stat: file}, // the index says executable, the disk doesn't
+		{path: "build.sh", mode: "100644", stat: exe},      // and the other way round
+		{path: "walked.sh", stat: exe},                     // no index: the disk decides
+		{path: ".feanor/answers.json", stat: file},
+		{path: "link", mode: modeSymlink},
+		{path: "walked-link", stat: stat{symlink: true}},
+		{path: "vendor/lib", mode: modeSubmodule},
+		{path: "gone.txt", mode: "100644", stat: stat{missing: true}},
+		{path: "fifo", stat: stat{}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var read []string
+	for _, e := range p.read {
+		read = append(read, e.path+":"+strconv.FormatBool(e.stat.executable))
+	}
+	if want := []string{"main.go:false", "run.sh:true", "build.sh:false", "walked.sh:true"}; !slices.Equal(read, want) {
+		t.Errorf("read = %v, want %v", read, want)
+	}
+	reasons := map[string]string{}
+	for _, s := range p.skipped {
+		reasons[s.Path] = s.Reason
+	}
+	for path, want := range map[string]string{".feanor/answers.json": "metadata", "link": "symlink", "walked-link": "symlink", "vendor/lib": "submodule", "gone.txt": "missing", "fifo": "not a regular file"} {
+		if !strings.Contains(reasons[path], want) {
+			t.Errorf("skip %s = %q, want it to mention %q", path, reasons[path], want)
+		}
+	}
+
+	// The package limits, without making 10,000 files.
+	many := make([]entry, maxFiles+1)
+	for i := range many {
+		many[i] = entry{path: strconv.Itoa(i), stat: stat{regular: true}}
+	}
+	if _, err := plan(many); err == nil || !strings.Contains(err.Error(), "files") {
+		t.Errorf("too many files: %v", err)
+	}
+	if _, err := plan(many[:maxFiles]); err != nil {
+		t.Errorf("exactly the limit: %v", err)
+	}
+	big := []entry{{path: "a", stat: stat{regular: true, size: maxTotalBytes}}, {path: "b", stat: stat{regular: true, size: 1}}}
+	if _, err := plan(big); err == nil || !strings.Contains(err.Error(), "MiB") {
+		t.Errorf("too many bytes: %v", err)
+	}
+	// Skipped files don't count towards either.
+	if _, err := plan(append(many[:maxFiles:maxFiles], entry{path: "link", mode: modeSymlink})); err != nil {
+		t.Errorf("a skipped file over the limit: %v", err)
+	}
+}
+
+func TestInsideWorkTree(t *testing.T) {
+	if !insideWorkTree([]byte("true\n"), nil) {
+		t.Error("true was not a work tree")
+	}
+	if insideWorkTree([]byte("false\n"), nil) || insideWorkTree([]byte("true\n"), errors.New("exit status 128")) {
+		t.Error("false, or an error, was a work tree")
 	}
 }
