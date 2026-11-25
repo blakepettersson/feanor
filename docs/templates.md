@@ -235,7 +235,7 @@ It shows the repo settings and file list. With `--out`, it also writes the proje
 
 ### Start from an existing project
 
-`init` turns a project you already have into a template, and checks the result:
+`init` turns a project you already have into a template, and checks the result. With an agent, the Feanor server's `templatise` prompt walks it through these steps, from installing the CLI to publishing:
 
 ```sh
 feanor templates init ~/src/billing-api my-templates/billing-service \

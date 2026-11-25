@@ -367,3 +367,24 @@ func TestHTTPRejectsCrossOriginBrowserRequests(t *testing.T) {
 		})
 	}
 }
+
+// The templatise prompt through the binary: listed, and filled. This build
+// isn't stamped with a release version (it reports "dev"), so it offers no
+// release binaries.
+func TestTemplatisePrompt(t *testing.T) {
+	cs := startStdio(t, "", t.TempDir())
+	list, err := cs.ListPrompts(t.Context(), nil)
+	if err != nil || len(list.Prompts) != 1 || list.Prompts[0].Name != "templatise" {
+		t.Fatalf("prompts = %+v, %v", list, err)
+	}
+	got, err := cs.GetPrompt(t.Context(), &mcp.GetPromptParams{Name: "templatise", Arguments: map[string]string{"source": "~/src/ledger", "name": "ledger-svc"}})
+	if err != nil || len(got.Messages) != 1 {
+		t.Fatalf("get = %+v, %v", got, err)
+	}
+	text := got.Messages[0].Content.(*mcp.TextContent).Text
+	for _, want := range []string{"starting from ~/src/ledger, named ledger-svc", "development build", "feanor templates init SRC OUT"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("prompt lacks %q:\n%s", want, text)
+		}
+	}
+}
