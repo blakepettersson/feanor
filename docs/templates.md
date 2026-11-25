@@ -314,9 +314,9 @@ Ask: *"Preview a my-service called demo owned by platform."* Then check how the 
 
 ## Publishing
 
-Feanor serves templates from a directory (`--templates`) or from OCI template packages (`--template-ref`), not both.
+A server others use serves OCI template packages (`--template-ref`, or `Package` resources with `--watch-packages`): pinned by digest, verifiable, and promoted through GitOps. The image holds no templates.
 
-**A directory.** In-cluster that's `/templates`, copied into the image from this repository's `templates/` directory, so publishing a template means adding it there and rolling out a new image (or mounting your own directory over `/templates`).
+**A directory** (`--templates`) is for developing templates on your own machine: edit a file and the next preview uses it, with nothing to push. It is a local, unsigned dev mode, so `feanor serve` allows it only over stdio or on a loopback address (or with `--allow-local-on-network`, for a container published to localhost). To run the whole package flow locally, `make dev` pushes the bundled templates to a local registry as you edit them.
 
 **OCI template packages** are published independently of Feanor releases:
 

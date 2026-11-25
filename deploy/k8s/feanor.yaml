@@ -70,12 +70,13 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: ["ALL"] }
-          # Serves the templates bundled in the image. To serve Package
-          # resources instead (apply crd-package.yaml first), replace
-          # "--templates", "/templates" with "--watch-packages" plus
-          # "--trust-policy", "/etc/feanor/trust.yaml" (mount it from a
-          # ConfigMap) or "--allow-unsigned".
-          args: ["serve", "--transport", "http", "--addr", ":8080", "--templates", "/templates",
+          # Serves the Package resources in this namespace (apply
+          # crd-package.yaml first, then a Package per template; `feanor
+          # templates push --package-out` writes one). To verify signatures,
+          # replace "--allow-unsigned" with "--trust-policy",
+          # "/etc/feanor/trust.yaml" and mount it from a ConfigMap. A template
+          # directory (--templates) is a local, unsigned dev mode, refused here.
+          args: ["serve", "--transport", "http", "--addr", ":8080", "--watch-packages", "--allow-unsigned",
                  "--provider", "github", "--github-org", "your-org"]
           envFrom:
             - secretRef: { name: feanor }
