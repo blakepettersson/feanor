@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -455,6 +456,22 @@ func TestTemplatesInit(t *testing.T) {
 			t.Errorf("%v: %v, want %q", tc.args[2:], err, tc.want)
 		}
 	}
+	// A likely secret refuses, before anything is written; --allow-file lets
+	// the file through, and the report says so.
+	writeFile(t, filepath.Join(root, "withenv", "README.md"), "# billing-api\n")
+	writeFile(t, filepath.Join(root, "withenv", ".env"), "DB_PASSWORD=hunter2\n")
+	secretArgs := []string{"templates", "init", filepath.Join(root, "withenv"), filepath.Join(root, "envtpl"), "--name", "x", "--replace", "billing-api=name"}
+	if _, err := run(t, secretArgs...); err == nil || !strings.Contains(err.Error(), ".env  file-name") || !strings.Contains(err.Error(), "--allow-file PATH") {
+		t.Errorf("a .env: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "envtpl")); !os.IsNotExist(err) {
+		t.Errorf("a refused init wrote the template: %v", err)
+	}
+	out, err := run(t, append(secretArgs, "--allow-file", ".env", "--json")...)
+	if err != nil || !strings.Contains(out, `"allowed_secrets": [`) || !strings.Contains(out, `"path": ".env"`) || !strings.Contains(out, `"allowed_secrets": 1`) {
+		t.Errorf("--allow-file: %v\n%s", err, out)
+	}
+
 	if b, err := os.ReadFile(filepath.Join(root, "mine", "notes.txt")); err != nil || string(b) != "keep me" {
 		t.Errorf("a directory init didn't make was touched: %q, %v", b, err)
 	}
@@ -777,5 +794,17 @@ func TestLocalRootNeedsALocalProvider(t *testing.T) {
 		if err := o.validate(); (err == nil) != tc.ok {
 			t.Errorf("%v: err = %v, want ok=%v", tc.providers, err, tc.ok)
 		}
+	}
+}
+
+// The text report says how many let-through secrets it didn't list.
+func TestFormatInitAllowedSecretsCapped(t *testing.T) {
+	var plan templatise.InitPlan
+	for i := range maxListed + 3 {
+		plan.AllowedSecrets = append(plan.AllowedSecrets, templatise.Secret{Path: fmt.Sprintf("f%d.ini", i), Rule: "r", Line: 1})
+	}
+	out := formatInit(newInitReport("out", "out.init.json", plan, compareReport{}))
+	if !strings.Contains(out, "… and 3 more let through") || strings.Contains(out, fmt.Sprintf("f%d.ini", maxListed)) {
+		t.Errorf("report:\n%s", out)
 	}
 }

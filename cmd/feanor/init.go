@@ -18,7 +18,7 @@ import (
 
 func newTemplatesInitCmd() *cobra.Command {
 	var name, title, description string
-	var replaces, samples, keeps []string
+	var replaces, samples, keeps, allowFiles []string
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "init SRC OUT",
@@ -32,7 +32,12 @@ a replacement would break. feanor.yaml declares the inputs, with TODO
 descriptions to fill in.
 
 Which SRC files count is as for "render --compare": a git repository's
-tracked files, otherwise every file except the built-in excludes. init then
+tracked files, otherwise every file except the built-in excludes. Anything
+in them is copied into every project made from the template, so init
+refuses likely secrets: gitleaks' rules on contents, and names such as .env,
+*.pem, id_rsa or terraform.tfstate. Remove them, or let a file through with
+--allow-file PATH when it is meant to be there or is a false positive; a
+"gitleaks:allow" comment on a line lets that line through. init then
 runs the same round trip and leak check on the result, and exits non-zero
 if either fails; OUT is written either way, so you can fix it and rerun.
 
@@ -44,7 +49,7 @@ so "render OUT --compare SRC" repeats the checks without them.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			src, out := args[0], args[1]
-			opts := templatise.InitOptions{Name: name, Title: title, Description: description}
+			opts := templatise.InitOptions{Name: name, Title: title, Description: description, AllowFiles: allowFiles}
 			for _, s := range replaces {
 				r, err := templatise.ParseReplace(s)
 				if err != nil {
@@ -104,6 +109,7 @@ so "render OUT --compare SRC" repeats the checks without them.`,
 	f.StringArrayVar(&replaces, "replace", nil, "a value in SRC to turn into an input, as VALUE=INPUT or VALUE=INPUT:int (repeatable; split at the last =)")
 	f.StringArrayVar(&samples, "sample", nil, "the value the leak check renders an input with, as key=value (repeatable)")
 	f.StringArrayVar(&keeps, "keep", nil, "a value left in a file on purpose, as VALUE:PATH (a glob on SRC paths; repeatable)")
+	f.StringArrayVar(&allowFiles, "allow-file", nil, "a SRC file to copy despite likely secrets in it, for one meant to be in every project or a false positive (repeatable)")
 	f.BoolVar(&asJSON, "json", false, "print the report as JSON")
 	_ = cmd.MarkFlagRequired("name")
 	return cmd
@@ -192,19 +198,21 @@ func sidecarFor(src string, plan templatise.InitPlan, opts templatise.Options) t
 
 // initReport is `templates init --json`'s output.
 type initReport struct {
-	Template  string            `json:"template"`
-	Sidecar   string            `json:"sidecar"`
-	Copied    int               `json:"copied"`
-	Rewritten []string          `json:"rewritten"`
-	Hits      []templatise.Hit  `json:"replacements"`
-	PathsOnly []string          `json:"paths_only"` // values replaced in paths but no file's contents
-	Lockfiles []string          `json:"lockfiles"`
-	Warnings  []string          `json:"warnings"`
-	Check     compareReport     `json:"check"`
-	Counts    map[string]int    `json:"counts"`
-	totals    map[string]int    // replacements per value, for the text
-	inputs    map[string]string // value to input, for the text
-	pathsOnly []templatise.Replacement
+	Template  string           `json:"template"`
+	Sidecar   string           `json:"sidecar"`
+	Copied    int              `json:"copied"`
+	Rewritten []string         `json:"rewritten"`
+	Hits      []templatise.Hit `json:"replacements"`
+	PathsOnly []string         `json:"paths_only"` // values replaced in paths but no file's contents
+	Lockfiles []string         `json:"lockfiles"`
+	// AllowedSecrets are likely secrets let through with --allow-file.
+	AllowedSecrets []templatise.Secret `json:"allowed_secrets"`
+	Warnings       []string            `json:"warnings"`
+	Check          compareReport       `json:"check"`
+	Counts         map[string]int      `json:"counts"`
+	totals         map[string]int      // replacements per value, for the text
+	inputs         map[string]string   // value to input, for the text
+	pathsOnly      []templatise.Replacement
 }
 
 func newInitReport(out, sidecar string, plan templatise.InitPlan, check compareReport) initReport {
@@ -213,7 +221,7 @@ func newInitReport(out, sidecar string, plan templatise.InitPlan, check compareR
 		Copied:    len(plan.Files) - 1 - len(plan.Rewritten), // less feanor.yaml
 		Rewritten: orEmpty(plan.Rewritten), Hits: orEmpty(plan.Hits), Lockfiles: orEmpty(plan.Lockfiles), Warnings: orEmpty(plan.Warnings),
 		totals: map[string]int{}, inputs: map[string]string{},
-		PathsOnly: []string{}, pathsOnly: plan.PathsOnly,
+		PathsOnly: []string{}, pathsOnly: plan.PathsOnly, AllowedSecrets: orEmpty(plan.AllowedSecrets),
 	}
 	for _, r := range plan.PathsOnly {
 		v.PathsOnly = append(v.PathsOnly, r.Value)
@@ -222,8 +230,8 @@ func newInitReport(out, sidecar string, plan templatise.InitPlan, check compareR
 		v.totals[h.Value] += h.Count
 		v.inputs[h.Value] = h.Input
 	}
-	v.Counts = map[string]int{"rewritten": len(v.Rewritten), "replacements": len(v.Hits)}
-	v.Rewritten, v.Hits = capped(v.Rewritten), capped(v.Hits)
+	v.Counts = map[string]int{"rewritten": len(v.Rewritten), "replacements": len(v.Hits), "allowed_secrets": len(v.AllowedSecrets)}
+	v.Rewritten, v.Hits, v.AllowedSecrets = capped(v.Rewritten), capped(v.Hits), capped(v.AllowedSecrets)
 	return v
 }
 
@@ -243,6 +251,16 @@ func formatInit(v initReport) string {
 	}
 	for _, r := range v.pathsOnly {
 		p("  %q -> {{ .%s }}  in paths only\n", r.Value, r.Input)
+	}
+	for _, s := range v.AllowedSecrets {
+		where := s.Path
+		if s.Line > 0 {
+			where = fmt.Sprintf("%s:%d", s.Path, s.Line)
+		}
+		p("let through with --allow-file: %s  %s: %s\n", where, s.Rule, s.Description)
+	}
+	if n := v.Counts["allowed_secrets"]; n > maxListed {
+		p("  … and %d more let through\n", n-maxListed)
 	}
 	for _, l := range v.Lockfiles {
 		p("lockfile %s holds a replaced value; projects need to regenerate it\n", l)

@@ -18,7 +18,7 @@ cmd/feanor/                 cobra CLI: `serve` (flags, wiring, stdio or Streamab
 internal/templates/        manifest parsing (YAML), input validation, deterministic rendering, Check, template sources
 internal/templates/oci/    OCI template packages: Source (background refresh, resolve, verify, pull, unpack with limits, cache by digest), Push
 internal/kube/             the ONLY package importing client-go: watches Package resources, feeds their refs to oci.Source, writes their status under a Lease
-internal/templatise/       templates made from, and checked against, an existing project: source selection (git tracked files or a walk), init's rewrite plan, round trip, leak check
+internal/templatise/       templates made from, and checked against, an existing project: source selection (git tracked files or a walk), init's rewrite plan, secret detection (gitleaks' rules, embedded as gitleaks.json), round trip, leak check
 internal/scaffold/         the use case: ListTemplates, Preview, Create
 internal/catalog/          Project, Store interface, MemoryStore, audit events
 internal/catalog/postgres/ Postgres Store (pgx); goose migrations in migrations/, embedded and applied on start
@@ -27,6 +27,7 @@ internal/bundle/           reproducible tar.gz of a rendered project, validated 
 internal/gitprovider/      Provider interface; Local (writes to ./out) and GitHub (REST, stdlib only)
 internal/principal/        identity seam; StubResolver for the MVP
 internal/mcpserver/        the ONLY package importing the MCP SDK; tool definitions and DTOs
+scripts/                   dev-only tools, not built into feanor (gitleaks-rules.py: gitleaks' TOML rules to the JSON templatise embeds)
 templates/                 bundled example templates (one per directory), and feanor.schema.json generated from templates.Manifest (`make schema`)
 deploy/k8s/                minimal in-cluster manifests
 e2e/                       separate Go module: Docker-backed tests (testcontainers Postgres, the feanor binary over MCP stdio and HTTP)
@@ -42,6 +43,7 @@ make test                   # go test ./... (hermetic: no Docker, network or Pos
 make test-e2e               # needs Docker: Postgres store tests and the full create flow through bin/feanor
 make lint                   # golangci-lint (.golangci.yml) over both modules; `make fmt` applies gofmt + goimports
 make schema                 # regenerate templates/feanor.schema.json from templates.Manifest
+make secret-rules           # refresh internal/templatise/gitleaks.json from a gitleaks release (GITLEAKS_VERSION; needs Python 3.11+)
 make run                    # stdio server with local provider and in-memory catalog
 make run-http               # Streamable HTTP on :8080/mcp
 make dev                    # Tilt harness: Package CRD + Packages in your local cluster, in-memory registry, feanor at :8090/mcp (Tiltfile)
