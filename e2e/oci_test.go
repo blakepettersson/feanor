@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -85,6 +86,68 @@ func TestOCITemplatePackageFlow(t *testing.T) {
 	}
 	if repository != host+"/feanor/go-service" || !strings.HasSuffix(pinned, "@"+manifestDigest) || signer != nil {
 		t.Errorf("audit: repository %q, manifest digest %q, signer %v; pushed %s", repository, manifestDigest, signer, pinned)
+	}
+}
+
+// push --package-out writes the Package that installs what it pushed, and a
+// released version can't be pushed again with other content.
+func TestPushWritesPackageAndKeepsVersions(t *testing.T) {
+	ctx := t.Context()
+	reg, err := tcregistry.Run(ctx, tcregistry.DefaultImage)
+	t.Cleanup(func() { _ = testcontainers.TerminateContainer(reg) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := reg.HostAddress(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	repo := host + "/feanor/go-service"
+	push := func(dir string, args ...string) (string, error) {
+		out, err := exec.CommandContext(ctx, feanorBin, append([]string{"templates", "push", dir, repo}, args...)...).CombinedOutput()
+		return string(out), err
+	}
+
+	tpl := filepath.Join(t.TempDir(), "go-service")
+	if err := os.CopyFS(tpl, os.DirFS(filepath.Join(repoRoot, "templates", "go-service"))); err != nil {
+		t.Fatal(err)
+	}
+	pkg := filepath.Join(t.TempDir(), "go-service.yaml")
+	out, err := push(tpl, "--package-out", pkg)
+	if err != nil {
+		t.Fatalf("push: %v\n%s", err, out)
+	}
+	pinned := strings.Split(strings.TrimSpace(out), "\n")[1]
+	b, err := os.ReadFile(pkg)
+	if err != nil || !strings.Contains(string(b), "kind: Package") || !strings.Contains(string(b), `ref: "`+pinned+`"`) || !strings.Contains(string(b), `name: "go-service"`) {
+		t.Errorf("package = %s, %v (pushed %s)", b, err, pinned)
+	}
+
+	// The same template again is fine; other content under its version isn't.
+	if out, err := push(tpl); err != nil || !strings.Contains(out, pinned) {
+		t.Errorf("same content again: %v\n%s", err, out)
+	}
+	readme := filepath.Join(tpl, "files", "README.md.tmpl")
+	if err := os.WriteFile(readme, []byte("# changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := push(tpl); err == nil || !strings.Contains(out, "a released version is never replaced") {
+		t.Errorf("other content, same version: %v\n%s", err, out)
+	}
+	if out, err := push(tpl, "--force", "--package-out", pkg, "--package-tag-only"); err != nil {
+		t.Errorf("--force: %v\n%s", err, out)
+	}
+	manifest, err := os.ReadFile(filepath.Join(tpl, "feanor.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := regexp.MustCompile(`(?m)^version:\s*(\S+)`).FindSubmatch(manifest)
+	if version == nil {
+		t.Fatalf("no version in\n%s", manifest)
+	}
+	if b, _ := os.ReadFile(pkg); !strings.Contains(string(b), `ref: "`+repo+":"+string(version[1])+`"`) {
+		t.Errorf("--package-tag-only: %s", b)
 	}
 }
 

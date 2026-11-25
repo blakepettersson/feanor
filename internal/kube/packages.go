@@ -36,6 +36,7 @@ const (
 	Group    = "feanor.blakepettersson.github.io"
 	Version  = "v1alpha1"
 	Resource = "packages"
+	Kind     = "Package"
 	// TypeTemplate is the only spec.type so far; others are ignored, so a
 	// newer CRD can add package types without breaking an older server.
 	TypeTemplate = "template"

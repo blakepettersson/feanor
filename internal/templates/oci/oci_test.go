@@ -18,6 +18,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
@@ -673,13 +674,13 @@ func TestNewRejectsNegativeInterval(t *testing.T) {
 func TestPushRefRejectsBuildMetadataAsTag(t *testing.T) {
 	reg := &registryFake{}
 	tpl := mustLoad(t, templateFS("1.0.0+build.7", "x\n"))
-	if _, err := PushRef(t.Context(), tpl, repo, reg.open); err == nil || !strings.Contains(err.Error(), "build metadata") {
+	if _, err := PushRef(t.Context(), tpl, repo, reg.open, PushOptions{}); err == nil || !strings.Contains(err.Error(), "build metadata") {
 		t.Errorf("err = %v, want a build metadata error", err)
 	}
 	if reg.opens != 0 {
 		t.Errorf("opened the registry %d times before refusing", reg.opens)
 	}
-	if _, err := PushRef(t.Context(), tpl, repo+":1.0.0_build.7", reg.open); err != nil {
+	if _, err := PushRef(t.Context(), tpl, repo+":1.0.0_build.7", reg.open, PushOptions{}); err != nil {
 		t.Errorf("with an explicit tag: %v", err)
 	}
 }
@@ -1235,5 +1236,105 @@ func TestFailedPromotionDropsTheFallback(t *testing.T) {
 	set("registry.test/next/svc:1.2.0")
 	if !slices.Equal(during, []string{"error"}) {
 		t.Errorf("svc while the next ref was fetched = %v, want [error]: no fallback to 1.0.0", during)
+	}
+}
+
+// A released version names one build: pushing it again with other content
+// is refused, the same content is fine, and other tags move.
+func TestPushRefKeepsVersionTags(t *testing.T) {
+	reg := &registryFake{}
+	push := func(fsys fstest.MapFS, ref string, force bool) (Pushed, error) {
+		t.Helper()
+		return PushRef(t.Context(), mustLoad(t, fsys), ref, reg.open, PushOptions{Force: force})
+	}
+	first, err := push(templateFS("1.0.0", "# one\n"), repo, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Ref != repo+":1.0.0@"+first.Digest || first.Repository != repo || first.Tag != "1.0.0" {
+		t.Errorf("pushed = %+v", first)
+	}
+	// The same template again: reproducible, so the same digest, accepted.
+	if again, err := push(templateFS("1.0.0", "# one\n"), repo, false); err != nil || again.Digest != first.Digest {
+		t.Errorf("same content again: %+v, %v", again, err)
+	}
+	// Other content under the released version is refused, and the tag
+	// still names the first build.
+	_, err = push(templateFS("1.0.0", "# two\n"), repo, false)
+	if err == nil || !strings.Contains(err.Error(), "a released version is never replaced") || !strings.Contains(err.Error(), first.Digest) {
+		t.Errorf("other content, same version: %v", err)
+	}
+	target, _ := reg.open(repo)
+	if desc, err := target.Resolve(t.Context(), "1.0.0"); err != nil || desc.Digest.String() != first.Digest {
+		t.Errorf("the refused push moved the tag: %v, %v", desc.Digest, err)
+	}
+	// A newer version pushed to the released version's tag is refused too.
+	if _, err := push(templateFS("1.0.1", "# three\n"), repo+":1.0.0", false); err == nil || !strings.Contains(err.Error(), "another build of version 1.0.0") || !strings.Contains(err.Error(), "push version 1.0.1 to its own tag") {
+		t.Errorf("1.0.1 over 1.0.0: %v", err)
+	}
+	// --force moves it.
+	forced, err := push(templateFS("1.0.0", "# two\n"), repo, true)
+	if err != nil || forced.Digest == first.Digest {
+		t.Errorf("--force: %+v, %v", forced, err)
+	}
+	// A tag that isn't the version (dev) moves freely.
+	for _, readme := range []string{"# a\n", "# b\n"} {
+		if _, err := push(templateFS("1.0.0", readme), repo+":dev", false); err != nil {
+			t.Errorf("dev tag: %v", err)
+		}
+	}
+	// A registry that can't say what the tag names stops the push, rather
+	// than risk moving a released version.
+	broken := func(string) (oras.Target, error) { return resolveFails{memory.New()}, nil }
+	if _, err := PushRef(t.Context(), mustLoad(t, templateFS("1.0.1", "# c\n")), repo, broken, PushOptions{}); err == nil || !strings.Contains(err.Error(), "look up") || !strings.Contains(err.Error(), "--force") {
+		t.Errorf("a failed lookup: %v", err)
+	}
+	// --force doesn't look, so such a registry can't block it.
+	if _, err := PushRef(t.Context(), mustLoad(t, templateFS("1.0.1", "# c\n")), repo, broken, PushOptions{Force: true}); err != nil {
+		t.Errorf("--force with a failed lookup: %v", err)
+	}
+}
+
+// resolveFails is a registry that answers every tag lookup with an error
+// other than not found.
+type resolveFails struct{ *memory.Store }
+
+func (resolveFails) Resolve(context.Context, string) (ocispec.Descriptor, error) {
+	return ocispec.Descriptor{}, errors.New("registry: 500")
+}
+
+// A manifest over the cap is refused before it is fetched.
+func TestManifestVersionCapsSize(t *testing.T) {
+	desc := ocispec.Descriptor{MediaType: ocispec.MediaTypeImageManifest, Digest: digest.FromString("big"), Size: maxManifestBytes + 1}
+	if _, err := manifestVersion(t.Context(), memory.New(), desc); err == nil || !strings.Contains(err.Error(), "over the") {
+		t.Errorf("err = %v, want the size cap", err)
+	}
+}
+
+func TestCheckTagMove(t *testing.T) {
+	a, b := digest.FromString("a"), digest.FromString("b")
+	at := func(d digest.Digest, version string) tagged { return tagged{digest: d, version: version} }
+	for _, tc := range []struct {
+		tag, version string
+		current      tagged
+		refused      bool
+	}{
+		{"1.0.0", "1.0.0", tagged{}, false},                 // a new tag
+		{"1.0.0", "1.0.0", at(b, "1.0.0"), false},           // the same build
+		{"1.0.0", "1.0.0", at(a, "1.0.0"), true},            // another build of the version
+		{"v1.0.0", "1.0.0", at(a, "1.0.0"), true},           // a v prefix is the same version
+		{"1.0.0", "v1.0.0", at(a, ""), true},                // even without an annotation
+		{"1.0.0", "1.0.1", at(a, "1.0.0"), true},            // 1.0.1 pushed over released 1.0.0
+		{"1.0.0", "1.0.1", at(a, ""), false},                // unknown builds are no release of 1.0.0
+		{"dev", "1.0.0", at(a, "1.0.0"), false},             // other tags move
+		{"dev", "1.0.0", at(a, "dev"), true},                // unless dev was itself a version
+		{"1.0", "1.0.0", at(a, "1.0.0"), false},             // another tag, even if close
+		{"1.0.0_build.7", "1.0.0+build.7", at(a, ""), true}, // build metadata spelled as a tag
+		{"1.0.0_build.8", "1.0.0+build.7", at(a, "1.0.0+build.7"), false},
+	} {
+		err := checkTagMove(repo, tc.tag, tc.version, tc.current, b)
+		if (err != nil) != tc.refused {
+			t.Errorf("%+v: %v", tc, err)
+		}
 	}
 }

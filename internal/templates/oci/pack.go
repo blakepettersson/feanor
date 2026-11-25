@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
+	"oras.land/oras-go/v2/content/memory"
 	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry"
 
@@ -206,14 +208,31 @@ func unpack(r io.Reader, prefix string) (fstest.MapFS, error) {
 
 // Pushed is where PushRef put a package.
 type Pushed struct {
-	Ref    string // registry/path/name:tag@sha256:…, ready for --template-ref
-	Digest string // the manifest digest
+	Ref        string // registry/path/name:tag@sha256:…, ready for --template-ref
+	Repository string // registry/path/name
+	Tag        string
+	Digest     string // the manifest digest
+}
+
+// PushOptions change how PushRef treats a tag that already exists.
+type PushOptions struct {
+	// Force moves the template's version tag even when it already names a
+	// different build.
+	Force bool
 }
 
 // PushRef pushes t to raw (registry/path/name, optionally :tag; the tag
 // defaults to the template's version). The last path segment must be the
 // template's name, as the Source requires when it loads the package.
-func PushRef(ctx context.Context, t *templates.Template, raw string, open Opener) (Pushed, error) {
+//
+// A released version is never replaced: if the tag is the template's
+// version, or the version of the build it names now, and it already names
+// a different build, PushRef refuses unless
+// opts.Force. Packing is reproducible, so pushing the same template again
+// is fine; other tags (dev, latest) move as usual. The check is
+// best-effort: registries can't move a tag only if it still names what
+// was looked up, so two pushes racing for an unused version can both pass.
+func PushRef(ctx context.Context, t *templates.Template, raw string, open Opener, opts PushOptions) (Pushed, error) {
 	ref, err := registry.ParseReference(raw)
 	if err != nil {
 		return Pushed{}, err
@@ -230,13 +249,99 @@ func PushRef(ctx context.Context, t *templates.Template, raw string, open Opener
 	}
 	tag := cmp.Or(ref.Reference, t.Manifest.Version)
 	repository := ref.Registry + "/" + ref.Repository
+
+	// The manifest this push would make, built locally first: what the tag
+	// names now is compared with it before anything is sent.
+	local, err := Push(ctx, t, memory.New(), tag)
+	if err != nil {
+		return Pushed{}, err
+	}
 	target, err := open(repository)
 	if err != nil {
 		return Pushed{}, err
 	}
+	// Force skips the lookup too, so a registry that won't answer one (some
+	// refuse a lookup in a repository that doesn't exist yet) can't block a
+	// push the author has decided on.
+	if !opts.Force {
+		var current tagged
+		switch desc, err := target.Resolve(ctx, tag); {
+		case err == nil:
+			current.digest = desc.Digest
+			if desc.Digest != local.Digest {
+				// What version that build is: a tag spelling its own build's
+				// version is a release, whatever this template's version is.
+				if current.version, err = manifestVersion(ctx, target, desc); err != nil {
+					return Pushed{}, fmt.Errorf("read what %s:%s names: %w (PushOptions.Force, feanor templates push --force, pushes without the check)", repository, tag, err)
+				}
+			}
+		case !errors.Is(err, errdef.ErrNotFound):
+			return Pushed{}, fmt.Errorf("look up what %s:%s names, to keep a released version from being replaced: %w (PushOptions.Force, feanor templates push --force, pushes without the check)", repository, tag, err)
+		}
+		if err := checkTagMove(repository, tag, t.Manifest.Version, current, local.Digest); err != nil {
+			return Pushed{}, err
+		}
+	}
+
 	desc, err := Push(ctx, t, target, tag)
 	if err != nil {
 		return Pushed{}, err
 	}
-	return Pushed{Ref: repository + ":" + tag + "@" + desc.Digest.String(), Digest: desc.Digest.String()}, nil
+	return Pushed{Ref: repository + ":" + tag + "@" + desc.Digest.String(), Repository: repository, Tag: tag, Digest: desc.Digest.String()}, nil
+}
+
+// tagged is what a tag names now: a build, and the version that build
+// records (its manifest's version annotation; "" if it has none).
+type tagged struct {
+	digest  digest.Digest
+	version string
+}
+
+// manifestVersion reads the version a pushed build records.
+func manifestVersion(ctx context.Context, target oras.ReadOnlyTarget, desc ocispec.Descriptor) (string, error) {
+	if desc.Size > maxManifestBytes {
+		return "", fmt.Errorf("manifest is %d bytes, over the %d allowed", desc.Size, maxManifestBytes)
+	}
+	b, err := content.FetchAll(ctx, target, desc)
+	if err != nil {
+		return "", err
+	}
+	var m ocispec.Manifest
+	if err := json.Unmarshal(b, &m); err != nil {
+		return "", err
+	}
+	return m.Annotations[ocispec.AnnotationVersion], nil
+}
+
+// checkTagMove refuses to point a released version's tag at a different
+// build: a version names one build, and the Packages and previews that
+// pinned it would otherwise disagree with the tag. A tag is a version's
+// when it spells this template's version, or the version of the build it
+// names now (so 1.0.1 can't be pushed over 1.0.0 by naming the tag).
+// current.digest is "" when the tag is new.
+func checkTagMove(repository, tag, version string, current tagged, next digest.Digest) error {
+	if current.digest == "" || current.digest == next {
+		return nil
+	}
+	var released, fix string
+	switch {
+	case spellsVersion(tag, version):
+		released, fix = version, "bump version in feanor.yaml and push that"
+	case spellsVersion(tag, current.version):
+		released, fix = current.version, fmt.Sprintf("push version %s to its own tag (leave the tag out of the reference)", version)
+	default:
+		return nil // not a version's tag: dev, latest, a CI tag
+	}
+	return fmt.Errorf("%s:%s already names another build of version %s (%s, not %s); a released version is never replaced, so %s (or, to move the tag anyway, PushOptions.Force: feanor templates push --force)", repository, tag, released, current.digest, next, fix)
+}
+
+// spellsVersion reports whether tag is version as a tag: a leading v is
+// optional, and build metadata's "+" is spelt "_", since OCI tags can't
+// contain "+".
+func spellsVersion(tag, version string) bool {
+	if version == "" {
+		return false
+	}
+	v, t := strings.TrimPrefix(version, "v"), strings.TrimPrefix(tag, "v")
+	return t == v || t == strings.ReplaceAll(v, "+", "_")
 }
