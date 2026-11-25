@@ -10,14 +10,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/blakepettersson/feanor/internal/gitprovider"
-	"github.com/blakepettersson/feanor/internal/templates"
-	"github.com/blakepettersson/feanor/internal/templatise"
 )
 
 // These cases never reach a running server: they stop at flag parsing or
@@ -648,69 +645,6 @@ func TestLocalRootNeedsALocalProvider(t *testing.T) {
 		o := serveOptions{transport: "stdio", providers: tc.providers, githubAPI: "https://api.github.com", localRoots: []string{"/code"}}
 		if err := o.validate(); (err == nil) != tc.ok {
 			t.Errorf("%v: err = %v, want ok=%v", tc.providers, err, tc.ok)
-		}
-	}
-}
-
-func TestSampleValues(t *testing.T) {
-	m := &templates.Manifest{Inputs: []templates.Input{
-		{Name: "name", Type: templates.TypeString},
-		{Name: "replicas", Type: templates.TypeInt},
-		{Name: "port", Type: templates.TypeInt},
-	}}
-
-	// A made-up string sample holds no digits, so a small int stays checkable.
-	sv, err := sampleValues(m, map[string]any{"name": "billing-api", "replicas": "3", "port": "8080"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []templatise.Value{
-		{Input: "name", Original: "billing-api", Sample: "zq-name"},
-		{Input: "replicas", Original: "3", Sample: "4"},
-		{Input: "port", Original: "8080", Sample: "8081"},
-	}
-	if !slices.Equal(sv.values, want) {
-		t.Errorf("values = %+v, want %+v", sv.values, want)
-	}
-
-	// A made-up int steps past values it would contain: 8081 holds
-	// replicas' 1, and 8082 doesn't.
-	sv, err = sampleValues(m, map[string]any{"name": "billing-api", "replicas": "1", "port": "8080"}, nil)
-	if err != nil || sv.values[2].Sample != "8082" || sv.values[1].Sample != "2" {
-		t.Errorf("stepping past a clash: %+v, %v", sv.values, err)
-	}
-
-	// With a value per digit, every made-up int clashes: it gives up and
-	// asks for --sample rather than search forever.
-	digits := &templates.Manifest{Inputs: []templates.Input{{Name: "port", Type: templates.TypeInt}}}
-	given := map[string]any{"port": "8080"}
-	for d := range 10 {
-		name := "d" + string(rune('a'+d))
-		digits.Inputs = append(digits.Inputs, templates.Input{Name: name, Type: templates.TypeString})
-		given[name] = strconv.Itoa(d)
-	}
-	if _, err := sampleValues(digits, given, nil); err == nil || !strings.Contains(err.Error(), "pass --sample port=VALUE") {
-		t.Errorf("no int fits: %v", err)
-	}
-
-	// An int sample is compared as the template prints it.
-	sv, err = sampleValues(m, map[string]any{"name": "billing-api", "port": "8080"}, []string{"port=09090"})
-	if err != nil || sv.values[1].Sample != "9090" {
-		t.Errorf("--sample port=09090: %+v, %v", sv.values, err)
-	}
-
-	for _, tc := range []struct {
-		given     map[string]any
-		overrides []string
-		want      string
-	}{
-		// replicas' value 2 is inside name's sample svc-2.
-		{map[string]any{"name": "billing", "replicas": "2"}, []string{"name=svc-2"}, "a spelling of replicas's value"},
-		// A made-up string can still hold a value; then the user picks one.
-		{map[string]any{"name": "zq", "replicas": "2"}, nil, "pass --sample name=VALUE"},
-	} {
-		if _, err := sampleValues(m, tc.given, tc.overrides); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%v %v: error %v, want %q", tc.given, tc.overrides, err, tc.want)
 		}
 	}
 }

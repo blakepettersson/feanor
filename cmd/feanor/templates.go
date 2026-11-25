@@ -187,12 +187,12 @@ It exits non-zero when either check fails.`,
 			if err != nil {
 				return err
 			}
+			if compare != "" {
+				return runCompare(cmd, compareArgs{t: t, inputs: inputs, src: compare, samples: samples, keeps: keeps, json: asJSON})
+			}
 			r, err := templates.Render(t, inputs, sprig.HermeticTxtFuncMap())
 			if err != nil {
 				return err
-			}
-			if compare != "" {
-				return runCompare(cmd, compareArgs{t: t, rendered: r, inputs: inputs, src: compare, samples: samples, keeps: keeps, json: asJSON})
 			}
 
 			out := cmd.OutOrStdout()
