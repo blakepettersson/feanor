@@ -9,7 +9,6 @@
 package scaffold
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -17,7 +16,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"net/url"
 	"slices"
 	"strings"
 	"text/template"
@@ -205,14 +203,7 @@ func (s *Service) checkName(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	if len(existing) > 0 {
-		if e := existing[0]; e.State == catalog.StateClient && e.DraftExpiresAt != nil {
-			return fmt.Errorf("%w: %s (a draft on a caller's machine, holding the name until %s unless claimed with link_repo)",
-				ErrNameTaken, name, e.DraftExpiresAt.UTC().Format(time.RFC3339))
-		}
-		return fmt.Errorf("%w: %s (%s)", ErrNameTaken, name, existing[0].RepoURL)
-	}
-	return nil
+	return nameTaken(name, existing)
 }
 
 // previewToken is what a preview ID encodes.
@@ -263,9 +254,8 @@ var keyFiles = []string{"README.md", ".github/CODEOWNERS", "CODEOWNERS"}
 // Preview renders a template with inputs and checks where it would go. It
 // writes nothing.
 func (s *Service) Preview(ctx context.Context, _ principal.Principal, ref string, inputs map[string]any, opts PreviewOptions) (*Preview, error) {
-	// Caller-controlled, so bounded: a path, and a name from list_providers.
-	if len(opts.Directory) > maxDirectory || len(opts.Provider) > maxProviderName {
-		return nil, fmt.Errorf("provider or directory too long (at most %d and %d characters)", maxProviderName, maxDirectory)
+	if err := checkPreviewOptions(opts.Provider, opts.Directory); err != nil {
+		return nil, err
 	}
 	providerName, provider, err := s.provider(opts.Provider)
 	if err != nil {
@@ -286,9 +276,6 @@ func (s *Service) Preview(ctx context.Context, _ principal.Principal, ref string
 	if err != nil {
 		return nil, err
 	}
-	if dest.Warnings == nil {
-		dest.Warnings = []string{}
-	}
 	id, err := encodePreview(previewToken{
 		V: previewVersion, Template: r.Template, Version: r.Version, Digest: r.Digest, Inputs: r.Inputs,
 		Provider: providerName, Directory: opts.Directory,
@@ -296,21 +283,7 @@ func (s *Service) Preview(ctx context.Context, _ principal.Principal, ref string
 	if err != nil {
 		return nil, err
 	}
-	p := &Preview{
-		PreviewID: id, Template: r.Template, Version: r.Version, Digest: r.Digest,
-		Inputs: r.Inputs, Repo: r.Repo, KeyFiles: map[string]string{},
-		Provider: providerName, Destination: dest.Location, Warnings: dest.Warnings,
-		ArchiveDigest: dest.ArchiveDigest,
-	}
-	for _, f := range r.Files {
-		p.Files = append(p.Files, FileInfo{Path: f.Path, Bytes: len(f.Content)})
-		for _, k := range keyFiles {
-			if f.Path == k && len(f.Content) <= 4096 {
-				p.KeyFiles[k] = string(f.Content)
-			}
-		}
-	}
-	return p, nil
+	return newPreview(id, r, providerName, dest), nil
 }
 
 // Created is the result of Create.
@@ -343,7 +316,7 @@ func (s *Service) rerender(ctx context.Context, previewID string) (previewed, er
 		return previewed{}, err
 	}
 	// The preview ID comes from the caller, so bound what Preview bounded.
-	if len(tok.Directory) > maxDirectory || len(tok.Provider) > maxProviderName {
+	if checkPreviewOptions(tok.Provider, tok.Directory) != nil {
 		return previewed{}, ErrBadPreview
 	}
 	// Exactly the provider the preview showed, never another: a provider
@@ -397,23 +370,7 @@ func (s *Service) Deliver(ctx context.Context, previewID, createdBy string) (Del
 		return Delivery{}, err
 	}
 	register := func(ctx context.Context) error {
-		now := s.now()
-		ttl := s.DraftTTL
-		if ttl <= 0 {
-			// A zero TTL would register a draft that is already expired.
-			ttl = DefaultDraftTTL
-		}
-		expires := now.Add(ttl)
-		owner, _ := r.Inputs["owner"].(string)
-		if owner == "" {
-			owner = createdBy
-		}
-		p := catalog.Project{
-			ID: catalog.NewID(), Name: r.Repo.Name, Owner: owner,
-			TemplateName: r.Template, TemplateVersion: r.Version, TemplateDigest: r.Digest, Inputs: r.Inputs,
-			Source: catalog.SourceFeanor, CreatedBy: createdBy, CreatedAt: now,
-			State: catalog.StateClient, DraftExpiresAt: &expires,
-		}
+		p := newDraft(catalog.NewID(), r, createdBy, s.now(), s.DraftTTL)
 		who := principal.Principal{Subject: createdBy}
 		if err := s.Catalog.PutProject(ctx, p); err != nil {
 			if errors.Is(err, catalog.ErrConflict) {
@@ -422,12 +379,7 @@ func (s *Service) Deliver(ctx context.Context, previewID, createdBy string) (Del
 			s.audit(ctx, who, "project.draft_failed", p.Name, map[string]any{"error": err.Error(), "template": pv.t.Ref(), "provider": pv.providerName})
 			return err
 		}
-		details := map[string]any{
-			"name": p.Name, "template": pv.t.Ref(), "digest": pv.t.Digest, "provider": pv.providerName,
-			"draft_expires_at": expires.UTC().Format(time.RFC3339),
-		}
-		addOrigin(details, pv.t.Origin)
-		s.audit(ctx, who, "project.draft", p.ID, details)
+		s.audit(ctx, who, "project.draft", p.ID, draftDetails(p, pv.t, pv.providerName))
 		return nil
 	}
 	return Delivery{Files: r.Files, Register: register}, nil
@@ -458,34 +410,23 @@ type Linked struct {
 // pointed at an unrelated repository; otherwise the URL is taken on trust,
 // and Note says so.
 func (s *Service) LinkRepo(ctx context.Context, who principal.Principal, name, repoURL string) (Linked, error) {
-	// An empty Filter.Name matches every project, so it must be refused here.
-	if strings.TrimSpace(name) == "" {
-		return Linked{}, errors.New("name is required: the draft project's name, as list_projects shows it")
-	}
-	if len(name) > maxLinkName || len(repoURL) > maxLinkURL {
-		return Linked{}, fmt.Errorf("name or repo_url too long (at most %d and %d characters)", maxLinkName, maxLinkURL)
-	}
-	u, err := url.Parse(repoURL)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.Trim(u.Path, "/") == "" {
-		return Linked{}, fmt.Errorf("repo_url %q must be an https URL of a repository, with no credentials or query, e.g. https://github.com/acme/ledger", repoURL)
+	if err := checkLinkInput(name, repoURL); err != nil {
+		return Linked{}, err
 	}
 	found, err := s.Catalog.ListProjects(ctx, catalog.Filter{Name: name, Limit: 1})
 	if err != nil {
 		return Linked{}, err
 	}
-	if len(found) == 0 {
-		return Linked{}, fmt.Errorf("%w: %q", ErrNoDraft, name)
+	p, err := claimable(name, found)
+	if err != nil {
+		return Linked{}, err
 	}
-	if found[0].State != catalog.StateClient {
-		return Linked{}, fmt.Errorf("%w: %q is already linked to %s", ErrNoDraft, found[0].Name, found[0].RepoURL)
-	}
-	p := found[0]
 	c, err := s.checkRepo(ctx, p, repoURL)
 	if err != nil {
 		s.audit(ctx, who, "project.link_failed", p.ID, map[string]any{"name": p.Name, "repo_url": repoURL, "error": err.Error()})
 		return Linked{}, err
 	}
-	p.RepoURL, p.State, p.DraftExpiresAt = repoURL, "", nil
+	p = linked(p, repoURL)
 	if err := s.Catalog.PutProject(ctx, p); err != nil {
 		if errors.Is(err, catalog.ErrConflict) {
 			// The draft expired while it was checked, and another project took its name.
@@ -522,25 +463,12 @@ func (s *Service) checkRepo(ctx context.Context, p catalog.Project, repoURL stri
 		if err != nil {
 			return repoCheck{}, fmt.Errorf("couldn't read %s from %s through provider %s (check the URL and push the project first, or try again later if the provider is rate limiting): %w", templates.AnswersPath, repoURL, name, err)
 		}
-		var a templates.Answers
-		if err := json.Unmarshal(b, &a); err != nil {
-			return repoCheck{}, fmt.Errorf("%w: %s isn't valid JSON: %w", ErrRepoMismatch, templates.AnswersPath, err)
-		}
-		if a.Template != p.TemplateName || a.Version != p.TemplateVersion || a.Digest != p.TemplateDigest || !sameJSON(a.Inputs, p.Inputs) {
-			return repoCheck{}, fmt.Errorf("%w: it says %s@%s (%s), the draft is %s@%s (%s), or the inputs differ", ErrRepoMismatch,
-				a.Template, a.Version, a.Digest, p.TemplateName, p.TemplateVersion, p.TemplateDigest)
+		if err := compareAnswers(b, p); err != nil {
+			return repoCheck{}, err
 		}
 		return repoCheck{verified: true, note: "checked: " + repoURL + "'s " + templates.AnswersPath + " matches the draft (provider " + name + ")"}, nil
 	}
 	return repoCheck{note: "not checked: no configured provider can read " + repoURL + ", so the URL is recorded as given"}, nil
-}
-
-// sameJSON compares inputs as JSON, since the catalog and the answers file
-// decode numbers and nested values the same way only after a round trip.
-func sameJSON(a, b map[string]any) bool {
-	ja, errA := json.Marshal(a)
-	jb, errB := json.Marshal(b)
-	return errA == nil && errB == nil && bytes.Equal(ja, jb)
 }
 
 // Create re-renders a preview, creates the repository and registers it; a
@@ -557,72 +485,28 @@ func (s *Service) Create(ctx context.Context, who principal.Principal, previewID
 
 	repo, err := provider.CreateRepository(ctx, r.Repo, r.Files, gitprovider.Options{Directory: tok.Directory, Preview: previewID, CreatedBy: who.Subject})
 	if err != nil {
-		details := map[string]any{"error": err.Error(), "template": t.Ref(), "provider": providerName}
-		if repo.URL != "" {
-			details["repo_url"] = repo.URL
-			err = fmt.Errorf("repository %s was created but not finished, and it is not in the catalog; delete it before retrying: %w", repo.URL, err)
-		}
-		s.audit(ctx, who, "project.create_failed", r.Repo.Name, details)
-		return Created{}, err
+		s.audit(ctx, who, "project.create_failed", r.Repo.Name, createFailedDetails(err, repo.URL, t, providerName))
+		return Created{}, createFailed(err, repo.URL)
 	}
 	warnings := repo.Warnings
 	if warnings == nil {
 		warnings = []string{}
 	}
 	if d := repo.Download; d != nil {
-		s.audit(ctx, who, "project.delivery_created", r.Repo.Name, map[string]any{
-			"name": r.Repo.Name, "template": t.Ref(), "digest": t.Digest, "provider": providerName,
-			"archive_digest": d.Digest, "expires_at": d.ExpiresAt.UTC().Format(time.RFC3339),
-		})
+		s.audit(ctx, who, "project.delivery_created", r.Repo.Name, deliveryDetails(r.Repo.Name, t, providerName, d))
 		return Created{Warnings: warnings, Download: d}, nil
 	}
 
-	// By convention templates declare an "owner" input; fall back to the caller.
-	owner, _ := r.Inputs["owner"].(string)
-	if owner == "" {
-		owner = who.Subject
-	}
-	p := catalog.Project{
-		ID:              catalog.NewID(),
-		Name:            r.Repo.Name,
-		Owner:           owner,
-		RepoURL:         repo.URL,
-		TemplateName:    r.Template,
-		TemplateVersion: r.Version,
-		TemplateDigest:  r.Digest,
-		Inputs:          r.Inputs,
-		Source:          catalog.SourceFeanor,
-		CreatedBy:       who.Subject,
-		CreatedAt:       s.now(),
-	}
+	p := newProject(catalog.NewID(), r, repo.URL, who.Subject, s.now())
 	if err := s.Catalog.PutProject(ctx, p); err != nil {
 		s.audit(ctx, who, "project.register_failed", p.Name, map[string]any{"error": err.Error(), "repo_url": repo.URL, "template": t.Ref(), "provider": providerName})
 		return Created{}, fmt.Errorf("repository %s was created but registering it failed: %w", repo.URL, err)
 	}
-	details := map[string]any{"name": p.Name, "repo_url": p.RepoURL, "template": t.Ref(), "digest": t.Digest, "provider": providerName}
-	addOrigin(details, t.Origin)
-	if len(repo.Warnings) > 0 {
-		details["warnings"] = repo.Warnings
-		for _, w := range repo.Warnings {
-			slog.Warn("created with a warning", "project", p.Name, "warning", w)
-		}
+	for _, w := range repo.Warnings {
+		slog.Warn("created with a warning", "project", p.Name, "warning", w)
 	}
-	s.audit(ctx, who, "project.create", p.ID, details)
+	s.audit(ctx, who, "project.create", p.ID, createdDetails(p, t, providerName, repo.Warnings))
 	return Created{Project: p, Warnings: warnings}, nil
-}
-
-// addOrigin records which package served a template, and who signed it:
-// the content digest alone can't be looked up in a registry or tied to a
-// signature.
-func addOrigin(details map[string]any, o templates.Origin) {
-	if o.ManifestDigest == "" {
-		return
-	}
-	details["package_repository"] = o.Repository
-	details["manifest_digest"] = o.ManifestDigest
-	if o.Signer != "" {
-		details["signer"] = o.Signer
-	}
 }
 
 func (s *Service) audit(ctx context.Context, who principal.Principal, action, subject string, details map[string]any) {
