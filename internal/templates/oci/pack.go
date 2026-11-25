@@ -49,6 +49,11 @@ const (
 	maxFiles         = 10_000
 )
 
+// created is the manifest's creation time. Without it, oras stamps the
+// current time, so pushing the same template twice gives two manifest
+// digests; a fixed value keeps a push reproducible, like the layer itself.
+const created = "1970-01-01T00:00:00Z"
+
 // Push packs t and pushes it to target, tagged tag. Callers validate t first
 // (templates.Check), as `feanor templates push` does.
 func Push(ctx context.Context, t *templates.Template, target oras.Target, tag string) (ocispec.Descriptor, error) {
@@ -70,6 +75,7 @@ func Push(ctx context.Context, t *templates.Template, target oras.Target, tag st
 		ManifestAnnotations: map[string]string{
 			ocispec.AnnotationTitle:   t.Manifest.Name,
 			ocispec.AnnotationVersion: t.Manifest.Version,
+			ocispec.AnnotationCreated: created,
 		},
 	})
 	if err != nil {

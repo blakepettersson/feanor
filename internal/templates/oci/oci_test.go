@@ -136,6 +136,31 @@ func TestPushThenLoadKeepsContentDigest(t *testing.T) {
 	}
 }
 
+// Pushing the same template again gives the same manifest digest, so a tag
+// can be checked for "same content" by digest; a change gives a new one.
+func TestPushIsReproducible(t *testing.T) {
+	reg := &registryFake{}
+	first := reg.push(t, repo, templateFS("1.0.0", "# {{ .name }}\n"), "1.0.0")
+	target, _ := reg.open(repo)
+	b, err := content.FetchAll(t.Context(), target, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m ocispec.Manifest
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Annotations[ocispec.AnnotationCreated]; got != created {
+		t.Errorf("created = %q, want the fixed %q", got, created)
+	}
+	if again := reg.push(t, repo, templateFS("1.0.0", "# {{ .name }}\n"), "1.0.0"); again.Digest != first.Digest {
+		t.Errorf("second push = %s, want %s", again.Digest, first.Digest)
+	}
+	if changed := reg.push(t, repo, templateFS("1.0.0", "# {{ .name }}!\n"), "1.0.0"); changed.Digest == first.Digest {
+		t.Error("a changed template pushed with the same digest")
+	}
+}
+
 // The oras CLI packs a directory with oras-go's file store; a package pushed
 // that way must load like one from Push.
 func TestLoadsWhatOrasPushProduces(t *testing.T) {
@@ -677,7 +702,8 @@ func TestRefsToTheSameBuildListOnce(t *testing.T) {
 }
 
 // repack pushes a second manifest for desc's layer with another creation
-// time, as pushing the same files again does, and tags it by its digest.
+// time, as pushing the same files again with the oras CLI does, and tags it
+// by its digest.
 func repack(t *testing.T, reg *registryFake, desc ocispec.Descriptor) ocispec.Descriptor {
 	t.Helper()
 	target, err := reg.open(repo)
