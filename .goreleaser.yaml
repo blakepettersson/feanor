@@ -1,0 +1,43 @@
+# Release builds: .github/workflows/release.yml runs this on a v* tag, and
+# `make release-snapshot` runs it locally without publishing or signing.
+# Without --clean, goreleaser refuses an existing dist/, so a release never
+# picks up files from an earlier build.
+version: 2
+project_name: feanor
+
+builds:
+  - main: ./cmd/feanor
+    binary: feanor
+    # Static and -trimpath, with file times from the commit, so the same tag
+    # gives the same binaries.
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X main.version={{ .Tag }}"]
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    ignore:
+      - goos: windows
+        goarch: arm64
+
+# Plain binaries, no archives: an install is one download and a chmod.
+archives:
+  - formats: [binary]
+    name_template: "{{ .ProjectName }}_{{ .Tag }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: checksums.txt
+
+# Keyless: the release workflow's OIDC identity signs checksums.txt, so an
+# install can check who built what it downloaded (see README, Releases).
+signs:
+  - cmd: cosign
+    artifacts: checksum
+    signature: "${artifact}.sigstore.json"
+    args: ["sign-blob", "--yes", "--bundle=${signature}", "${artifact}"]
+
+release:
+  prerelease: auto # a tag with a suffix (v0.4.0-rc.1) makes a pre-release
+
+changelog:
+  use: github-native

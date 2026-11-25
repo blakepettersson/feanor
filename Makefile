@@ -1,10 +1,11 @@
-.PHONY: dev dev-down tidy test test-e2e vet lint fmt schema secret-rules run run-http build docker
+.PHONY: dev dev-down tidy test test-e2e vet lint fmt schema secret-rules run run-http build release-snapshot docker
 
 VERSION ?= dev
 
 tidy:
 	go mod tidy
 	cd e2e && go mod tidy
+	cd tools && go mod tidy
 
 test:
 	go test ./...
@@ -64,6 +65,16 @@ dev-down:
 
 build:
 	CGO_ENABLED=0 go build -ldflags "-X main.version=$(VERSION)" -o bin/feanor ./cmd/feanor
+
+# goreleaser, at the version tools/go.mod pins. A separate module keeps its
+# large dependency tree out of feanor's go.mod; it never reaches the binary.
+GORELEASER = go tool -modfile=tools/go.mod goreleaser
+
+# The release build (.goreleaser.yaml) without publishing or signing, into
+# dist/: what a v* tag would release. It refuses an existing dist/ (no
+# --clean), so remove that yourself first.
+release-snapshot:
+	$(GORELEASER) release --snapshot --skip=sign
 
 docker:
 	docker build --build-arg VERSION=$(VERSION) -t feanor:$(VERSION) .
