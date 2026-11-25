@@ -66,12 +66,15 @@ func newServeCmd() *cobra.Command {
 		Short: "Run the MCP server",
 		Long: `Run the MCP server over stdio (for a local MCP client) or Streamable HTTP at /mcp.
 
-Templates come from a directory (--templates) or from OCI template packages:
-named by --template-ref, or by Package resources (--watch-packages, in the
-server's own namespace). Registry credentials come from the Docker config, as
-written by "docker login" or "oras login". Packages are either verified against
---trust-policy (Sigstore signatures made with cosign v3) or explicitly served
-unverified with --allow-unsigned.
+Templates come from OCI template packages, named by --template-ref or by
+Package resources (--watch-packages, in the server's own namespace), or, for
+local development, from a directory (--templates): a local, unsigned dev mode,
+allowed only over stdio or on a loopback --addr (or with
+--allow-local-on-network, for a server only you can reach). Registry
+credentials come from the Docker config, as written by "docker login" or
+"oras login". Packages are either verified against --trust-policy (Sigstore
+signatures made with cosign v3) or explicitly served unverified with
+--allow-unsigned.
 
 DATABASE_URL selects the Postgres catalog; unset, the catalog is in memory.
 GITHUB_TOKEN is the token for a github provider, unless its token-env names
@@ -95,8 +98,8 @@ create_project returns a single-use link (under --public-url, served at
 	}
 	f := cmd.Flags()
 	f.StringVar(&o.transport, "transport", "stdio", "stdio or http")
-	f.StringVar(&o.addr, "addr", "127.0.0.1:8080", "listen address for --transport http (use :8080 to listen on all interfaces, e.g. in a container; local providers then need --allow-local-on-network)")
-	f.StringVar(&o.templatesDir, "templates", "./templates", "directory of templates (one per subdirectory)")
+	f.StringVar(&o.addr, "addr", "127.0.0.1:8080", "listen address for --transport http (use :8080 to listen on all interfaces, e.g. in a container; a template directory or local providers then need --allow-local-on-network)")
+	f.StringVar(&o.templatesDir, "templates", "./templates", "directory of templates (one per subdirectory): a local, unsigned dev mode, for stdio or a loopback --addr; a server others reach serves packages")
 	f.StringArrayVar(&o.templateRefs, "template-ref", nil, "OCI template package to serve instead of --templates, e.g. ghcr.io/acme/templates/go-service:1.0 (repeat for more; pin with @sha256:…)")
 	f.BoolVar(&o.watchPackages, "watch-packages", false, "serve the template packages named by Package resources (in-cluster, or via kubeconfig), instead of --templates, and report each one's status")
 	f.StringVar(&o.packagesNS, "packages-namespace", "", "namespace to read Package resources from (default: the pod's own, or the kubeconfig context's)")
@@ -106,7 +109,7 @@ create_project returns a single-use link (under --public-url, served at
 	f.StringSliceVar(&o.allowed, "allow", nil, "template allow-list, comma-separated or repeated (empty allows all)")
 	f.StringArrayVar(&o.providers, "provider", []string{"local"}, "where projects can be created, as [name=]kind[,key=value...]: local, or github (settings org, api, token-env). Repeat for more; the first is the default. E.g. --provider local --provider work=github,org=acme")
 	f.StringVar(&o.outDir, "out", "./out", "default directory for local providers (projects go to <out>/<name>)")
-	f.BoolVar(&o.allowNetLocal, "allow-local-on-network", false, "allow local providers while --transport http listens beyond loopback; they write callers' projects to this machine's disk, so only for a server you alone reach (e.g. a container whose port is published to localhost)")
+	f.BoolVar(&o.allowNetLocal, "allow-local-on-network", false, "allow local providers and a template directory while --transport http listens beyond loopback; local providers write callers' projects to this machine's disk and a template directory is unsigned, so only for a server you alone reach (e.g. a container whose port is published to localhost)")
 	f.StringArrayVar(&o.localRoots, "local-root", nil, "a further directory local providers may create projects under, when a caller names one (repeatable); --out is always allowed")
 	f.StringVar(&o.publicURL, "public-url", "", "the address callers reach this server at, e.g. https://feanor.corp.example; client providers' download links start with it")
 	f.BoolVar(&o.insecurePublic, "insecure-public-url", false, "allow a plain http --public-url (local setups and tests); links then travel unencrypted")
@@ -160,8 +163,22 @@ func (o *serveOptions) validate() error {
 			return fmt.Errorf("--addr %q: want host:port, e.g. 127.0.0.1:8080 or :8080: %w", o.addr, err)
 		}
 	}
-	if o.allowNetLocal && (!hasLocal || o.transport != "http") {
-		return errors.New("--allow-local-on-network applies only to a local provider with --transport http")
+	// A template directory is a local, unsigned dev mode: what a shared
+	// server serves comes from packages, pinned by digest and verifiable.
+	dirTemplates := !packages
+	if o.allowNetLocal && ((!hasLocal && !dirTemplates) || o.transport != "http") {
+		return errors.New("--allow-local-on-network applies only with --transport http to a local provider or a template directory")
+	}
+	if dirTemplates && o.transport == "http" && !o.allowNetLocal && !listensOnLoopback(o.addr) {
+		// With no template flag at all, say the directory is the default, or
+		// the refusal names a flag the caller never passed.
+		dir := "--templates " + o.templatesDir
+		if !o.templatesSet {
+			dir = "the default, " + dir
+		}
+		return fmt.Errorf("--addr %s listens beyond loopback, and a template directory (%s) is a local, unsigned dev mode: "+
+			"serve template packages instead (--template-ref or --watch-packages, with a registry, even a local one), listen on 127.0.0.1, "+
+			"or pass --allow-local-on-network if only you can reach this server", o.addr, dir)
 	}
 	// A local provider writes to this machine's disk, which is wrong for a
 	// shared server: callers' projects would land on the server, and with no

@@ -89,8 +89,8 @@ feanor version
 | Flag | Default | |
 | --- | --- | --- |
 | `--transport` | `stdio` | `stdio` or `http` (Streamable HTTP at `/mcp`) |
-| `--addr` | `127.0.0.1:8080` | listen address for `http`; `:8080` listens on all interfaces (as in the container image), which `local` providers allow only with `--allow-local-on-network` |
-| `--templates` | `./templates` | template directory |
+| `--addr` | `127.0.0.1:8080` | listen address for `http`; `:8080` listens on all interfaces (as in the container image), which a template directory and `local` providers allow only with `--allow-local-on-network` |
+| `--templates` | `./templates` | template directory: a local, unsigned dev mode, allowed over `stdio` or on a loopback `--addr` (or with `--allow-local-on-network`); a server others reach serves packages (`--template-ref`, `--watch-packages`) |
 | `--template-ref` | | OCI template package to serve instead of `--templates` (repeatable), e.g. `ghcr.io/acme/templates/go-service:1.0`; pin with `@sha256:…` |
 | `--watch-packages` | `false` | serve the template packages named by `Package` resources (`deploy/k8s/crd-package.yaml`) in the server's own namespace, instead of `--templates`, and report each one's status; in-cluster or via kubeconfig |
 | `--packages-namespace` | | namespace to read `Package` resources from; default: the pod's own, or the kubeconfig context's |
@@ -105,7 +105,7 @@ feanor version
 | `--delivery-ttl` | `1h` | how long a client provider's download link stays valid |
 | `--draft-ttl` | `720h` | how long a delivered project stays a draft, holding its name, unless claimed with `link_repo`. Only with a client provider |
 | `--max-deliveries` | `1000` | how many download links may exist before they expire (used ones count until they expire), across all callers; over it, `create_project` refuses. Only with a client provider |
-| `--allow-local-on-network` | | allow `local` providers while `--transport http` listens beyond loopback. Refused otherwise: a local provider writes callers' projects to this machine's disk, which is wrong for a shared server. For a server only you reach, e.g. a container whose port is published to localhost |
+| `--allow-local-on-network` | | allow `local` providers and a template directory while `--transport http` listens beyond loopback. Refused otherwise: a local provider writes callers' projects to this machine's disk, and a template directory is unsigned and unpinned, both wrong for a shared server. For a server only you reach, e.g. a container whose port is published to localhost |
 | `--local-root` | | a further directory callers may ask a `local` provider to create projects under (repeatable; needs a `local` provider); nothing outside these and `--out` is written |
 | `--github-org` | | org for `github`; empty uses the token's user |
 | `--github-api` | `https://api.github.com` | set for GitHub Enterprise; must be `https` (`http` only for localhost) |

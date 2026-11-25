@@ -127,7 +127,8 @@ func TestGitHubAPIMustBeHTTPS(t *testing.T) {
 		{"ftp://api.github.com", false},
 		{"api.github.com", false},
 	} {
-		o := serveOptions{transport: "http", addr: ":8080", providers: []string{"github"}, githubAPI: tc.api}
+		o := serveOptions{transport: "http", addr: ":8080", providers: []string{"github"}, githubAPI: tc.api,
+			templateRefs: []string{"registry.test/acme/svc:1"}, allowUnsigned: true, resolveInterval: time.Minute}
 		if err := o.validate(); (err == nil) != tc.ok {
 			t.Errorf("%s: err = %v, want ok=%v", tc.api, err, tc.ok)
 		}
@@ -694,7 +695,10 @@ func TestLocalProviderOnlyOnLoopback(t *testing.T) {
 		{"http", ":8080", []string{"github"}, true, false},
 		{"stdio", ":8080", []string{"local"}, true, false},
 	} {
-		o := serveOptions{transport: tc.transport, addr: tc.addr, providers: tc.providers, allowNetLocal: tc.allow, githubAPI: "https://api.github.com"}
+		// Packages, so only the providers decide (a template directory has
+		// its own rule: TestTemplateDirectoryOnlyOnLoopback).
+		o := serveOptions{transport: tc.transport, addr: tc.addr, providers: tc.providers, allowNetLocal: tc.allow, githubAPI: "https://api.github.com",
+			templateRefs: []string{"registry.test/acme/svc:1"}, allowUnsigned: true, resolveInterval: time.Minute}
 		err := o.validate()
 		if (err == nil) != tc.ok {
 			t.Errorf("%s %s %v allow=%v: err = %v, want ok=%v", tc.transport, tc.addr, tc.providers, tc.allow, err, tc.ok)
@@ -707,6 +711,62 @@ func TestLocalProviderOnlyOnLoopback(t *testing.T) {
 		}
 		if err != nil && (!strings.Contains(err.Error(), "--allow-local-on-network") || !strings.Contains(err.Error(), want)) {
 			t.Errorf("%s %v allow=%v: the error should name the override and say %q: %v", tc.addr, tc.providers, tc.allow, want, err)
+		}
+	}
+}
+
+// A template directory is a local, unsigned dev mode: a server others can
+// reach serves packages.
+func TestTemplateDirectoryOnlyOnLoopback(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "tok")
+	for _, tc := range []struct {
+		transport, addr string
+		packages, allow bool
+		ok              bool
+	}{
+		{"stdio", ":8080", false, false, true},
+		{"http", "127.0.0.1:8080", false, false, true},
+		{"http", "localhost:8080", false, false, true},
+		{"http", ":8080", false, false, false},
+		{"http", "10.0.0.5:8080", false, false, false},
+		{"http", ":8080", false, true, true},   // a container published to localhost
+		{"http", ":8080", true, false, true},   // packages: any address
+		{"stdio", ":8080", false, true, false}, // the flag is only for http
+	} {
+		o := serveOptions{transport: tc.transport, addr: tc.addr, providers: []string{"github"}, allowNetLocal: tc.allow,
+			githubAPI: "https://api.github.com", templatesDir: "./templates", resolveInterval: time.Minute}
+		if tc.packages {
+			o.templateRefs, o.allowUnsigned = []string{"registry.test/acme/svc:1"}, true
+		}
+		err := o.validate()
+		if (err == nil) != tc.ok {
+			t.Errorf("%s %s packages=%v allow=%v: err = %v, want ok=%v", tc.transport, tc.addr, tc.packages, tc.allow, err, tc.ok)
+		}
+		if err != nil && !tc.allow && (!strings.Contains(err.Error(), "local, unsigned dev mode") || !strings.Contains(err.Error(), "--template-ref")) {
+			t.Errorf("%s: the error should say why and point at packages: %v", tc.addr, err)
+		}
+		if err != nil && tc.allow && !strings.Contains(err.Error(), "--allow-local-on-network applies only with --transport http") {
+			t.Errorf("%s %s: err = %v, want the flag refused", tc.transport, tc.addr, err)
+		}
+	}
+}
+
+// With no template flag, the refusal says the directory is the default
+// rather than one the caller chose.
+func TestTemplateDirectoryRefusalNamesDefault(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "tok")
+	for _, set := range []bool{false, true} {
+		o := serveOptions{transport: "http", addr: ":8080", providers: []string{"github"}, githubAPI: "https://api.github.com",
+			templatesDir: "./tpl", templatesSet: set}
+		err := o.validate()
+		if err == nil {
+			t.Fatalf("set=%v: want refused", set)
+		}
+		if got := strings.Contains(err.Error(), "the default, --templates ./tpl"); got == set {
+			t.Errorf("set=%v: names the default = %v: %v", set, got, err)
+		}
+		if !strings.Contains(err.Error(), "--templates ./tpl") {
+			t.Errorf("set=%v: should name the directory: %v", set, err)
 		}
 	}
 }
@@ -724,7 +784,8 @@ func TestAddrMustBeHostPort(t *testing.T) {
 		{"http", ":8080", []string{"github"}, true},
 		{"stdio", "8080", []string{"local"}, true},
 	} {
-		o := serveOptions{transport: tc.transport, addr: tc.addr, providers: tc.providers, githubAPI: "https://api.github.com"}
+		o := serveOptions{transport: tc.transport, addr: tc.addr, providers: tc.providers, githubAPI: "https://api.github.com",
+			templateRefs: []string{"registry.test/acme/svc:1"}, allowUnsigned: true, resolveInterval: time.Minute}
 		err := o.validate()
 		if (err == nil) != tc.ok {
 			t.Errorf("%s %s %v: err = %v, want ok=%v", tc.transport, tc.addr, tc.providers, err, tc.ok)
