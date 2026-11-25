@@ -235,7 +235,7 @@ func formatCompare(v compareReport) string {
 		} else {
 			where += " (path)"
 		}
-		p("  %s  %q (%s)\n", where, l.Value, l.Input)
+		p("  %s  %q (%s)%s\n", where, l.Value, l.Input, leakHint(l))
 	}
 	more(c["leaks"])
 	if c["kept"] > 0 {
@@ -249,6 +249,15 @@ func formatCompare(v compareReport) string {
 		more(c["skipped"])
 	}
 	return b.String()
+}
+
+// leakHint says how to template a leaked spelling other than the value
+// itself: init writes it once --spelling names its form.
+func leakHint(l templatise.Leak) string {
+	if l.Form == "" || l.Form == templatise.FormPlain {
+		return ""
+	}
+	return fmt.Sprintf("  -> --spelling %s, or --keep if it should stay", shellQuote(l.Value+"="+l.Input+":"+string(l.Form)))
 }
 
 func leaks(n int) string {

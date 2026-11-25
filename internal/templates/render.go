@@ -65,7 +65,7 @@ type Answers struct {
 }
 
 // Render resolves inputs and renders the template. funcs is usually
-// sprig.HermeticTxtFuncMap(); it may be nil.
+// Funcs(); it may be nil.
 func Render(t *Template, inputs map[string]any, funcs template.FuncMap) (*Rendered, error) {
 	resolved, err := t.Manifest.ResolveInputs(inputs)
 	if err != nil {

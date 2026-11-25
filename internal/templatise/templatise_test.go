@@ -176,6 +176,10 @@ func TestSelectWalk(t *testing.T) {
 	if _, ok := skipped(src)[".feanor/answers.json"]; !ok {
 		t.Errorf("skipped = %v, want the answers file", src.Skipped)
 	}
+	// Skipped from the files, but read for init's suggestions.
+	if string(src.Answers) != "{}" {
+		t.Errorf("answers = %q", src.Answers)
+	}
 }
 
 func TestCompare(t *testing.T) {
@@ -222,7 +226,7 @@ func TestCompare(t *testing.T) {
 
 func TestVariants(t *testing.T) {
 	for v, want := range map[string][]string{
-		"billing-api": {"billing-api", "billing_api", "BillingApi", "billingApi", "BILLING_API"},
+		"billing-api": {"billing-api", "billing_api", "BillingApi", "billingApi", "BILLING_API", "BillingAPI"},
 		"payments":    {"payments", "Payments", "PAYMENTS"},
 		"8081":        {"8081"},
 	} {
@@ -247,10 +251,10 @@ func TestLeaks(t *testing.T) {
 	got := Leaks(rendered, values, nil)
 	want := []Leak{
 		// Reported at the source path, sample values mapped back.
-		{Path: "billing-api/main.go", Input: "name", Value: "BillingApi", Line: 2},
-		{Path: "billing_api/x.go", Input: "name", Value: "billing_api", Line: 0},
+		{Path: "billing-api/main.go", Input: "name", Value: "BillingApi", Form: FormCamel, Line: 2},
+		{Path: "billing_api/x.go", Input: "name", Value: "billing_api", Form: FormSnake, Line: 0},
 		// Inside a SHA or digest it doesn't count; on its own it does.
-		{Path: ".github/workflows/ci.yml", Input: "port", Value: "8081", Line: 3},
+		{Path: ".github/workflows/ci.yml", Input: "port", Value: "8081", Form: FormPlain, Line: 3},
 	}
 	if !slices.Equal(got.Leaks, want) || got.Kept != 0 {
 		t.Errorf("leaks = %+v (kept %d), want %+v", got.Leaks, got.Kept, want)
@@ -282,7 +286,7 @@ func TestParseKeep(t *testing.T) {
 func TestLeaksHexRun(t *testing.T) {
 	values := []Value{{Input: "owner", Original: "feed", Sample: "zq-owner"}, {Input: "port", Original: "8081", Sample: "8082"}}
 	rendered := []templates.File{{Path: "a.txt", Content: []byte("feedback\nsha256:a8081f\n")}}
-	want := []Leak{{Path: "a.txt", Input: "owner", Value: "feed", Line: 1}}
+	want := []Leak{{Path: "a.txt", Input: "owner", Value: "feed", Form: FormPlain, Line: 1}}
 	if got := Leaks(rendered, values, nil); !slices.Equal(got.Leaks, want) {
 		t.Errorf("leaks = %+v, want %+v", got.Leaks, want)
 	}

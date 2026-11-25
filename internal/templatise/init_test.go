@@ -48,7 +48,8 @@ func TestRewriteRoundTrips(t *testing.T) {
 		{Value: "billing-api", Input: "name", Type: templates.TypeString},
 		{Value: "8081", Input: "port", Type: templates.TypeInt},
 	}
-	sorted, given, err := checkReplacements(append(reps, Replacement{Value: "x", Input: "unused"}))
+	rs, err := checkReplacements(append(reps, Replacement{Value: "x", Input: "unused"}), nil)
+	sorted, given := rs.reps, rs.given
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +290,8 @@ func TestManifest(t *testing.T) {
 		{Value: "Payments Team", Input: "owner", Type: templates.TypeString},
 		{Value: "8081", Input: "port", Type: templates.TypeInt},
 	}}
-	_, given, err := checkReplacements(opts.Replacements)
+	rs, err := checkReplacements(opts.Replacements, nil)
+	given := rs.given
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +312,8 @@ func TestManifest(t *testing.T) {
 
 	// Values that fit get the standard patterns and the team.
 	opts.Replacements[0].Value, opts.Replacements[1].Value = "billing-api", "payments"
-	_, given, _ = checkReplacements(opts.Replacements)
+	rs, _ = checkReplacements(opts.Replacements, nil)
+	given = rs.given
 	b, warnings = manifestFor(opts, given)
 	m, err = templates.ParseManifest(b)
 	if err != nil || m.Inputs[0].Pattern == "" || m.Inputs[1].Pattern == "" || len(m.Repo.Teams) != 1 || len(warnings) != 0 {

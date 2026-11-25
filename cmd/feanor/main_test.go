@@ -264,7 +264,7 @@ func TestTemplatesRenderCompare(t *testing.T) {
 	if err == nil || err.Error() != "the leak check (1 leak) failed" {
 		t.Errorf("error = %v", err)
 	}
-	for _, want := range []string{"not a git repository", "round trip: ok", "with name=zq-name, port=8082", `README.md:3  "BillingApi" (name)`} {
+	for _, want := range []string{"not a git repository", "round trip: ok", "with name=zq-name-id, port=8082", `README.md:3  "BillingApi" (name)`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}
@@ -335,7 +335,7 @@ func TestTemplatesRenderCompare(t *testing.T) {
 		{append(slices.Clone(args), "--sample", "owner=x"), "only inputs given with --set"},
 		{append(slices.Clone(args), "--sample", "docs=false"), "doesn't vary bool"},
 		{append(slices.Clone(args), "--sample", "name=my-billing-api"), "a spelling of the original value"},
-		// The made-up value zq-name contains this one.
+		// The made-up value zq-name-id contains this one.
 		{[]string{"templates", "render", tpl, "--set", "name=zq", "--compare", src}, "pass --sample name=VALUE"},
 		{append(slices.Clone(args), "--keep", "BillingApi"), "want VALUE:PATH"},
 	} {
@@ -395,6 +395,14 @@ func TestTemplatesInit(t *testing.T) {
 		if err != nil || !strings.Contains(out, "round trip: ok") || !strings.Contains(out, ": ok\n") {
 			t.Errorf("%s: %v\n%s", e.Name(), err, out)
 		}
+		// Without a --replace, the project's answers suggest them; with
+		// only name, the report lists the rest.
+		if _, err := run(t, "templates", "init", src, filepath.Join(root, "none"), "--name", "x"); err == nil || !strings.Contains(err.Error(), "its answers suggest --replace ledger=name") || !strings.Contains(err.Error(), "--replace 'Keeps the books=description'") {
+			t.Errorf("%s: no --replace: %v", e.Name(), err)
+		}
+		if out, _ := run(t, "templates", "init", src, filepath.Join(root, "nameonly"), "--name", "x", "--replace", "ledger=name"); !strings.Contains(out, "its answers suggest --replace 'Keeps the books=description'") || strings.Contains(out, "ledger=name") {
+			t.Errorf("%s: suggestions in the report:\n%s", e.Name(), out)
+		}
 		// The template validates like any other.
 		if out, err := run(t, "templates", "validate", tpl); err != nil {
 			t.Errorf("%s: validate: %v\n%s", e.Name(), err, out)
@@ -409,6 +417,14 @@ func TestTemplatesInit(t *testing.T) {
 		}
 		if b, err := os.ReadFile(filepath.Join(tpl, "feanor.yaml")); err != nil || strings.Contains(string(b), "owner") {
 			t.Errorf("%s: rerun kept the old manifest: %v\n%s", e.Name(), err, b)
+		}
+		// Answers that don't parse only lose the suggestions.
+		writeFile(t, filepath.Join(src, ".feanor", "answers.json"), "{")
+		if out, err := run(t, "templates", "init", src, filepath.Join(root, "badanswers"), "--name", "x", "--replace", "ledger=name"); err != nil || strings.Contains(out, "suggest") {
+			t.Errorf("%s: unreadable answers: %v\n%s", e.Name(), err, out)
+		}
+		if _, err := run(t, "templates", "init", src, filepath.Join(root, "badanswers2"), "--name", "x"); err == nil || !strings.Contains(err.Error(), "no suggestions") {
+			t.Errorf("%s: unreadable answers, no --replace: %v", e.Name(), err)
 		}
 	}
 

@@ -18,7 +18,7 @@ import (
 
 func newTemplatesInitCmd() *cobra.Command {
 	var name, title, description string
-	var replaces, samples, keeps, allowFiles []string
+	var replaces, spellings, samples, keeps, allowFiles []string
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "init SRC OUT",
@@ -50,6 +50,13 @@ so "render OUT --compare SRC" repeats the checks without them.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			src, out := args[0], args[1]
 			opts := templatise.InitOptions{Name: name, Title: title, Description: description, AllowFiles: allowFiles}
+			for _, s := range spellings {
+				r, err := templatise.ParseSpelling(s)
+				if err != nil {
+					return err
+				}
+				opts.Spellings = append(opts.Spellings, r)
+			}
 			for _, s := range replaces {
 				r, err := templatise.ParseReplace(s)
 				if err != nil {
@@ -73,6 +80,15 @@ so "render OUT --compare SRC" repeats the checks without them.`,
 			if err != nil {
 				return err
 			}
+			// Suggestions only advise, so answers that don't parse stop init
+			// only when it has nothing else to go on.
+			sugg, suggErr := templatise.Suggest(source.Answers)
+			if len(opts.Replacements) == 0 {
+				if suggErr != nil {
+					return fmt.Errorf("give at least --replace <repo name>=name (no suggestions: %w)", suggErr)
+				}
+				return noReplacements(sugg)
+			}
 			plan, err := templatise.PlanInit(source, opts)
 			if err != nil {
 				return err
@@ -89,6 +105,7 @@ so "render OUT --compare SRC" repeats the checks without them.`,
 			}
 
 			view := newInitReport(out, sidecar, plan, newCompareReport(src, rep))
+			view.Suggested = unusedSuggestions(sugg, opts.Replacements)
 			w := cmd.OutOrStdout()
 			if asJSON {
 				enc := json.NewEncoder(w)
@@ -106,7 +123,8 @@ so "render OUT --compare SRC" repeats the checks without them.`,
 	f.StringVar(&name, "name", "", "the template's name, as developers ask for it (lowercase letters, digits and dashes)")
 	f.StringVar(&title, "title", "", "the template's title in list_templates")
 	f.StringVar(&description, "description", "", "what a project made from it is, for the developer choosing one")
-	f.StringArrayVar(&replaces, "replace", nil, "a value in SRC to turn into an input, as VALUE=INPUT or VALUE=INPUT:int (repeatable; split at the last =)")
+	f.StringArrayVar(&replaces, "replace", nil, "a value in SRC to turn into an input, as VALUE=INPUT or VALUE=INPUT:int (repeatable; split at the last =); its snake_case, CamelCase, camelCase and UPPER_SNAKE spellings are replaced too")
+	f.StringArrayVar(&spellings, "spelling", nil, "another spelling of an input's value, as VALUE=INPUT:FORM, FORM one of plain, snake, camel, lower-camel, upper-snake, go-initialisms (repeatable)")
 	f.StringArrayVar(&samples, "sample", nil, "the value the leak check renders an input with, as key=value (repeatable)")
 	f.StringArrayVar(&keeps, "keep", nil, "a value left in a file on purpose, as VALUE:PATH (a glob on SRC paths; repeatable)")
 	f.StringArrayVar(&allowFiles, "allow-file", nil, "a SRC file to copy despite likely secrets in it, for one meant to be in every project or a false positive (repeatable)")
@@ -205,12 +223,15 @@ type initReport struct {
 	Hits      []templatise.Hit `json:"replacements"`
 	PathsOnly []string         `json:"paths_only"` // values replaced in paths but no file's contents
 	Lockfiles []string         `json:"lockfiles"`
+	// Suggested are --replace flags from SRC's .feanor/answers.json for
+	// inputs no --replace declared; nil when Feanor didn't make SRC.
+	Suggested *templatise.Suggestions `json:"suggested,omitempty"`
 	// AllowedSecrets are likely secrets let through with --allow-file.
 	AllowedSecrets []templatise.Secret `json:"allowed_secrets"`
 	Warnings       []string            `json:"warnings"`
 	Check          compareReport       `json:"check"`
 	Counts         map[string]int      `json:"counts"`
-	totals         map[string]int      // replacements per value, for the text
+	totals         map[string]int      // replacements per spelling, for the text
 	inputs         map[string]string   // value to input, for the text
 	pathsOnly      []templatise.Replacement
 }
@@ -228,7 +249,7 @@ func newInitReport(out, sidecar string, plan templatise.InitPlan, check compareR
 	}
 	for _, h := range plan.Hits {
 		v.totals[h.Value] += h.Count
-		v.inputs[h.Value] = h.Input
+		v.inputs[h.Value] = h.Form.Action(h.Input)
 	}
 	v.Counts = map[string]int{"rewritten": len(v.Rewritten), "replacements": len(v.Hits), "allowed_secrets": len(v.AllowedSecrets)}
 	v.Rewritten, v.Hits, v.AllowedSecrets = capped(v.Rewritten), capped(v.Hits), capped(v.AllowedSecrets)
@@ -247,10 +268,13 @@ func formatInit(v initReport) string {
 	p := func(format string, a ...any) { fmt.Fprintf(&b, format, a...) }
 	p("wrote %s: feanor.yaml, %d rewritten files (.tmpl), %d copied as they are\n", v.Template, v.Counts["rewritten"], v.Copied)
 	for _, val := range slices.Sorted(maps.Keys(v.totals)) {
-		p("  %q -> {{ .%s }}  %d times\n", val, v.inputs[val], v.totals[val])
+		p("  %q -> %s  %d times\n", val, v.inputs[val], v.totals[val])
 	}
 	for _, r := range v.pathsOnly {
 		p("  %q -> {{ .%s }}  in paths only\n", r.Value, r.Input)
+	}
+	if sg := v.Suggested; sg != nil {
+		p("made from %s; its answers suggest%s\n", sg.Template, suggestionText(*sg))
 	}
 	for _, s := range v.AllowedSecrets {
 		where := s.Path
@@ -271,4 +295,59 @@ func formatInit(v initReport) string {
 	p("%s", formatCompare(v.Check))
 	p("next: fill in the TODO descriptions in feanor.yaml, then rerun `feanor templates render %s --compare SRC` after each edit (%s keeps the values)\n", v.Template, v.Sidecar)
 	return b.String()
+}
+
+// noReplacements is init's error without a --replace: the suggestions from
+// SRC's answers when Feanor made it.
+func noReplacements(s templatise.Suggestions) error {
+	if s.Template == "" {
+		return errors.New("give at least --replace <repo name>=name: each --replace turns a value in SRC into an input")
+	}
+	return fmt.Errorf("give at least --replace <repo name>=name. SRC was made from %s, and its answers suggest%s", s.Template, suggestionText(s))
+}
+
+// unusedSuggestions are the suggestions for inputs no --replace declared,
+// or nil when there are none to make.
+func unusedSuggestions(s templatise.Suggestions, reps []templatise.Replacement) *templatise.Suggestions {
+	if s.Template == "" {
+		return nil
+	}
+	declared := func(flag string) bool {
+		r, err := templatise.ParseReplace(flag)
+		return err == nil && slices.ContainsFunc(reps, func(d templatise.Replacement) bool { return d.Input == r.Input })
+	}
+	s.Replace = slices.DeleteFunc(slices.Clone(s.Replace), declared)
+	s.ByHand = slices.DeleteFunc(slices.Clone(s.ByHand), func(in string) bool {
+		return slices.ContainsFunc(reps, func(d templatise.Replacement) bool { return d.Input == in })
+	})
+	if len(s.Replace) == 0 && len(s.ByHand) == 0 {
+		return nil
+	}
+	return &s
+}
+
+// suggestionText lists suggestions as flags to paste, quoted for a shell.
+func suggestionText(s templatise.Suggestions) string {
+	var b strings.Builder
+	for _, r := range s.Replace {
+		b.WriteString(" --replace " + shellQuote(r))
+	}
+	switch {
+	case len(s.ByHand) == 0:
+	case len(s.Replace) == 0:
+		fmt.Fprintf(&b, " adding %s to feanor.yaml by hand", strings.Join(s.ByHand, ", "))
+	default:
+		fmt.Fprintf(&b, " (add %s to feanor.yaml by hand)", strings.Join(s.ByHand, ", "))
+	}
+	return b.String()
+}
+
+// shellQuote quotes s for a POSIX shell when it needs it.
+func shellQuote(s string) string {
+	if s != "" && strings.IndexFunc(s, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && !strings.ContainsRune("-_./:=@+,", r)
+	}) < 0 {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

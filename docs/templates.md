@@ -170,6 +170,8 @@ conditions:
 
 Templates use Go's [`text/template`](https://pkg.go.dev/text/template) with the [Sprig](https://masterminds.github.io/sprig/) function library, limited to its deterministic ("hermetic") functions: nothing that reads the clock, the environment or the network, or generates random values or keys. The same inputs always give the same output, which is what lets Feanor check at create time that the template hasn't changed since the developer saw the preview.
 
+Feanor adds one function of its own: `goinitialisms` spells a value as an exported Go name, with initialisms in capitals (`{{ goinitialisms .name }}` gives `BillingAPI` for `billing-api`, `UserID` for `user_id`). A template that uses it needs a Feanor server that has it, so upgrade every server before publishing one.
+
 Available data:
 
 | | |
@@ -250,7 +252,20 @@ Anything in the project is copied into every project made from the template, so 
 
 `init` then runs the round trip and the leak check below on the result, and exits non-zero if either fails. It writes the template either way, so you can look at it, change the flags and run `init` again: a rerun replaces the directory, so make hand edits (descriptions, patterns, conditions) after the last one. `init` won't overwrite a directory it didn't make. Beside the template, `billing-service.init.json` records the values and any `--sample` and `--keep`, so after each hand edit `feanor templates render my-templates/billing-service --compare ~/src/billing-api` repeats the checks with no `--set`.
 
-Case variants (`billing_api`, `BillingApi`) aren't replaced yet: the leak check reports them, and you can add another input or `--keep` them for now.
+Each string value is replaced in its other spellings too, written with the matching template function, so a project spells the new name the way the source spelt the old one:
+
+| Form | `billing-api` becomes | Written as | Automatic |
+| --- | --- | --- | --- |
+| `plain` | `billing-api` | `{{ .name }}` | yes |
+| `snake` | `billing_api` | `{{ snakecase .name }}` | yes, unless the value is one word |
+| `camel` | `BillingApi` | `{{ camelcase .name }}` | yes, unless the value is one word |
+| `lower-camel` | `billingApi` | `{{ untitle (camelcase .name) }}` | yes, unless the value is one word |
+| `upper-snake` | `BILLING_API` | `{{ upper (snakecase .name) }}` | yes, unless the value is one word |
+| `go-initialisms` | `BillingAPI` | `{{ goinitialisms .name }}` | no |
+
+For a one-word value such as `payments`, the other spellings differ only in case (`Payments`, `PAYMENTS`, or `payments` when the value is `Payments`), which is as often prose or an unrelated constant, so they aren't replaced on their own; `go-initialisms` (Go's `BillingAPI`, `UserID`) never is. The leak check reports any that are left, with the flag that templates it: `--spelling BillingAPI=name:go-initialisms` adds a spelling of an input a `--replace` declared, in a named form, and `init` refuses one the form doesn't make from the value. Use `--keep` instead for a spelling that should stay. Two inputs can't share a spelling you named, with `--replace` or `--spelling`; an automatic spelling that another input also has is left as it is, and `init` warns which.
+
+When Feanor made the project (it has `.feanor/answers.json`), `init` suggests `--replace` flags from the inputs it was made with: run it without `--replace` to see them, or look for them in the report. Bool inputs and empty values can't be replaced; add those to `feanor.yaml` by hand.
 
 ### Checking a template against the project it came from
 
@@ -264,7 +279,7 @@ feanor templates render my-templates/billing-service \
 It runs two checks and exits non-zero if either fails:
 
 - **Round trip:** rendering with those values must reproduce the project exactly: the same files, contents and executable bits (`.feanor/answers.json` aside). In a git repository that means its tracked files; otherwise, or when nothing in it is tracked yet, every file except `.git`, `node_modules`, `dist`, `.venv`, `__pycache__` and `.DS_Store`. Symlinks, submodules and tracked files deleted from the working tree are skipped and listed. For each changed file it shows the first line that differs.
-- **Leak check:** rendering with other values must leave none of the project's values behind, in any spelling: as given, `snake_case`, `CamelCase`, `camelCase` or `UPPER_SNAKE`. A leak is a spot you forgot to turn into `{{ .input }}`. Each string input gets a made-up value such as `zq-name`, and each int input its value plus one; pass `--sample name=other-svc` when a pattern rejects the made-up one. Bool and enum inputs keep their values. Digits inside a longer hex run (a SHA-pinned action, an image digest) don't count.
+- **Leak check:** rendering with other values must leave none of the project's values behind, in any spelling: as given, `snake_case`, `CamelCase`, `camelCase`, `UPPER_SNAKE` or Go's `BillingAPI`. A leak is a spot you forgot to turn into `{{ .input }}`. Each string input gets a made-up value such as `zq-name-id`, and each int input its value plus one; pass `--sample name=other-svc` when a pattern rejects the made-up one. Bool and enum inputs keep their values. Digits inside a longer hex run (a SHA-pinned action, an image digest) don't count.
 
 When a value really belongs in a file, such as `payments` in a log message about payments, acknowledge it with `--keep payments:internal/log/*.go`. That's the value as spelled, a colon, then a glob on the project's paths; it splits at the last colon, so the value may contain colons. `--json` prints the report for an agent; each list stops at 20 entries, and `counts` gives the totals.
 

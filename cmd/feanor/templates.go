@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/Masterminds/sprig/v3"
 	"github.com/spf13/cobra"
 	"golang.org/x/mod/semver"
 
@@ -119,7 +118,7 @@ Exits non-zero if any template fails, so it can run in CI.`,
 					seen[key] = dir
 				}
 				if err == nil {
-					err = templates.Check(t, sprig.HermeticTxtFuncMap())
+					err = templates.Check(t, templates.Funcs())
 				}
 				if err != nil {
 					failed++
@@ -190,7 +189,7 @@ It exits non-zero when either check fails.`,
 			if compare != "" {
 				return runCompare(cmd, compareArgs{t: t, dir: args[0], inputs: inputs, src: compare, samples: samples, keeps: keeps, json: asJSON})
 			}
-			r, err := templates.Render(t, inputs, sprig.HermeticTxtFuncMap())
+			r, err := templates.Render(t, inputs, templates.Funcs())
 			if err != nil {
 				return err
 			}
@@ -268,7 +267,7 @@ The package is not signed; sign it with cosign separately.`,
 			if err != nil {
 				return err
 			}
-			if err := templates.Check(t, sprig.HermeticTxtFuncMap()); err != nil {
+			if err := templates.Check(t, templates.Funcs()); err != nil {
 				return fmt.Errorf("%s does not validate:\n%w", args[0], err)
 			}
 			open, err := oci.Remote()

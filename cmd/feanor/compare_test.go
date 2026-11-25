@@ -56,3 +56,35 @@ func TestWithSidecar(t *testing.T) {
 		t.Error("withSidecar changed the sidecar")
 	}
 }
+
+func TestLeakHint(t *testing.T) {
+	if h := leakHint(templatise.Leak{Value: "BillingAPI", Input: "name", Form: templatise.FormGo}); h != "  -> --spelling BillingAPI=name:go-initialisms, or --keep if it should stay" {
+		t.Errorf("hint = %q", h)
+	}
+	if h := leakHint(templatise.Leak{Value: "BILLING API", Input: "name", Form: templatise.FormUpperSnake}); h != "  -> --spelling 'BILLING API=name:upper-snake', or --keep if it should stay" {
+		t.Errorf("hint with a space = %q", h)
+	}
+	if h := leakHint(templatise.Leak{Value: "billing-api", Input: "name", Form: templatise.FormPlain}); h != "" {
+		t.Errorf("the value itself: %q", h)
+	}
+	for in, want := range map[string]string{"ledger=name": "ledger=name", "Keeps the books=description": "'Keeps the books=description'", "it's=x": `'it'\''s=x'`} {
+		if got := shellQuote(in); got != want {
+			t.Errorf("shellQuote(%q) = %s, want %s", in, got, want)
+		}
+	}
+}
+
+func TestSuggestionText(t *testing.T) {
+	for _, tc := range []struct {
+		s    templatise.Suggestions
+		want string
+	}{
+		{templatise.Suggestions{Replace: []string{"ledger=name"}, ByHand: []string{"with_docker"}}, " --replace ledger=name (add with_docker to feanor.yaml by hand)"},
+		{templatise.Suggestions{Replace: []string{}, ByHand: []string{"with_docker", "ratio"}}, " adding with_docker, ratio to feanor.yaml by hand"},
+		{templatise.Suggestions{Replace: []string{"ledger=name"}, ByHand: []string{}}, " --replace ledger=name"},
+	} {
+		if got := suggestionText(tc.s); got != tc.want {
+			t.Errorf("suggestionText(%+v) = %q, want %q", tc.s, got, tc.want)
+		}
+	}
+}

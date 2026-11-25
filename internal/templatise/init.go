@@ -18,11 +18,14 @@ import (
 	"github.com/blakepettersson/feanor/internal/templates"
 )
 
-// Replacement turns every literal occurrence of Value into the input Input.
+// Replacement turns every literal occurrence of Value into the input
+// Input, written in Form (plain unless it is one of the value's other
+// spellings).
 type Replacement struct {
 	Value string
 	Input string
 	Type  templates.InputType
+	Form  Form
 }
 
 // ParseReplace reads VALUE=INPUT[:type]. It splits at the last "=", so a
@@ -53,10 +56,29 @@ func ParseReplace(s string) (Replacement, error) {
 	return r, nil
 }
 
+// ParseSpelling reads VALUE=INPUT:FORM: another spelling of an input that a
+// --replace declares, written by a form (see Forms). It splits at the last
+// "=", like --replace.
+func ParseSpelling(s string) (Replacement, error) {
+	i := strings.LastIndexByte(s, '=')
+	in, form, ok := strings.Cut(s[i+1:], ":")
+	if i <= 0 || !ok || in == "" {
+		return Replacement{}, fmt.Errorf("--spelling %q: want VALUE=INPUT:FORM, e.g. BillingAPI=name:go-initialisms", s)
+	}
+	f, err := ParseForm(form)
+	if err != nil {
+		return Replacement{}, fmt.Errorf("--spelling %q: %w", s, err)
+	}
+	return Replacement{Value: s[:i], Input: in, Type: templates.TypeString, Form: f}, nil
+}
+
 // InitOptions are what the author says about the template to make.
 type InitOptions struct {
 	Name, Title, Description string
-	Replacements             []Replacement
+	// Replacements declare the inputs, one value each.
+	Replacements []Replacement
+	// Spellings are more spellings of those inputs (--spelling).
+	Spellings []Replacement
 	// AllowFiles are source paths let through despite likely secrets.
 	AllowFiles []string
 }
@@ -69,11 +91,12 @@ type OutFile struct {
 	Executable bool
 }
 
-// Hit counts the occurrences of one value in one source file.
+// Hit counts the occurrences of one spelling of a value in one source file.
 type Hit struct {
 	Path  string `json:"path"`
 	Value string `json:"value"`
 	Input string `json:"input"`
+	Form  Form   `json:"form"`
 	Count int    `json:"count"`
 }
 
@@ -126,9 +149,15 @@ const (
 // becomes its input, in file contents and paths, and feanor.yaml declares
 // the inputs. It is pure; the shell writes the plan and checks it.
 func PlanInit(src *Source, opts InitOptions) (InitPlan, error) {
-	reps, given, err := checkReplacements(opts.Replacements)
+	rs, err := checkReplacements(opts.Replacements, opts.Spellings)
 	if err != nil {
 		return InitPlan{}, err
+	}
+	reps, given := rs.reps, rs.given
+	warnings := rs.warnings
+	inputOf := map[string]string{} // spelling to input
+	for _, r := range reps {
+		inputOf[r.Value] = r.Input
 	}
 	found, err := FindSecrets(src)
 	if err != nil {
@@ -139,8 +168,9 @@ func PlanInit(src *Source, opts InitOptions) (InitPlan, error) {
 		return InitPlan{}, err
 	}
 	p := InitPlan{Given: given, AllowedSecrets: allowed}
-	total := map[string]int{}
-	inPath := map[string]bool{}
+	// Counts are by input, over all its spellings, and by spelling.
+	total, bySpelling := map[string]int{}, map[string]int{}
+	inPath, spellingInPath := map[string]bool{}, map[string]bool{}
 	for _, srcPath := range slices.Sorted(maps.Keys(src.Files)) {
 		f := src.Files[srcPath]
 		outPath := templatePath(srcPath, reps)
@@ -148,7 +178,7 @@ func PlanInit(src *Source, opts InitOptions) (InitPlan, error) {
 		// to warn. Path matches stay out of total: a directory's name would
 		// count once per file under it, and Hits (the report) are content.
 		for v := range count([]byte(srcPath), reps) {
-			inPath[v] = true
+			inPath[inputOf[v]], spellingInPath[v] = true, true
 		}
 		switch {
 		case isLockfile(srcPath):
@@ -172,56 +202,155 @@ func PlanInit(src *Source, opts InitOptions) (InitPlan, error) {
 		p.Rewritten = append(p.Rewritten, srcPath)
 		for _, r := range reps {
 			if n := hits[r.Value]; n > 0 {
-				p.Hits = append(p.Hits, Hit{Path: srcPath, Value: r.Value, Input: r.Input, Count: n})
-				total[r.Value] += n
+				p.Hits = append(p.Hits, Hit{Path: srcPath, Value: r.Value, Input: r.Input, Form: r.Form, Count: n})
+				total[r.Input] += n
+				bySpelling[r.Value] += n
 			}
 		}
 	}
 	for _, r := range opts.Replacements {
-		if total[r.Value] == 0 && inPath[r.Value] {
+		if total[r.Input] == 0 && inPath[r.Input] {
 			p.PathsOnly = append(p.PathsOnly, r)
 		}
 		switch {
-		case total[r.Value] == 0 && !inPath[r.Value]:
-			p.Warnings = append(p.Warnings, fmt.Sprintf("%q (%s) appears in no rewritten file or path", r.Value, r.Input))
+		case total[r.Input] == 0 && !inPath[r.Input]:
+			p.Warnings = append(p.Warnings, fmt.Sprintf("%q (%s) appears in no rewritten file or path, in any spelling", r.Value, r.Input))
 		case len(r.Value) < shortValue:
 			p.Warnings = append(p.Warnings, fmt.Sprintf("%q (%s) is short, so it may have replaced more than meant; check the counts", r.Value, r.Input))
-		case total[r.Value] > frequentValue:
-			p.Warnings = append(p.Warnings, fmt.Sprintf("%q (%s) was replaced %d times; check it didn't replace more than meant", r.Value, r.Input, total[r.Value]))
+		case total[r.Input] > frequentValue:
+			p.Warnings = append(p.Warnings, fmt.Sprintf("%q (%s) was replaced %d times, in all its spellings; check it didn't replace more than meant", r.Value, r.Input, total[r.Input]))
 		}
 	}
-	manifest, warnings := manifestFor(opts, given)
+	for _, sp := range opts.Spellings {
+		if bySpelling[sp.Value] == 0 && !spellingInPath[sp.Value] {
+			p.Warnings = append(p.Warnings, fmt.Sprintf("--spelling %s=%s:%s appears in no rewritten file or path", sp.Value, sp.Input, sp.Form))
+		}
+	}
 	p.Warnings = append(p.Warnings, warnings...)
+	manifest, mw := manifestFor(opts, given)
+	p.Warnings = append(p.Warnings, mw...)
 	p.Files = append([]OutFile{{Path: "feanor.yaml", Content: manifest}}, p.Files...)
 	return p, nil
 }
 
-// checkReplacements validates the replacements and returns them longest
-// value first, so a value that contains another wins where both match,
-// plus the source's values by input.
-func checkReplacements(reps []Replacement) ([]Replacement, map[string]any, error) {
-	given := map[string]any{}
+// replacing is what checkReplacements made of the flags.
+type replacing struct {
+	// reps are every spelling to replace, longest first, so a spelling that
+	// contains another wins where both match.
+	reps []Replacement
+	// given are the source's values by input, as --set gives them.
+	given map[string]any
+	// warnings are automatic spellings left out because another input
+	// has them too.
+	warnings []string
+}
+
+// checkReplacements validates the replacements and spellings, and adds
+// each string value's automatic spellings (autoForms). A spelling is used
+// only if its form makes it from the value, so the round trip stays exact.
+// No spelling may stand for two inputs: two the author gave are refused,
+// and an automatic one that clashes with another input's is left out, with
+// a warning, since the author never asked for it.
+func checkReplacements(reps, spellings []Replacement) (replacing, error) {
+	r := replacing{given: map[string]any{}}
+	values := map[string]Replacement{} // input to its --replace
 	seen := map[string]bool{}
-	for _, r := range reps {
-		if r.Value == "" {
-			return nil, nil, fmt.Errorf("--replace for %s: the value is empty", r.Input)
+	for _, rp := range reps {
+		if rp.Value == "" {
+			return replacing{}, fmt.Errorf("--replace for %s: the value is empty", rp.Input)
 		}
-		if seen[r.Value] {
-			return nil, nil, fmt.Errorf("--replace %s: given twice", r.Value)
+		if seen[rp.Value] {
+			return replacing{}, fmt.Errorf("--replace %s: given twice", rp.Value)
 		}
-		seen[r.Value] = true
-		if _, dup := given[r.Input]; dup {
-			return nil, nil, fmt.Errorf("--replace ...=%s: input %s is declared twice; each input takes one value", r.Input, r.Input)
+		seen[rp.Value] = true
+		if _, dup := values[rp.Input]; dup {
+			return replacing{}, fmt.Errorf("--replace ...=%s: input %s is declared twice; each input takes one value (more spellings of it take --spelling)", rp.Input, rp.Input)
 		}
+		values[rp.Input] = rp
 		// As --set gives them: rendering converts each to its input's type.
-		given[r.Input] = r.Value
+		r.given[rp.Input] = rp.Value
 	}
-	if _, ok := given["name"]; !ok {
-		return nil, nil, fmt.Errorf("one --replace must be for the input name (--replace <repo name>=name): it becomes the repository's name")
+	if _, ok := r.given["name"]; !ok {
+		return replacing{}, fmt.Errorf("one --replace must be for the input name (--replace <repo name>=name): it becomes the repository's name")
 	}
-	sorted := slices.Clone(reps)
-	slices.SortStableFunc(sorted, func(a, b Replacement) int { return len(b.Value) - len(a.Value) })
-	return sorted, given, nil
+
+	bySpelling := map[string]Replacement{}
+	// add records a spelling; clash is the input already holding it, if
+	// another one does.
+	add := func(rp Replacement) (clash Replacement, ok bool) {
+		if prev, seen := bySpelling[rp.Value]; seen {
+			return prev, prev.Input == rp.Input // the same input: already there
+		}
+		bySpelling[rp.Value] = rp
+		r.reps = append(r.reps, rp)
+		return Replacement{}, true
+	}
+	given := func(rp Replacement, flag string) error {
+		if prev, ok := add(rp); !ok {
+			return fmt.Errorf("%s: %q is also a spelling of %s (%s); give one of them a different value", flag, rp.Value, prev.Input, prev.Form)
+		}
+		return nil
+	}
+	// What the author named comes first, so it wins over what init adds.
+	for _, rp := range reps {
+		if err := given(Replacement{Value: rp.Value, Input: rp.Input, Type: rp.Type, Form: FormPlain}, "--replace "+rp.Value+"="+rp.Input); err != nil {
+			return replacing{}, err
+		}
+	}
+	for _, sp := range spellings {
+		orig, ok := values[sp.Input]
+		switch {
+		case !ok:
+			return replacing{}, fmt.Errorf("--spelling %s=%s:%s: no --replace declares %s", sp.Value, sp.Input, sp.Form, sp.Input)
+		case orig.Type == templates.TypeInt:
+			return replacing{}, fmt.Errorf("--spelling %s=%s:%s: %s is an int, which has one spelling", sp.Value, sp.Input, sp.Form, sp.Input)
+		case sp.Form.Apply(orig.Value) != sp.Value:
+			return replacing{}, fmt.Errorf("--spelling %s=%s:%s: %s spells %q as %q, not %q", sp.Value, sp.Input, sp.Form, sp.Form, orig.Value, sp.Form.Apply(orig.Value), sp.Value)
+		}
+		if err := given(sp, "--spelling "+sp.Value+"="+sp.Input+":"+string(sp.Form)); err != nil {
+			return replacing{}, err
+		}
+	}
+	// Clashes are said once per pair of inputs, with every spelling left out.
+	type pair struct{ input, other string }
+	var pairs []pair
+	clashes := map[pair][]string{}
+	for _, rp := range reps {
+		if rp.Type == templates.TypeInt {
+			continue
+		}
+		for _, f := range autoForms(rp.Value) {
+			text := f.Apply(rp.Value)
+			if text == "" {
+				continue
+			}
+			prev, ok := add(Replacement{Value: text, Input: rp.Input, Type: rp.Type, Form: f})
+			if ok {
+				continue
+			}
+			k := pair{rp.Input, prev.Input}
+			if _, seen := clashes[k]; !seen {
+				pairs = append(pairs, k)
+			}
+			if !slices.Contains(clashes[k], text) {
+				clashes[k] = append(clashes[k], text)
+			}
+		}
+	}
+	for _, k := range pairs {
+		r.warnings = append(r.warnings, fmt.Sprintf("spellings of %s left as they are, being spellings of %s too: %s", k.input, k.other, quoteAll(clashes[k])))
+	}
+	slices.SortStableFunc(r.reps, func(a, b Replacement) int { return len(b.Value) - len(a.Value) })
+	return r, nil
+}
+
+// quoteAll lists strings, quoted and comma-separated.
+func quoteAll(xs []string) string {
+	q := make([]string, len(xs))
+	for i, x := range xs {
+		q[i] = strconv.Quote(x)
+	}
+	return strings.Join(q, ", ")
 }
 
 // verbatimPath keeps a copied file that ends in .tmpl from being rendered:
@@ -239,7 +368,7 @@ func verbatimPath(p string) string {
 func binary(b []byte) bool { return bytes.IndexByte(b, 0) >= 0 || !utf8.Valid(b) }
 
 // action is how a template writes an input's value.
-func action(r Replacement) string { return "{{ ." + r.Input + " }}" }
+func action(r Replacement) string { return r.Form.Action(r.Input) }
 
 // Escapes for braces that must reach the output as text. A lone "{" needs
 // one only right before an action: "${" plus "{{ .name }}" would open the

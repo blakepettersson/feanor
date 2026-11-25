@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+
+	"github.com/blakepettersson/feanor/internal/templates"
 )
 
 // This file is the package's shell: the only code that runs git or touches
@@ -47,6 +49,14 @@ func Select(ctx context.Context, dir string) (*Source, error) {
 		return nil, fmt.Errorf("%s %w", dir, err)
 	}
 	src.Skipped = p.skipped
+	// Answers only feed suggestions; one too big to be Feanor's is ignored.
+	if slices.ContainsFunc(entries, func(e entry) bool {
+		return e.path == templates.AnswersPath && e.stat.regular && e.stat.size <= maxAnswersBytes
+	}) {
+		if src.Answers, err = root.ReadFile(templates.AnswersPath); err != nil {
+			return nil, err
+		}
+	}
 	for _, e := range p.read {
 		b, err := root.ReadFile(e.path)
 		if err != nil {

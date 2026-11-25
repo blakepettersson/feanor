@@ -894,3 +894,35 @@ func TestIsTeamSlug(t *testing.T) {
 		}
 	}
 }
+
+func TestGoInitialisms(t *testing.T) {
+	for in, want := range map[string]string{
+		"billing-api": "BillingAPI", "user_id": "UserID", "http-server": "HTTPServer", "payments": "Payments",
+		"json api v2": "JSONAPIV2", "Billing-Api": "BillingAPI", "": "", "a": "A", "utf8-reader": "UTF8Reader",
+	} {
+		if got := GoInitialisms(in); got != want {
+			t.Errorf("GoInitialisms(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Funcs is what every template may call: Sprig's hermetic set plus
+// goinitialisms, and never anything that reads the clock, randomness or
+// the environment.
+func TestFuncs(t *testing.T) {
+	fm := Funcs()
+	for _, name := range []string{"snakecase", "camelcase", "goinitialisms"} {
+		if fm[name] == nil {
+			t.Errorf("%s missing", name)
+		}
+	}
+	for _, name := range []string{"now", "date", "randAlpha", "env", "expandenv", "uuidv4"} {
+		if fm[name] != nil {
+			t.Errorf("%s is not hermetic", name)
+		}
+	}
+	fm["goinitialisms"] = nil
+	if Funcs()["goinitialisms"] == nil {
+		t.Error("Funcs shares its map between calls")
+	}
+}

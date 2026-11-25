@@ -27,6 +27,11 @@ const (
 	maxTotalBytes = bundle.MaxBytes
 )
 
+// maxAnswersBytes bounds the .feanor/answers.json read for suggestions: it
+// is outside the package limits, being skipped from Files, and Feanor's own
+// is a few hundred bytes of inputs.
+const maxAnswersBytes = 1 << 20
+
 // excluded are skipped wherever they appear when the source isn't a git
 // repository: version control, dependencies and build output that a
 // repository wouldn't track either.
@@ -62,6 +67,9 @@ type Source struct {
 	Git     bool
 	Files   map[string]File
 	Skipped []Skip
+	// Answers is the source's .feanor/answers.json, when Feanor made it:
+	// skipped from Files, but read for init's suggestions.
+	Answers []byte
 }
 
 // entry is a path the shell found, with what it learnt about it before

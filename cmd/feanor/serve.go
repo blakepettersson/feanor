@@ -16,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Masterminds/sprig/v3"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 
@@ -323,7 +322,7 @@ func (o *serveOptions) run(ctx context.Context) (err error) {
 		DefaultProvider: defaultProvider,
 		// Hermetic: no time, randomness or env lookups, so renders are
 		// reproducible and templates cannot read the server's environment.
-		Funcs:    sprig.HermeticTxtFuncMap(),
+		Funcs:    templates.Funcs(),
 		Allowed:  o.allowed,
 		DraftTTL: o.draftTTL,
 	}
