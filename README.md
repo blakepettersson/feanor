@@ -126,7 +126,27 @@ The e2e tests live in `e2e/`, a separate Go module, so testcontainers stays out 
 
 ### Releases
 
-Pushing a version tag on `main` (`git tag v0.4.0 && git push origin v0.4.0`) runs `.github/workflows/release.yml`: `make test`, then [goreleaser](https://goreleaser.com) (`.goreleaser.yaml`), which builds the binaries, writes `checksums.txt`, signs it keyless with [cosign](https://docs.sigstore.dev/), and publishes a GitHub release with all three. A tag with a suffix (`v0.4.0-rc.1`) makes a pre-release. To install one and check it:
+Pushing a version tag on `main` (`git tag v0.4.0 && git push origin v0.4.0`) runs `.github/workflows/release.yml`:
+
+1. `make test`.
+2. The bundled templates are pushed to `ghcr.io/blakepettersson/feanor-templates/<name>`, each under its own `version`, and signed keyless with [cosign](https://docs.sigstore.dev/) by the release workflow, unless that workflow signed the same digest before. A template whose files changed without a version bump is refused, which stops the release before the GitHub release is made (templates pushed earlier in that run stay pushed and signed; a later tag pushes them again unchanged).
+3. [goreleaser](https://goreleaser.com) (`.goreleaser.yaml`) builds the binaries, writes `checksums.txt` and signs it the same way, and publishes a GitHub release with them and `packages.yaml`: the templates' `Package` resources, pinned to the digests just signed, with its own signature bundle.
+
+A tag with a suffix (`v0.4.0-rc.1`) makes a pre-release; the template versions it publishes are released like any other, so a later fix needs another version bump. GHCR makes a new package private: after a template's first release, make it public once in its package settings, so servers can pull it without credentials. Protect `v*` tags with a repository ruleset too: the trust policy `deploy/k8s` ships accepts whatever `release.yml` signs on any `v*` tag, so whoever can push one can sign packages servers trust.
+
+To install the bundled templates in a cluster, verified against the trust policy `deploy/k8s` ships (only this repository's release workflow may sign them), from a checkout of the same tag (its `deploy/k8s` holds the trust policy and CRD that release expects), edit `deploy/k8s/feanor.yaml` first (image, `DATABASE_URL`, `--github-org`), and apply `packages.yaml` in the same namespace, since the server reads Packages only from its own. Verifying needs egress to the public Sigstore TUF repository:
+
+```sh
+v=v0.4.0; base=https://github.com/blakepettersson/feanor/releases/download/$v
+curl -fsSL -O "$base/packages.yaml" -O "$base/packages.yaml.sigstore.json"
+cosign verify-blob packages.yaml --bundle packages.yaml.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/blakepettersson/feanor/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+kubectl apply -f deploy/k8s/crd-package.yaml -f deploy/k8s/feanor.yaml
+kubectl apply -f packages.yaml
+```
+
+To install the binary and check it:
 
 ```sh
 v=v0.4.0; os=darwin; arch=arm64   # or linux, and amd64

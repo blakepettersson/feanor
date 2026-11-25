@@ -1,6 +1,7 @@
 /bin/
 /out/
 /dist/
+/build/
 *.test
 .env
 .idea
