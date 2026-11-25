@@ -229,6 +229,22 @@ feanor templates render DIR --set name=demo --set owner=platform [--set key=valu
 
 It shows the repo settings and file list. With `--out`, it also writes the project to `./out/demo` so you can open it, build it and run its tests. Nothing is registered in a catalog.
 
+### Checking a template against the project it came from
+
+When you make a template from an existing project, `--compare` checks your work. Pass the values the project itself uses:
+
+```sh
+feanor templates render my-templates/billing-service \
+  --set name=billing-api --set owner=payments --set port=8081 --compare ~/src/billing-api
+```
+
+It runs two checks and exits non-zero if either fails:
+
+- **Round trip:** rendering with those values must reproduce the project exactly: the same files, contents and executable bits (`.feanor/answers.json` aside). In a git repository that means its tracked files; otherwise, or when nothing in it is tracked yet, every file except `.git`, `node_modules`, `dist`, `.venv`, `__pycache__` and `.DS_Store`. Symlinks, submodules and tracked files deleted from the working tree are skipped and listed. For each changed file it shows the first line that differs.
+- **Leak check:** rendering with other values must leave none of the project's values behind, in any spelling: as given, `snake_case`, `CamelCase`, `camelCase` or `UPPER_SNAKE`. A leak is a spot you forgot to turn into `{{ .input }}`. Each string input gets a made-up value such as `zq-name`, and each int input its value plus one; pass `--sample name=other-svc` when a pattern rejects the made-up one. Bool and enum inputs keep their values. Digits inside a longer hex run (a SHA-pinned action, an image digest) don't count.
+
+When a value really belongs in a file, such as `payments` in a log message about payments, acknowledge it with `--keep payments:internal/log/*.go`. That's the value as spelled, a colon, then a glob on the project's paths; it splits at the last colon, so the value may contain colons. `--json` prints the report for an agent; each list stops at 20 entries, and `counts` gives the totals.
+
 Run `validate` in CI on your templates repository, with a `feanor` binary built from this repository (`make build`):
 
 ```yaml

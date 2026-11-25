@@ -3,16 +3,21 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/blakepettersson/feanor/internal/gitprovider"
+	"github.com/blakepettersson/feanor/internal/templates"
+	"github.com/blakepettersson/feanor/internal/templatise"
 )
 
 // These cases never reach a running server: they stop at flag parsing or
@@ -240,6 +245,127 @@ func TestTemplatesRender(t *testing.T) {
 	} {
 		if _, err := run(t, append([]string{"templates", "render", tpl}, tc.args...)...); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%v: error %v, want %q", tc.args, err, tc.want)
+		}
+	}
+}
+
+func TestTemplatesRenderCompare(t *testing.T) {
+	root := t.TempDir()
+	tpl, src := filepath.Join(root, "tpl"), filepath.Join(root, "src")
+	writeFile(t, filepath.Join(tpl, "feanor.yaml"), "name: svc\nversion: 0.1.0\nrepo: {name: \"{{ .name }}\"}\ninputs:\n"+
+		"  - {name: name, type: string, required: true}\n  - {name: port, type: int, default: 8080}\n  - {name: docs, type: bool, default: true}\n")
+	writeFile(t, filepath.Join(tpl, "files", "README.md.tmpl"), "# {{ .name }}\nport {{ .port }}\nBillingApi client\n")
+	// Not a git repository: every file is compared.
+	writeFile(t, filepath.Join(src, "README.md"), "# billing-api\nport 8081\nBillingApi client\n")
+	args := []string{"templates", "render", tpl, "--set", "name=billing-api", "--set", "port=8081", "--set", "docs=true", "--compare", src}
+
+	// The template reproduces the source, but left one spelling of name in.
+	out, err := run(t, args...)
+	if err == nil || err.Error() != "the leak check (1 leak) failed" {
+		t.Errorf("error = %v", err)
+	}
+	for _, want := range []string{"not a git repository", "round trip: ok", "with name=zq-name, port=8082", `README.md:3  "BillingApi" (name)`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+
+	// Acknowledged, it passes; as JSON, by wire name.
+	out, err = run(t, append(args, "--keep", "BillingApi:*.md", "--json")...)
+	if err != nil {
+		t.Fatalf("with --keep: %v\n%s", err, out)
+	}
+	var rep struct {
+		Git       bool `json:"git"`
+		RoundTrip struct {
+			OK bool `json:"ok"`
+		} `json:"round_trip"`
+		LeakCheck struct {
+			OK      bool              `json:"ok"`
+			Kept    int               `json:"kept"`
+			Samples map[string]string `json:"samples"`
+		} `json:"leak_check"`
+		Counts map[string]int `json:"counts"`
+	}
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if rep.Git || !rep.RoundTrip.OK || !rep.LeakCheck.OK || rep.LeakCheck.Kept != 1 || rep.LeakCheck.Samples["port"] != "8082" || rep.Counts["leaks"] != 0 {
+		t.Errorf("report = %+v", rep)
+	}
+
+	// A source the template doesn't reproduce.
+	writeFile(t, filepath.Join(src, "README.md"), "# billing-api\nport 9090\nBillingApi client\n")
+	writeFile(t, filepath.Join(src, "main.go"), "package main\n")
+	out, err = run(t, append(args, "--keep", "BillingApi:*.md")...)
+	if err == nil || err.Error() != "the round trip (1 lost, 0 extra, 1 changed) failed" {
+		t.Errorf("error = %v", err)
+	}
+	for _, want := range []string{"lost     main.go", "changed  README.md: line 2", `source:   "port 9090\n"`, `rendered: "port 8081\n"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+
+	// An int given with a leading zero is looked for as the template prints it.
+	writeFile(t, filepath.Join(src, "README.md"), "# billing-api\nport 8081\nBillingApi client\n")
+	if err := os.Remove(filepath.Join(src, "main.go")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(tpl, "files", "PORT.tmpl"), "8081\n")
+	writeFile(t, filepath.Join(src, "PORT"), "8081\n")
+	zeroArgs := []string{"templates", "render", tpl, "--set", "name=billing-api", "--set", "port=08081", "--compare", src, "--keep", "BillingApi:*.md"}
+	out, err = run(t, zeroArgs...)
+	if err == nil || !strings.Contains(out, `PORT:1  "8081" (port)`) {
+		t.Errorf("leading zero: %v\n%s", err, out)
+	}
+	if err := os.Remove(filepath.Join(tpl, "files", "PORT.tmpl")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(src, "PORT")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"templates", "render", tpl, "--set", "name=x", "--keep", "a:b"}, "need --compare"},
+		{append(slices.Clone(args), "--out", root), "drop --out"},
+		{append(slices.Clone(args), "--sample", "owner=x"), "only inputs given with --set"},
+		{append(slices.Clone(args), "--sample", "docs=false"), "doesn't vary bool"},
+		{append(slices.Clone(args), "--sample", "name=my-billing-api"), "a spelling of the original value"},
+		// The made-up value zq-name contains this one.
+		{[]string{"templates", "render", tpl, "--set", "name=zq", "--compare", src}, "pass --sample name=VALUE"},
+		{append(slices.Clone(args), "--keep", "BillingApi"), "want VALUE:PATH"},
+	} {
+		if _, err := run(t, tc.args...); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: error %v, want %q", tc.args[len(tc.args)-2:], err, tc.want)
+		}
+	}
+
+	// Every bundled template reproduces a project made from it, which is a
+	// git repository.
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	entries, err := os.ReadDir("../../templates")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		dir := filepath.Join("../../templates", e.Name())
+		set := []string{"--set", "name=ledger", "--set", "owner=payments", "--set", "description=Keeps the books"}
+		made := t.TempDir()
+		if out, err := run(t, append([]string{"templates", "render", dir, "--out", made}, set...)...); err != nil {
+			t.Fatalf("%s: %v\n%s", e.Name(), err, out)
+		}
+		out, err := run(t, append([]string{"templates", "render", dir, "--compare", filepath.Join(made, "ledger")}, set...)...)
+		if err != nil || !strings.Contains(out, "its tracked files (git)") || !strings.Contains(out, "round trip: ok") {
+			t.Errorf("%s: %v\n%s", e.Name(), err, out)
 		}
 	}
 }
@@ -522,6 +648,69 @@ func TestLocalRootNeedsALocalProvider(t *testing.T) {
 		o := serveOptions{transport: "stdio", providers: tc.providers, githubAPI: "https://api.github.com", localRoots: []string{"/code"}}
 		if err := o.validate(); (err == nil) != tc.ok {
 			t.Errorf("%v: err = %v, want ok=%v", tc.providers, err, tc.ok)
+		}
+	}
+}
+
+func TestSampleValues(t *testing.T) {
+	m := &templates.Manifest{Inputs: []templates.Input{
+		{Name: "name", Type: templates.TypeString},
+		{Name: "replicas", Type: templates.TypeInt},
+		{Name: "port", Type: templates.TypeInt},
+	}}
+
+	// A made-up string sample holds no digits, so a small int stays checkable.
+	sv, err := sampleValues(m, map[string]any{"name": "billing-api", "replicas": "3", "port": "8080"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []templatise.Value{
+		{Input: "name", Original: "billing-api", Sample: "zq-name"},
+		{Input: "replicas", Original: "3", Sample: "4"},
+		{Input: "port", Original: "8080", Sample: "8081"},
+	}
+	if !slices.Equal(sv.values, want) {
+		t.Errorf("values = %+v, want %+v", sv.values, want)
+	}
+
+	// A made-up int steps past values it would contain: 8081 holds
+	// replicas' 1, and 8082 doesn't.
+	sv, err = sampleValues(m, map[string]any{"name": "billing-api", "replicas": "1", "port": "8080"}, nil)
+	if err != nil || sv.values[2].Sample != "8082" || sv.values[1].Sample != "2" {
+		t.Errorf("stepping past a clash: %+v, %v", sv.values, err)
+	}
+
+	// With a value per digit, every made-up int clashes: it gives up and
+	// asks for --sample rather than search forever.
+	digits := &templates.Manifest{Inputs: []templates.Input{{Name: "port", Type: templates.TypeInt}}}
+	given := map[string]any{"port": "8080"}
+	for d := range 10 {
+		name := "d" + string(rune('a'+d))
+		digits.Inputs = append(digits.Inputs, templates.Input{Name: name, Type: templates.TypeString})
+		given[name] = strconv.Itoa(d)
+	}
+	if _, err := sampleValues(digits, given, nil); err == nil || !strings.Contains(err.Error(), "pass --sample port=VALUE") {
+		t.Errorf("no int fits: %v", err)
+	}
+
+	// An int sample is compared as the template prints it.
+	sv, err = sampleValues(m, map[string]any{"name": "billing-api", "port": "8080"}, []string{"port=09090"})
+	if err != nil || sv.values[1].Sample != "9090" {
+		t.Errorf("--sample port=09090: %+v, %v", sv.values, err)
+	}
+
+	for _, tc := range []struct {
+		given     map[string]any
+		overrides []string
+		want      string
+	}{
+		// replicas' value 2 is inside name's sample svc-2.
+		{map[string]any{"name": "billing", "replicas": "2"}, []string{"name=svc-2"}, "a spelling of replicas's value"},
+		// A made-up string can still hold a value; then the user picks one.
+		{map[string]any{"name": "zq", "replicas": "2"}, nil, "pass --sample name=VALUE"},
+	} {
+		if _, err := sampleValues(m, tc.given, tc.overrides); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v %v: error %v, want %q", tc.given, tc.overrides, err, tc.want)
 		}
 	}
 }
