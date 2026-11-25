@@ -21,7 +21,7 @@ func newTemplatesCmd() *cobra.Command {
 		Short: "Validate, render and publish project templates",
 		Long:  "Tools for template authors. See docs/templates.md.",
 	}
-	cmd.AddCommand(newTemplatesValidateCmd(), newTemplatesRenderCmd(), newTemplatesSchemaCmd(), newTemplatesPushCmd())
+	cmd.AddCommand(newTemplatesValidateCmd(), newTemplatesRenderCmd(), newTemplatesSchemaCmd(), newTemplatesPushCmd(), newTemplatesInitCmd())
 	return cmd
 }
 
@@ -188,7 +188,7 @@ It exits non-zero when either check fails.`,
 				return err
 			}
 			if compare != "" {
-				return runCompare(cmd, compareArgs{t: t, inputs: inputs, src: compare, samples: samples, keeps: keeps, json: asJSON})
+				return runCompare(cmd, compareArgs{t: t, dir: args[0], inputs: inputs, src: compare, samples: samples, keeps: keeps, json: asJSON})
 			}
 			r, err := templates.Render(t, inputs, sprig.HermeticTxtFuncMap())
 			if err != nil {

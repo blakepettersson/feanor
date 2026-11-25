@@ -14,11 +14,11 @@ The developer starting a project. Success = from "I need a new service" to a wor
 ## Layout
 
 ```
-cmd/feanor/                 cobra CLI: `serve` (flags, wiring, stdio or Streamable HTTP), `templates validate|render|schema|push` (`render --compare`), `version`
+cmd/feanor/                 cobra CLI: `serve` (flags, wiring, stdio or Streamable HTTP), `templates validate|render|schema|push|init` (`render --compare`), `version`
 internal/templates/        manifest parsing (YAML), input validation, deterministic rendering, Check, template sources
 internal/templates/oci/    OCI template packages: Source (background refresh, resolve, verify, pull, unpack with limits, cache by digest), Push
 internal/kube/             the ONLY package importing client-go: watches Package resources, feeds their refs to oci.Source, writes their status under a Lease
-internal/templatise/       a template checked against the project it came from: source selection (git tracked files or a walk), round trip, leak check
+internal/templatise/       templates made from, and checked against, an existing project: source selection (git tracked files or a walk), init's rewrite plan, round trip, leak check
 internal/scaffold/         the use case: ListTemplates, Preview, Create
 internal/catalog/          Project, Store interface, MemoryStore, audit events
 internal/catalog/postgres/ Postgres Store (pgx); goose migrations in migrations/, embedded and applied on start
@@ -68,7 +68,7 @@ make build && claude mcp add --transport stdio feanor -- "$PWD/bin/feanor" serve
 
 - Standard library first; add a dependency only when it clearly pays for itself. Check `go list -deps ./cmd/feanor` to see what actually lands in the binary.
 - Interfaces live with their consumer; keep them small.
-- **Functional core, imperative shell**, where feasible: decisions are pure functions over plain values (parse, plan, check, format), and effects (git, the file system, network, clocks, output) sit in a thin shell that gathers facts for the core and carries out what it decides. Test the core directly, without fakes; cover the shell with a few real end-to-end cases. `internal/templatise` is the example: `select.go` is its only shell.
+- **Functional core, imperative shell**, where feasible: decisions are pure functions over plain values (parse, plan, check, format), and effects (git, the file system, network, clocks, output) sit in a thin shell that gathers facts for the core and carries out what it decides. Test the core directly, without fakes; cover the shell with a few real end-to-end cases. `internal/templatise` is the example: `select.go` and `write.go` are its only shell.
 - Before writing a helper, search for an existing one (the package you're in, then `internal/`). Only add one when it removes real duplication.
 - Log with `log/slog` to stderr only: stdout is the MCP stream under stdio.
 - `make lint` must pass. depguard enforces the SDK and Docker boundaries above. A `//nolint` needs a specific linter and a reason.

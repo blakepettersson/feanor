@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/blakepettersson/feanor/internal/gitprovider"
+	"github.com/blakepettersson/feanor/internal/templates"
+	"github.com/blakepettersson/feanor/internal/templatise"
 )
 
 // These cases never reach a running server: they stop at flag parsing or
@@ -364,6 +366,135 @@ func TestTemplatesRenderCompare(t *testing.T) {
 		if err != nil || !strings.Contains(out, "its tracked files (git)") || !strings.Contains(out, "round trip: ok") {
 			t.Errorf("%s: %v\n%s", e.Name(), err, out)
 		}
+	}
+}
+
+func TestTemplatesInit(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git: projects made with --out aren't repositories")
+	}
+	// A project made from each bundled template becomes a template again,
+	// and both checks pass on it.
+	entries, err := os.ReadDir("../../templates")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		root := t.TempDir()
+		set := []string{"--set", "name=ledger", "--set", "owner=payments", "--set", "description=Keeps the books"}
+		if out, err := run(t, append([]string{"templates", "render", filepath.Join("../../templates", e.Name()), "--out", root}, set...)...); err != nil {
+			t.Fatalf("%s: %v\n%s", e.Name(), err, out)
+		}
+		src, tpl := filepath.Join(root, "ledger"), filepath.Join(root, "tpl")
+		args := []string{"templates", "init", src, tpl, "--name", "ledger-svc", "--replace", "ledger=name", "--replace", "payments=owner", "--replace", "Keeps the books=description"}
+		out, err := run(t, args...)
+		if err != nil || !strings.Contains(out, "round trip: ok") || !strings.Contains(out, ": ok\n") {
+			t.Errorf("%s: %v\n%s", e.Name(), err, out)
+		}
+		// The template validates like any other.
+		if out, err := run(t, "templates", "validate", tpl); err != nil {
+			t.Errorf("%s: validate: %v\n%s", e.Name(), err, out)
+		}
+		// render --compare takes the values from the sidecar.
+		if out, err := run(t, "templates", "render", tpl, "--compare", src); err != nil || !strings.Contains(out, "round trip: ok") {
+			t.Errorf("%s: render --compare from the sidecar: %v\n%s", e.Name(), err, out)
+		}
+		// A rerun replaces it whole: without owner, there's no owner input.
+		if out, err := run(t, "templates", "init", src, tpl, "--name", "ledger-svc", "--replace", "ledger=name"); err != nil {
+			t.Errorf("%s: rerun: %v\n%s", e.Name(), err, out)
+		}
+		if b, err := os.ReadFile(filepath.Join(tpl, "feanor.yaml")); err != nil || strings.Contains(string(b), "owner") {
+			t.Errorf("%s: rerun kept the old manifest: %v\n%s", e.Name(), err, b)
+		}
+	}
+
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "src", "README.md"), "# billing-api\n")
+	writeFile(t, filepath.Join(root, "src.init.json"), "{}")
+	writeFile(t, root+".init.json", "{}")
+	writeFile(t, filepath.Join(root, "mine", "notes.txt"), "keep me")
+	// A link to SRC: an OUT under it is inside SRC however it is spelled.
+	if err := os.Symlink(filepath.Join(root, "src"), filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	// A link into a directory below SRC: OUT's own ancestors never name SRC.
+	writeFile(t, filepath.Join(root, "src", "sub", "notes.txt"), "billing-api\n")
+	if err := os.Symlink(filepath.Join(root, "src", "sub"), filepath.Join(root, "sublink")); err != nil {
+		t.Fatal(err)
+	}
+	type refusal struct {
+		args []string
+		want string
+	}
+	refusals := []refusal{
+		{[]string{filepath.Join(root, "src"), filepath.Join(root, "mine"), "--name", "x", "--replace", "billing-api=name"}, "already exists"},
+		{[]string{filepath.Join(root, "src"), filepath.Join(root, "new"), "--name", "x", "--replace", "billing-api"}, "want VALUE=INPUT"},
+		{[]string{filepath.Join(root, "src"), filepath.Join(root, "new"), "--name", "x", "--replace", "billing-api=owner"}, "for the input name"},
+		{[]string{filepath.Join(root, "src"), filepath.Join(root, "new"), "--replace", "billing-api=name"}, `"name" not set`},
+		{[]string{filepath.Join(root, "nope"), filepath.Join(root, "new"), "--name", "x", "--replace", "billing-api=name"}, filepath.Join(root, "nope") + " doesn't exist"},
+		// Overlaps are refused even where a sidecar would let a rerun replace OUT.
+		{[]string{filepath.Join(root, "src"), filepath.Join(root, "src"), "--name", "x", "--replace", "billing-api=name"}, "overlap"},
+		{[]string{filepath.Join(root, "src"), filepath.Join(root, "src", "tpl"), "--name", "x", "--replace", "billing-api=name"}, "overlap"},
+		{[]string{filepath.Join(root, "src"), root, "--name", "x", "--replace", "billing-api=name"}, "overlap"},
+		{[]string{filepath.Join(root, "src"), filepath.Join(root, "link", "tpl"), "--name", "x", "--replace", "billing-api=name"}, "overlap"},
+		{[]string{filepath.Join(root, "src"), filepath.Join(root, "sublink", "tpl"), "--name", "x", "--replace", "billing-api=name"}, "overlap"},
+	}
+	// On a case-insensitive filesystem (macOS's default), SRC spelled in
+	// upper case is SRC, so an OUT under it is inside SRC too.
+	upper := filepath.Join(root, "SRC")
+	if a, errA := os.Stat(upper); errA == nil {
+		if b, errB := os.Stat(filepath.Join(root, "src")); errB == nil && os.SameFile(a, b) {
+			refusals = append(refusals, refusal{[]string{filepath.Join(root, "src"), filepath.Join(upper, "tpl"), "--name", "x", "--replace", "billing-api=name"}, "overlap"})
+		}
+	}
+	for _, tc := range refusals {
+		if _, err := run(t, append([]string{"templates", "init"}, tc.args...)...); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: %v, want %q", tc.args[2:], err, tc.want)
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "mine", "notes.txt")); err != nil || string(b) != "keep me" {
+		t.Errorf("a directory init didn't make was touched: %q, %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "src", "README.md")); err != nil || string(b) != "# billing-api\n" {
+		t.Errorf("an overlapping OUT touched SRC: %q, %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "src", "tpl")); !os.IsNotExist(err) {
+		t.Errorf("an OUT inside SRC was written: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "new")); !os.IsNotExist(err) {
+		t.Errorf("a refused init wrote something: %v", err)
+	}
+}
+
+func TestInitReportPathsOnly(t *testing.T) {
+	src := &templatise.Source{Files: map[string]templatise.File{
+		"README.md":               {Content: []byte("# billing-api\n")},
+		"deploy/eu-west/conf.txt": {Content: []byte("plain\n")},
+	}}
+	plan, err := templatise.PlanInit(src, templatise.InitOptions{Name: "billing", Replacements: []templatise.Replacement{
+		{Value: "billing-api", Input: "name", Type: templates.TypeString},
+		{Value: "eu-west", Input: "region", Type: templates.TypeString},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := newInitReport("tpl", "tpl.init.json", plan, compareReport{})
+	text := formatInit(view)
+	if !strings.Contains(text, `"eu-west" -> {{ .region }}  in paths only`) || strings.Contains(text, `"billing-api" -> {{ .name }}  in paths only`) {
+		t.Errorf("text report:\n%s", text)
+	}
+	b, err := json.Marshal(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		PathsOnly []string `json:"paths_only"`
+	}
+	if err := json.Unmarshal(b, &got); err != nil || !slices.Equal(got.PathsOnly, []string{"eu-west"}) {
+		t.Errorf("paths_only = %v (%v) in %s", got.PathsOnly, err, b)
 	}
 }
 

@@ -78,6 +78,10 @@ func Render(t *Template, inputs map[string]any, funcs template.FuncMap) (*Render
 // team name, lowercased, with other characters turned into dashes.
 var teamSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,99}$`)
 
+// IsTeamSlug reports whether s is a GitHub team slug, the form a
+// repo.teams name must render to. It is the one copy of that rule.
+func IsTeamSlug(s string) bool { return teamSlugRe.MatchString(s) }
+
 // repoNameRe is GitHub's rule for repository names.
 var repoNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
 
@@ -109,7 +113,7 @@ func renderResolved(t *Template, resolved map[string]any, funcs template.FuncMap
 		case r.err != nil:
 		case name == "":
 			continue // e.g. an optional owner input left empty
-		case !teamSlugRe.MatchString(name):
+		case !IsTeamSlug(name):
 			r.fail(fmt.Errorf("repo.teams[%d].name renders to %q, which is not a GitHub team slug (lowercase letters, digits, - and _)", i, name))
 		case slices.ContainsFunc(out.Repo.Teams, func(t TeamAccess) bool { return t.Name == name }):
 			r.fail(fmt.Errorf("repo.teams[%d].name renders to %q, which is listed twice", i, name))

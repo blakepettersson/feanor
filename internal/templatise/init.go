@@ -1,0 +1,396 @@
+package templatise
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"maps"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"testing/fstest"
+	"unicode/utf8"
+
+	"github.com/blakepettersson/feanor/internal/templates"
+)
+
+// Replacement turns every literal occurrence of Value into the input Input.
+type Replacement struct {
+	Value string
+	Input string
+	Type  templates.InputType
+}
+
+// ParseReplace reads VALUE=INPUT[:type]. It splits at the last "=", so a
+// value may contain "=" and ":" (URLs, host:port); the type is string
+// (the default) or int, since bool inputs are added by hand.
+func ParseReplace(s string) (Replacement, error) {
+	i := strings.LastIndexByte(s, '=')
+	if i <= 0 || i == len(s)-1 {
+		return Replacement{}, fmt.Errorf("--replace %q: want VALUE=INPUT or VALUE=INPUT:int", s)
+	}
+	r := Replacement{Value: s[:i], Input: s[i+1:], Type: templates.TypeString}
+	if in, typ, ok := strings.Cut(r.Input, ":"); ok {
+		r.Input = in
+		switch templates.InputType(typ) {
+		case templates.TypeString, templates.TypeInt:
+			r.Type = templates.InputType(typ)
+		default:
+			return Replacement{}, fmt.Errorf("--replace %q: the type is string or int, not %q; add bool inputs by hand", s, typ)
+		}
+	}
+	if r.Type == templates.TypeInt {
+		// The template writes the int back in canonical form, so "08081" or
+		// "+1" would not round-trip.
+		if n, err := strconv.Atoi(r.Value); err != nil || strconv.Itoa(n) != r.Value {
+			return Replacement{}, fmt.Errorf("--replace %q: %q is not an int as a template writes one (no sign or leading zeros); make it a string input", s, r.Value)
+		}
+	}
+	return r, nil
+}
+
+// InitOptions are what the author says about the template to make.
+type InitOptions struct {
+	Name, Title, Description string
+	Replacements             []Replacement
+}
+
+// OutFile is one file of a planned template, at its path in the template
+// directory (feanor.yaml, or under files/).
+type OutFile struct {
+	Path       string
+	Content    []byte
+	Executable bool
+}
+
+// Hit counts the occurrences of one value in one source file.
+type Hit struct {
+	Path  string `json:"path"`
+	Value string `json:"value"`
+	Input string `json:"input"`
+	Count int    `json:"count"`
+}
+
+// InitPlan is a template made from a source, not yet written.
+type InitPlan struct {
+	Files []OutFile
+	// Rewritten are the source files that became .tmpl files; the others
+	// are copied as they are.
+	Rewritten []string
+	// Hits are the replacements made, per file and value.
+	Hits []Hit
+	// Lockfiles hold a replaced value but were copied as they are; they
+	// need regenerating in a project made from the template.
+	Lockfiles []string
+	Warnings  []string
+	// PathsOnly are the replacements made in paths but no file's contents,
+	// which Hits, being per file, don't show.
+	PathsOnly []Replacement
+	// Given are the source's values by input, as --set would give them.
+	Given map[string]any
+}
+
+// Standard patterns from the bundled templates, used only when the source's
+// own value fits them: the loader refuses an example its pattern rejects.
+var (
+	namePattern  = `^[a-z][a-z0-9-]{1,38}[a-z0-9]$`
+	ownerPattern = `^[a-z0-9][a-z0-9-]*$`
+)
+
+// lockfiles are copied as they are, never rewritten: a value replaced
+// inside one of their hashes would corrupt it. The leak check passes over
+// them for the same reason.
+var lockfiles = []string{
+	"go.sum", "go.work.sum", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock",
+	"poetry.lock", "uv.lock", "Pipfile.lock", "Gemfile.lock", "composer.lock", "flake.lock", ".terraform.lock.hcl",
+}
+
+func isLockfile(p string) bool { return slices.Contains(lockfiles, path.Base(p)) }
+
+// Thresholds for values that are likely to match more than intended.
+const (
+	shortValue    = 4
+	frequentValue = 50
+)
+
+// PlanInit makes a template from src: every value in opts.Replacements
+// becomes its input, in file contents and paths, and feanor.yaml declares
+// the inputs. It is pure; the shell writes the plan and checks it.
+func PlanInit(src *Source, opts InitOptions) (InitPlan, error) {
+	reps, given, err := checkReplacements(opts.Replacements)
+	if err != nil {
+		return InitPlan{}, err
+	}
+	p := InitPlan{Given: given}
+	total := map[string]int{}
+	inPath := map[string]bool{}
+	for _, srcPath := range slices.Sorted(maps.Keys(src.Files)) {
+		f := src.Files[srcPath]
+		outPath := templatePath(srcPath, reps)
+		// A value replaced only in paths was still used, so it is no reason
+		// to warn. Path matches stay out of total: a directory's name would
+		// count once per file under it, and Hits (the report) are content.
+		for v := range count([]byte(srcPath), reps) {
+			inPath[v] = true
+		}
+		switch {
+		case isLockfile(srcPath):
+			if hits := count(f.Content, reps); len(hits) > 0 {
+				p.Lockfiles = append(p.Lockfiles, srcPath)
+			}
+			p.Files = append(p.Files, OutFile{Path: verbatimPath(outPath), Content: f.Content, Executable: f.Executable})
+			continue
+		case binary(f.Content):
+			p.Files = append(p.Files, OutFile{Path: verbatimPath(outPath), Content: f.Content, Executable: f.Executable})
+			continue
+		}
+		hits := count(f.Content, reps)
+		// A file is rendered only if its name ends in .tmpl, so one that
+		// already does must be rendered too, or the loader would strip it.
+		if len(hits) == 0 && !strings.HasSuffix(srcPath, templates.TemplateSuffix) {
+			p.Files = append(p.Files, OutFile{Path: outPath, Content: f.Content, Executable: f.Executable})
+			continue
+		}
+		p.Files = append(p.Files, OutFile{Path: outPath + templates.TemplateSuffix, Content: []byte(rewrite(string(f.Content), reps)), Executable: f.Executable})
+		p.Rewritten = append(p.Rewritten, srcPath)
+		for _, r := range reps {
+			if n := hits[r.Value]; n > 0 {
+				p.Hits = append(p.Hits, Hit{Path: srcPath, Value: r.Value, Input: r.Input, Count: n})
+				total[r.Value] += n
+			}
+		}
+	}
+	for _, r := range opts.Replacements {
+		if total[r.Value] == 0 && inPath[r.Value] {
+			p.PathsOnly = append(p.PathsOnly, r)
+		}
+		switch {
+		case total[r.Value] == 0 && !inPath[r.Value]:
+			p.Warnings = append(p.Warnings, fmt.Sprintf("%q (%s) appears in no rewritten file or path", r.Value, r.Input))
+		case len(r.Value) < shortValue:
+			p.Warnings = append(p.Warnings, fmt.Sprintf("%q (%s) is short, so it may have replaced more than meant; check the counts", r.Value, r.Input))
+		case total[r.Value] > frequentValue:
+			p.Warnings = append(p.Warnings, fmt.Sprintf("%q (%s) was replaced %d times; check it didn't replace more than meant", r.Value, r.Input, total[r.Value]))
+		}
+	}
+	manifest, warnings := manifestFor(opts, given)
+	p.Warnings = append(p.Warnings, warnings...)
+	p.Files = append([]OutFile{{Path: "feanor.yaml", Content: manifest}}, p.Files...)
+	return p, nil
+}
+
+// checkReplacements validates the replacements and returns them longest
+// value first, so a value that contains another wins where both match,
+// plus the source's values by input.
+func checkReplacements(reps []Replacement) ([]Replacement, map[string]any, error) {
+	given := map[string]any{}
+	seen := map[string]bool{}
+	for _, r := range reps {
+		if r.Value == "" {
+			return nil, nil, fmt.Errorf("--replace for %s: the value is empty", r.Input)
+		}
+		if seen[r.Value] {
+			return nil, nil, fmt.Errorf("--replace %s: given twice", r.Value)
+		}
+		seen[r.Value] = true
+		if _, dup := given[r.Input]; dup {
+			return nil, nil, fmt.Errorf("--replace ...=%s: input %s is declared twice; each input takes one value", r.Input, r.Input)
+		}
+		// As --set gives them: rendering converts each to its input's type.
+		given[r.Input] = r.Value
+	}
+	if _, ok := given["name"]; !ok {
+		return nil, nil, fmt.Errorf("one --replace must be for the input name (--replace <repo name>=name): it becomes the repository's name")
+	}
+	sorted := slices.Clone(reps)
+	slices.SortStableFunc(sorted, func(a, b Replacement) int { return len(b.Value) - len(a.Value) })
+	return sorted, given, nil
+}
+
+// verbatimPath keeps a copied file that ends in .tmpl from being rendered:
+// the loader renders any file whose template path ends in .tmpl, but checks
+// the suffix before rendering the path, so an empty action after it hides
+// the suffix and still renders to the source's name.
+func verbatimPath(p string) string {
+	if strings.HasSuffix(p, templates.TemplateSuffix) {
+		return p + `{{ "" }}`
+	}
+	return p
+}
+
+// binary reports content that isn't text: it is copied, never rewritten.
+func binary(b []byte) bool { return bytes.IndexByte(b, 0) >= 0 || !utf8.Valid(b) }
+
+// action is how a template writes an input's value.
+func action(r Replacement) string { return "{{ ." + r.Input + " }}" }
+
+// Escapes for braces that must reach the output as text. A lone "{" needs
+// one only right before an action: "${" plus "{{ .name }}" would open the
+// action a brace early.
+const (
+	escapeOpen  = `{{ "{{" }}`
+	escapeBrace = `{{ "{" }}`
+)
+
+// rewrite turns text into template text: each value into its action, and
+// every "{{" already there, plus any "{" right before an action, escaped.
+// Values match as literal bytes, longest first; a value with a digit doesn't
+// match inside a longer run of hex digits (a SHA pin or digest), as in the
+// leak check.
+func rewrite(text string, reps []Replacement) string {
+	var b []byte
+	rawBrace := false // the last byte written is a "{" from text
+	for i := 0; i < len(text); {
+		if strings.HasPrefix(text[i:], "{{") {
+			b, rawBrace = append(b, escapeOpen...), false
+			i += 2
+			continue
+		}
+		if r, ok := matchAt(text, i, reps); ok {
+			if rawBrace {
+				b = append(b[:len(b)-1], escapeBrace...)
+			}
+			b, rawBrace = append(b, action(r)...), false
+			i += len(r.Value)
+			continue
+		}
+		b, rawBrace = append(b, text[i]), text[i] == '{'
+		i++
+	}
+	return string(b)
+}
+
+// matchAt reports the replacement whose value starts at text[i].
+func matchAt(text string, i int, reps []Replacement) (Replacement, bool) {
+	for _, r := range reps {
+		if strings.HasPrefix(text[i:], r.Value) && !inHexRun(text, i, i+len(r.Value), r.Value) {
+			return r, true
+		}
+	}
+	return Replacement{}, false
+}
+
+// count is how many times each value would be replaced in b. It scans as
+// rewrite does, so a "{{" already in the text is skipped, not matched.
+func count(b []byte, reps []Replacement) map[string]int {
+	hits := map[string]int{}
+	text := string(b)
+	for i := 0; i < len(text); {
+		if strings.HasPrefix(text[i:], "{{") {
+			i += 2
+			continue
+		}
+		if r, ok := matchAt(text, i, reps); ok {
+			hits[r.Value]++
+			i += len(r.Value)
+			continue
+		}
+		i++
+	}
+	return hits
+}
+
+// templatePath is a source path as a template path under files/: values
+// become actions and "{{" is escaped, since the renderer renders any path
+// that contains "{{", .tmpl or not.
+func templatePath(p string, reps []Replacement) string {
+	return templates.FilesDir + "/" + rewrite(p, reps)
+}
+
+// manifestFor writes feanor.yaml for the inputs, with warnings for what it
+// had to leave out. It is JSON-quoted YAML, so values need no escaping.
+func manifestFor(opts InitOptions, given map[string]any) ([]byte, []string) {
+	var warnings []string
+	q := func(s string) string { b, _ := json.Marshal(s); return string(b) }
+	title, description := opts.Title, opts.Description
+	if title == "" {
+		title = "TODO: a short title"
+	}
+	if description == "" {
+		description = "TODO: what a project made from this template is, for the developer choosing one"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "name: %s\nversion: 0.1.0\ntitle: %s\ndescription: %s\n\ninputs:\n", q(opts.Name), q(title), q(description))
+	for _, r := range opts.Replacements {
+		fmt.Fprintf(&b, "  - name: %s\n    type: %s\n    description: %s\n    required: true\n", q(r.Input), r.Type, q("TODO: describe "+r.Input))
+		if r.Type == templates.TypeInt {
+			n, _ := strconv.Atoi(r.Value) // ParseReplace checked it
+			fmt.Fprintf(&b, "    example: %d\n", n)
+		} else {
+			fmt.Fprintf(&b, "    example: %s\n", q(r.Value))
+		}
+		pattern := map[string]string{"name": namePattern, "owner": ownerPattern}[r.Input]
+		if pattern == "" {
+			continue
+		}
+		if regexp.MustCompile(pattern).MatchString(r.Value) {
+			fmt.Fprintf(&b, "    pattern: %s\n", q(pattern))
+		} else {
+			warnings = append(warnings, fmt.Sprintf("input %s has no pattern: the standard one, %s, rejects the source's own value %q", r.Input, pattern, r.Value))
+		}
+	}
+	b.WriteString("\nrepo:\n  name: \"{{ .name }}\"\n  private: true\n")
+	if owner, ok := given["owner"].(string); ok {
+		if templates.IsTeamSlug(owner) {
+			b.WriteString("  teams:\n    - name: \"{{ .owner }}\"\n      permission: maintain\n")
+		} else {
+			warnings = append(warnings, fmt.Sprintf("repo.teams left out: the owner %q isn't a GitHub team slug (lowercase letters, digits, - and _)", owner))
+		}
+	}
+	return []byte(b.String()), warnings
+}
+
+// Load loads a planned template as the server would, from memory.
+func (p InitPlan) Load() (*templates.Template, error) {
+	fsys := fstest.MapFS{}
+	for _, f := range p.Files {
+		fsys[f.Path] = &fstest.MapFile{Data: f.Content, Mode: FileMode(f.Executable)}
+	}
+	return templates.Load(fsys)
+}
+
+// FileMode is the mode a template file is written with.
+func FileMode(executable bool) fs.FileMode {
+	if executable {
+		return 0o755
+	}
+	return 0o644
+}
+
+// CheckPlan runs the round trip and the leak check of a planned template
+// against the source it was made from, before anything is written.
+func CheckPlan(p InitPlan, src *Source, samples map[string]string, keeps []Keep) (Report, error) {
+	t, err := p.Load()
+	if err != nil {
+		return Report{}, fmt.Errorf("the template doesn't load: %w", err)
+	}
+	pr, err := Prepare(t, Options{Given: p.Given, Samples: samples, Keeps: keeps})
+	if err != nil {
+		return Report{}, err
+	}
+	return pr.Check(src), nil
+}
+
+// Sidecar is what init was told, saved beside the template (never inside
+// it, where it would be pushed) so `render --compare` can repeat the checks
+// without the flags. Its presence also marks a directory init may replace.
+type Sidecar struct {
+	Source  string            `json:"source"`
+	Given   map[string]string `json:"given"`
+	Samples map[string]string `json:"samples,omitempty"`
+	Keeps   []Keep            `json:"keeps,omitempty"`
+}
+
+// SidecarPath is where the sidecar of the template directory dir goes. The
+// path is made absolute first, so "." names the same sidecar as the
+// directory's own name does.
+func SidecarPath(dir string) string {
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	return filepath.Clean(dir) + ".init.json"
+}
