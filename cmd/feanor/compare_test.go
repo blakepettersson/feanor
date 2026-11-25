@@ -35,3 +35,24 @@ func TestCompareReport(t *testing.T) {
 		t.Errorf("a clean report failed: %v", err)
 	}
 }
+
+func TestWithSidecar(t *testing.T) {
+	sc := templatise.Sidecar{
+		Given:   map[string]string{"name": "billing-api", "port": "8081"},
+		Samples: map[string]string{"name": "svc-a", "port": "9000"},
+		Keeps:   []templatise.Keep{{Value: "payments", Path: "*.md"}},
+	}
+	// No --set: the sidecar's values; flags add to or override the rest.
+	opts := withSidecar(templatise.Options{Samples: map[string]string{"port": "9001"}, Keeps: []templatise.Keep{{Value: "x", Path: "y"}}}, sc)
+	if opts.Given["name"] != "billing-api" || opts.Samples["name"] != "svc-a" || opts.Samples["port"] != "9001" || len(opts.Keeps) != 2 {
+		t.Errorf("opts = %+v", opts)
+	}
+	// --set wins whole: a different source's values.
+	opts = withSidecar(templatise.Options{Given: map[string]any{"name": "other"}}, sc)
+	if len(opts.Given) != 1 || opts.Given["name"] != "other" {
+		t.Errorf("given = %v", opts.Given)
+	}
+	if sc.Samples["port"] != "9000" {
+		t.Error("withSidecar changed the sidecar")
+	}
+}

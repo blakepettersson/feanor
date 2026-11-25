@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,6 +22,7 @@ const maxListed = 20
 
 type compareArgs struct {
 	t       *templates.Template
+	dir     string         // the template's directory, whose sidecar init may have written
 	inputs  map[string]any // the --set values: SRC's own
 	src     string
 	samples []string
@@ -33,6 +36,15 @@ type compareArgs struct {
 func runCompare(cmd *cobra.Command, a compareArgs) error {
 	opts, err := compareOptions(a.inputs, a.samples, a.keeps)
 	if err != nil {
+		return err
+	}
+	if b, err := os.ReadFile(templatise.SidecarPath(a.dir)); err == nil {
+		var sc templatise.Sidecar
+		if err := json.Unmarshal(b, &sc); err != nil {
+			return fmt.Errorf("%s: %w", templatise.SidecarPath(a.dir), err)
+		}
+		opts = withSidecar(opts, sc)
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	prepared, err := templatise.Prepare(a.t, opts)
@@ -77,6 +89,26 @@ func compareOptions(given map[string]any, samples, keeps []string) (templatise.O
 		opts.Keeps = append(opts.Keeps, k)
 	}
 	return opts, nil
+}
+
+// withSidecar fills in what init recorded and the flags don't say: the
+// source's values when no --set gives any, and samples and keeps, which
+// the flags add to or override.
+func withSidecar(opts templatise.Options, sc templatise.Sidecar) templatise.Options {
+	if len(opts.Given) == 0 {
+		opts.Given = map[string]any{}
+		for k, v := range sc.Given {
+			opts.Given[k] = v
+		}
+	}
+	samples := maps.Clone(sc.Samples)
+	if samples == nil {
+		samples = map[string]string{}
+	}
+	maps.Copy(samples, opts.Samples)
+	opts.Samples = samples
+	opts.Keeps = append(slices.Clone(sc.Keeps), opts.Keeps...)
+	return opts
 }
 
 // compareReport is `render --compare --json`'s output, and what the text

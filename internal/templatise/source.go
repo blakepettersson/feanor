@@ -1,12 +1,14 @@
-// Package templatise compares a template with the source tree it was made
-// from: the round trip (rendering with the source's own values reproduces it)
-// and the leak check (rendering with other values leaves none of the
-// source's values behind). `feanor templates render --compare` runs both.
+// Package templatise makes templates from existing projects (init) and
+// checks a template against the project it came from: the round trip
+// (rendering with the project's own values reproduces it) and the leak
+// check (rendering with other values leaves none of them behind).
+// `feanor templates init` and `render --compare` use it.
 //
-// The package is a functional core with a thin shell: Select (select.go) is
-// the only code that touches git or the file system. It gathers plain facts,
-// and the decisions about them (what to read, what to skip and why, limits,
-// executable bits) are pure functions here, as are the checks themselves.
+// The package is a functional core with a thin shell: Select (select.go)
+// and WritePlan (write.go) are the only code that touches git or the file
+// system. Select gathers plain facts, and every decision about them (what
+// to read or skip and why, limits, executable bits), the rewrite plan and
+// the checks are pure functions.
 package templatise
 
 import (

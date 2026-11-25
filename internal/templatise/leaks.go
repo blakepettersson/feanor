@@ -100,10 +100,12 @@ func Leaks(rendered []templates.File, values []Value, keeps []Keep) LeakCheck {
 	lc := LeakCheck{Leaks: []Leak{}}
 	back := backMapper(values)
 	for _, f := range rendered {
-		if f.Path == templates.AnswersPath {
+		src := back.Replace(f.Path)
+		// A lockfile is copied, never rewritten, so it still holds the
+		// source's values by design; init lists it for regenerating.
+		if f.Path == templates.AnswersPath || isLockfile(src) {
 			continue
 		}
-		src := back.Replace(f.Path)
 		for _, v := range values {
 			for _, spelling := range Variants(v.Original) {
 				report := func(line int) {
@@ -164,19 +166,27 @@ func occurs(b []byte, s string) bool {
 	if s == "" {
 		return false
 	}
-	hexValue := allHex(s) && strings.ContainsAny(s, "0123456789")
 	for off := 0; ; {
 		i := bytes.Index(b[off:], []byte(s))
 		if i < 0 {
 			return false
 		}
-		start, end := off+i, off+i+len(s)
-		inHexRun := hexValue && ((start > 0 && isHex(b[start-1])) || (end < len(b) && isHex(b[end])))
-		if !inHexRun {
+		start := off + i
+		if !inHexRun(b, start, start+len(s), s) {
 			return true
 		}
 		off = start + 1
 	}
+}
+
+// inHexRun reports whether value, found at b[start:end], is part of a
+// longer run of hex digits: a SHA pin or a digest, not a use of the value.
+// Only a value with a digit can be: a word like "feed" is still a word.
+func inHexRun[T string | []byte](b T, start, end int, value string) bool {
+	if !allHex(value) || !strings.ContainsAny(value, "0123456789") {
+		return false
+	}
+	return (start > 0 && isHex(b[start-1])) || (end < len(b) && isHex(b[end]))
 }
 
 func allHex(s string) bool {

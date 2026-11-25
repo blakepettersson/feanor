@@ -78,6 +78,7 @@ feanor serve [flags]                     # run the MCP server
 feanor templates validate [DIR...]       # check templates (see docs/templates.md)
 feanor templates render DIR --set k=v    # render one with inputs
 feanor templates render DIR --set k=v --compare SRC  # check it reproduces SRC, the project it came from
+feanor templates init SRC OUT --name N --replace VALUE=INPUT  # make a template from an existing project
 feanor templates schema                  # JSON Schema for feanor.yaml (editor completion)
 feanor templates push DIR REF            # publish one as an OCI template package
 feanor version

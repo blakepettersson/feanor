@@ -18,6 +18,8 @@ feanor templates render my-templates/my-service \
 
 `templates/python-service` and `templates/go-service` are complete examples; rename the copy, since two templates can't share a name and version.
 
+Or start from a project you already have: see [Start from an existing project](#start-from-an-existing-project).
+
 Then try it with an agent (see [Try it with an agent](#try-it-with-an-agent)).
 
 ## Layout
@@ -229,9 +231,28 @@ feanor templates render DIR --set name=demo --set owner=platform [--set key=valu
 
 It shows the repo settings and file list. With `--out`, it also writes the project to `./out/demo` so you can open it, build it and run its tests. Nothing is registered in a catalog.
 
+### Start from an existing project
+
+`init` turns a project you already have into a template, and checks the result:
+
+```sh
+feanor templates init ~/src/billing-api my-templates/billing-service \
+  --name billing-service --replace billing-api=name --replace payments=owner --replace 8081=port:int
+```
+
+Each `--replace VALUE=INPUT` turns every literal `VALUE` in the project, in file contents and paths, into the input `INPUT` (`{{ .INPUT }}`); add `:int` for a number. One must be for `name`, which becomes the repository's name. A value may contain `=` and `:`, since the flag splits at the last `=`. Values are matched exactly, longest first, so `billing-api` wins over `billing`; digits inside a longer hex run (a SHA pin, an image digest) are left alone.
+
+- Files with a replacement become `.tmpl` files. Any `{{` already in them, as in Helm charts or Go templates, is escaped, and so is a lone `{` right before a replacement, as in `${BILLING_API_URL}`. A file already ending in `.tmpl` becomes `.tmpl.tmpl`.
+- Other files are copied as they are, and so are binaries and lockfiles (`go.sum`, `package-lock.json`, `Cargo.lock` and the like): a value replaced inside their hashes would break them. A lockfile that holds a replaced value is listed, since projects made from the template need to regenerate it; the leak check doesn't count values in lockfiles.
+- `feanor.yaml` declares one required input per `--replace`, with the project's value as its `example` and a `TODO` description for you to write. `name` and `owner` get the bundled templates' patterns when the project's values fit them, and an `owner` that is a valid GitHub team slug gets `maintain` access.
+
+`init` then runs the round trip and the leak check below on the result, and exits non-zero if either fails. It writes the template either way, so you can look at it, change the flags and run `init` again: a rerun replaces the directory, so make hand edits (descriptions, patterns, conditions) after the last one. `init` won't overwrite a directory it didn't make. Beside the template, `billing-service.init.json` records the values and any `--sample` and `--keep`, so after each hand edit `feanor templates render my-templates/billing-service --compare ~/src/billing-api` repeats the checks with no `--set`.
+
+Case variants (`billing_api`, `BillingApi`) aren't replaced yet: the leak check reports them, and you can add another input or `--keep` them for now.
+
 ### Checking a template against the project it came from
 
-When you make a template from an existing project, `--compare` checks your work. Pass the values the project itself uses:
+When you make a template from an existing project, `--compare` checks your work. `init` runs it for you; to run it yourself, pass the values the project itself uses (or nothing, when `init` left its `.init.json` beside the template):
 
 ```sh
 feanor templates render my-templates/billing-service \

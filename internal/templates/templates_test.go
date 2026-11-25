@@ -883,3 +883,14 @@ func TestTeamList(t *testing.T) {
 		})
 	}
 }
+
+func TestIsTeamSlug(t *testing.T) {
+	for s, want := range map[string]bool{
+		"payments": true, "sre-oncall": true, "team_2": true, "0ps": true, strings.Repeat("a", 100): true,
+		"": false, "Payments": false, "-sre": false, "_sre": false, "pay ments": false, "acme/payments": false, strings.Repeat("a", 101): false,
+	} {
+		if got := IsTeamSlug(s); got != want {
+			t.Errorf("IsTeamSlug(%q) = %v, want %v", s, got, want)
+		}
+	}
+}
