@@ -140,18 +140,41 @@ Exits non-zero if any template fails, so it can run in CI.`,
 }
 
 func newTemplatesRenderCmd() *cobra.Command {
-	var sets []string
-	var outDir string
+	var sets, samples, keeps []string
+	var outDir, compare string
+	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "render DIR",
 		Short: "Render a template with inputs, as preview_project does",
 		Long: `Render the template in DIR with the given inputs and list the repo settings
 and files. With --out, also write the project to <out>/<repo name>, the way
-"feanor serve --provider local" does. Nothing is registered in a catalog.`,
+"feanor serve --provider local" does. Nothing is registered in a catalog.
+
+With --compare SRC, check the template against the project it was made from,
+instead of listing files. The --set values are the ones in SRC.
+  round trip   rendering with them must reproduce SRC: the same files,
+               contents and executable bits (.feanor/answers.json aside).
+               In a git repository SRC means its tracked files; otherwise,
+               or when none are tracked, every file except .git, node_modules, dist, .venv,
+               __pycache__ and .DS_Store.
+  leak check   rendering with other values (--sample, or a made-up value
+               per string and int input) must leave none of them behind,
+               in any spelling: as given, snake_case, CamelCase, camelCase
+               or UPPER_SNAKE. Digits inside a hex run (a SHA or digest)
+               don't count; --keep VALUE:PATH acknowledges one left on
+               purpose. Bool and enum inputs keep their values.
+It exits non-zero when either check fails.`,
 		Example: `  feanor templates render templates/go-service --set name=demo --set owner=platform
-  feanor templates render templates/go-service --set name=demo --set owner=platform --set with_docker=false --out ./out`,
+  feanor templates render templates/go-service --set name=demo --set owner=platform --set with_docker=false --out ./out
+  feanor templates render ./billing-service --set name=billing-api --set owner=payments --compare ~/src/billing-api`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if compare == "" && (len(samples) > 0 || len(keeps) > 0 || asJSON) {
+				return fmt.Errorf("--sample, --keep and --json need --compare")
+			}
+			if compare != "" && outDir != "" {
+				return fmt.Errorf("--compare checks the template and writes nothing; drop --out")
+			}
 			inputs := map[string]any{}
 			for _, s := range sets {
 				k, v, ok := strings.Cut(s, "=")
@@ -167,6 +190,9 @@ and files. With --out, also write the project to <out>/<repo name>, the way
 			r, err := templates.Render(t, inputs, sprig.HermeticTxtFuncMap())
 			if err != nil {
 				return err
+			}
+			if compare != "" {
+				return runCompare(cmd, compareArgs{t: t, rendered: r, inputs: inputs, src: compare, samples: samples, keeps: keeps, json: asJSON})
 			}
 
 			out := cmd.OutOrStdout()
@@ -213,6 +239,10 @@ and files. With --out, also write the project to <out>/<repo name>, the way
 	// StringArray, not StringSlice: a value may contain commas.
 	cmd.Flags().StringArrayVar(&sets, "set", nil, "input value as key=value (repeatable)")
 	cmd.Flags().StringVar(&outDir, "out", "", "also write the project, as a git repository, to <out>/<repo name>")
+	cmd.Flags().StringVar(&compare, "compare", "", "check the template against SRC, the project it was made from, whose values --set gives")
+	cmd.Flags().StringArrayVar(&samples, "sample", nil, "with --compare, the value the leak check renders an input with, as key=value (repeatable)")
+	cmd.Flags().StringArrayVar(&keeps, "keep", nil, "with --compare, a value left in a file on purpose, as VALUE:PATH (a glob on SRC paths; repeatable)")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "with --compare, print the report as JSON")
 	return cmd
 }
 

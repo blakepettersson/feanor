@@ -1,0 +1,280 @@
+package templatise
+
+import (
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/blakepettersson/feanor/internal/templates"
+)
+
+func write(t *testing.T, dir, p, content string, mode os.FileMode) {
+	t.Helper()
+	full := filepath.Join(dir, p)
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(content), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func gitIn(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
+	// Run from a git hook, the inherited GIT_DIR or GIT_INDEX_FILE would make
+	// these commands init or stage into the hook's repository, not dir.
+	cmd.Env = append(withoutRepoEnv(os.Environ()), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+func paths(src *Source) []string { return slices.Sorted(maps.Keys(src.Files)) }
+
+func skipped(src *Source) map[string]string {
+	m := map[string]string{}
+	for _, s := range src.Skipped {
+		m[s.Path] = s.Reason
+	}
+	return m
+}
+
+func TestSelectGit(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	dir := t.TempDir()
+	write(t, dir, "main.go", "package main\n", 0o644)
+	write(t, dir, "run.sh", "#!/bin/sh\n", 0o755)
+	write(t, dir, "gone.txt", "x", 0o644)
+	write(t, dir, ".gitignore", "bin/\n", 0o644)
+	write(t, dir, "bin/app", "binary", 0o755)
+	write(t, dir, "untracked.txt", "x", 0o644)
+	write(t, dir, ".feanor/answers.json", "{}", 0o644)
+	if err := os.Symlink("main.go", filepath.Join(dir, "link.go")); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", "main.go", "run.sh", "gone.txt", ".gitignore", "link.go", ".feanor/answers.json")
+	if err := os.Remove(filepath.Join(dir, "gone.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	src, err := Select(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !src.Git {
+		t.Error("Git = false in a repository")
+	}
+	// Ignored and untracked files stay out; tracked ones are read.
+	if got, want := paths(src), []string{".gitignore", "main.go", "run.sh"}; !slices.Equal(got, want) {
+		t.Errorf("files = %v, want %v", got, want)
+	}
+	if !src.Files["run.sh"].Executable || src.Files["main.go"].Executable {
+		t.Errorf("executable bits: run.sh %v, main.go %v", src.Files["run.sh"].Executable, src.Files["main.go"].Executable)
+	}
+	sk := skipped(src)
+	for p, want := range map[string]string{"gone.txt": "missing", "link.go": "symlink", ".feanor/answers.json": "metadata"} {
+		if !strings.Contains(sk[p], want) {
+			t.Errorf("skip %s = %q, want it to mention %q", p, sk[p], want)
+		}
+	}
+
+	// A subdirectory of a repository is its own source.
+	write(t, dir, "svc/a.txt", "a", 0o644)
+	gitIn(t, dir, "add", "svc/a.txt")
+	sub, err := Select(t.Context(), filepath.Join(dir, "svc"))
+	if err != nil || !slices.Equal(paths(sub), []string{"a.txt"}) {
+		t.Errorf("subdirectory: %v, %v", paths(sub), err)
+	}
+
+	// A project inside a repository that tracks none of it is walked.
+	write(t, dir, "new/b.txt", "b", 0o644)
+	fresh, err := Select(t.Context(), filepath.Join(dir, "new"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.Git || !slices.Equal(paths(fresh), []string{"b.txt"}) {
+		t.Errorf("untracked subdirectory: git %v, %v", fresh.Git, paths(fresh))
+	}
+
+	// The index's mode, not the disk's, says whether a file is executable.
+	for p, mode := range map[string]os.FileMode{"run.sh": 0o644, "main.go": 0o755} {
+		if err := os.Remove(filepath.Join(dir, p)); err != nil {
+			t.Fatal(err)
+		}
+		write(t, dir, p, string(src.Files[p].Content), mode)
+	}
+	again, err := Select(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.Files["run.sh"].Executable || again.Files["main.go"].Executable {
+		t.Errorf("index modes: run.sh %v, main.go %v", again.Files["run.sh"].Executable, again.Files["main.go"].Executable)
+	}
+}
+
+// GIT_DIR and friends, set when this runs from a git hook, must not point
+// git at another repository than the source's.
+func TestSelectIgnoresRepoEnv(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	dir, other := t.TempDir(), t.TempDir()
+	write(t, dir, "main.go", "package main\n", 0o644)
+	write(t, other, "elsewhere.txt", "x", 0o644)
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", "main.go")
+	gitIn(t, other, "init", "-q")
+	gitIn(t, other, "add", "elsewhere.txt")
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	t.Setenv("GIT_WORK_TREE", other)
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(other, ".git", "index"))
+
+	src, err := Select(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !src.Git || !slices.Equal(paths(src), []string{"main.go"}) {
+		t.Errorf("git %v, files %v; want dir's own main.go", src.Git, paths(src))
+	}
+}
+
+func TestSelectWalk(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "main.go", "package main\n", 0o644)
+	write(t, dir, "node_modules/x/index.js", "x", 0o644)
+	write(t, dir, "web/dist/app.js", "x", 0o644)
+	write(t, dir, "web/src/app.ts", "x", 0o644)
+	write(t, dir, ".DS_Store", "x", 0o644)
+	write(t, dir, ".feanor/answers.json", "{}", 0o644)
+	src, err := Select(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.Git {
+		t.Error("Git = true outside a repository")
+	}
+	if got, want := paths(src), []string{"main.go", "web/src/app.ts"}; !slices.Equal(got, want) {
+		t.Errorf("files = %v, want %v", got, want)
+	}
+	if _, ok := skipped(src)[".feanor/answers.json"]; !ok {
+		t.Errorf("skipped = %v, want the answers file", src.Skipped)
+	}
+}
+
+func TestCompare(t *testing.T) {
+	src := &Source{
+		Files: map[string]File{
+			"same.txt":   {Content: []byte("a\nb\n")},
+			"edited.txt": {Content: []byte("a\nsource line\nc\n")},
+			"mode.sh":    {Content: []byte("x"), Executable: true},
+			"lost.txt":   {Content: []byte("x")},
+		},
+		Skipped: []Skip{{Path: "deleted.txt", Reason: "missing"}},
+	}
+	rt := Compare(src, []templates.File{
+		{Path: "same.txt", Content: []byte("a\nb\n")},
+		{Path: "edited.txt", Content: []byte("a\nrendered line\nc\n")},
+		{Path: "mode.sh", Content: []byte("x")},
+		{Path: "extra.txt", Content: []byte("x")},
+		{Path: "deleted.txt", Content: []byte("x")},
+		{Path: templates.AnswersPath, Content: []byte("{}")},
+	})
+	if !slices.Equal(rt.Lost, []string{"lost.txt"}) || !slices.Equal(rt.Extra, []string{"extra.txt"}) {
+		t.Errorf("lost %v, extra %v", rt.Lost, rt.Extra)
+	}
+	want := []Change{
+		{Path: "edited.txt", Line: 2, Source: "source line\n", Render: "rendered line\n"},
+		{Path: "mode.sh", Executable: true},
+	}
+	if !slices.Equal(rt.Changed, want) {
+		t.Errorf("changed = %+v, want %+v", rt.Changed, want)
+	}
+	if rt.OK() {
+		t.Error("OK with differences")
+	}
+	if !(Compare(&Source{Files: map[string]File{"a": {Content: []byte("x")}}}, []templates.File{{Path: "a", Content: []byte("x")}})).OK() {
+		t.Error("identical files not OK")
+	}
+
+	long := strings.Repeat("é", maxLine) // two bytes each: the cut lands mid-rune
+	ch := Compare(&Source{Files: map[string]File{"a": {Content: []byte(long)}}}, []templates.File{{Path: "a", Content: []byte("x")}}).Changed[0]
+	if !strings.HasSuffix(ch.Source, "…") || len(ch.Source) > maxLine+len("…") || !strings.ContainsRune(ch.Source, 'é') || strings.ContainsRune(ch.Source, '�') {
+		t.Errorf("cut line = %q", ch.Source)
+	}
+}
+
+func TestVariants(t *testing.T) {
+	for v, want := range map[string][]string{
+		"billing-api": {"billing-api", "billing_api", "BillingApi", "billingApi", "BILLING_API"},
+		"payments":    {"payments", "Payments", "PAYMENTS"},
+		"8081":        {"8081"},
+	} {
+		if got := Variants(v); !slices.Equal(got, want) {
+			t.Errorf("Variants(%q) = %v, want %v", v, got, want)
+		}
+	}
+}
+
+func TestLeaks(t *testing.T) {
+	values := []Value{
+		{Input: "name", Original: "billing-api", Sample: "zq-name-1"},
+		{Input: "port", Original: "8081", Sample: "8082"},
+	}
+	rendered := []templates.File{
+		{Path: "zq-name-1/main.go", Content: []byte("package main\n// BillingApi client\nconst port = 8082\n")},
+		{Path: "billing_api/x.go", Content: []byte("x")},
+		{Path: ".github/workflows/ci.yml", Content: []byte("uses: actions/checkout@a8081f\nimage: x@sha256:98081\nport: 8081\n")},
+		{Path: "README.md", Content: []byte("no leaks\n")},
+		{Path: templates.AnswersPath, Content: []byte(`{"name":"billing-api"}`)},
+	}
+	got := Leaks(rendered, values, nil)
+	want := []Leak{
+		// Reported at the source path, sample values mapped back.
+		{Path: "billing-api/main.go", Input: "name", Value: "BillingApi", Line: 2},
+		{Path: "billing_api/x.go", Input: "name", Value: "billing_api", Line: 0},
+		// Inside a SHA or digest it doesn't count; on its own it does.
+		{Path: ".github/workflows/ci.yml", Input: "port", Value: "8081", Line: 3},
+	}
+	if !slices.Equal(got.Leaks, want) || got.Kept != 0 {
+		t.Errorf("leaks = %+v (kept %d), want %+v", got.Leaks, got.Kept, want)
+	}
+
+	keeps := []Keep{{Value: "BillingApi", Path: "billing-api/*.go"}, {Value: "8081", Path: "*.md"}}
+	got = Leaks(rendered, values, keeps)
+	if len(got.Leaks) != 2 || got.Kept != 1 {
+		t.Errorf("with keeps: %+v, kept %d; want 2 leaks and 1 kept", got.Leaks, got.Kept)
+	}
+}
+
+func TestParseKeep(t *testing.T) {
+	for in, want := range map[string]Keep{
+		"payments:README.md":                 {Value: "payments", Path: "README.md"},
+		"https://pay.example:8443:docs/*.md": {Value: "https://pay.example:8443", Path: "docs/*.md"},
+	} {
+		if got, err := ParseKeep(in); err != nil || got != want {
+			t.Errorf("ParseKeep(%q) = %+v, %v; want %+v", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"payments", ":README.md", "payments:", "payments:[x"} {
+		if _, err := ParseKeep(bad); err == nil {
+			t.Errorf("ParseKeep(%q) accepted", bad)
+		}
+	}
+}
+
+func TestLeaksHexRun(t *testing.T) {
+	values := []Value{{Input: "owner", Original: "feed", Sample: "zq-owner"}, {Input: "port", Original: "8081", Sample: "8082"}}
+	rendered := []templates.File{{Path: "a.txt", Content: []byte("feedback\nsha256:a8081f\n")}}
+	want := []Leak{{Path: "a.txt", Input: "owner", Value: "feed", Line: 1}}
+	if got := Leaks(rendered, values, nil); !slices.Equal(got.Leaks, want) {
+		t.Errorf("leaks = %+v, want %+v", got.Leaks, want)
+	}
+}
