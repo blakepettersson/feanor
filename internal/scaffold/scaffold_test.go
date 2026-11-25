@@ -551,7 +551,7 @@ func (r *readerProvider) ReadFile(_ context.Context, _, path string) ([]byte, er
 func TestLinkRepo(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC)
-	newDraft := func(t *testing.T) (*Service, *catalog.MemoryStore, *readerProvider, catalog.Project) {
+	draftService := func(t *testing.T) (*Service, *catalog.MemoryStore, *readerProvider, catalog.Project) {
 		t.Helper()
 		svc, _, store, _ := newService(t)
 		store.Now = func() time.Time { return now }
@@ -578,7 +578,7 @@ func TestLinkRepo(t *testing.T) {
 	}
 
 	t.Run("checked through a provider", func(t *testing.T) {
-		svc, store, _, draft := newDraft(t)
+		svc, store, _, draft := draftService(t)
 		l, err := svc.LinkRepo(ctx, who, "Ledger", "https://github.com/acme/ledger")
 		if err != nil || !l.Verified || !strings.Contains(l.Note, "matches") {
 			t.Fatalf("link = %+v, %v", l, err)
@@ -597,7 +597,7 @@ func TestLinkRepo(t *testing.T) {
 		}
 	})
 	t.Run("answers that don't match", func(t *testing.T) {
-		svc, store, gh, draft := newDraft(t)
+		svc, store, gh, draft := draftService(t)
 		gh.answers = []byte(`{"template":"svc","version":"1.0.0","digest":"sha256:other","inputs":{"name":"ledger","owner":"o"}}`)
 		if _, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger"); !errors.Is(err, ErrRepoMismatch) {
 			t.Errorf("mismatch: %v", err)
@@ -615,7 +615,7 @@ func TestLinkRepo(t *testing.T) {
 		}
 	})
 	t.Run("a repository the provider can't see", func(t *testing.T) {
-		svc, _, gh, _ := newDraft(t)
+		svc, _, gh, _ := draftService(t)
 		gh.err = fmt.Errorf("%w: alice/ledger", gitprovider.ErrNotReadable)
 		l, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/alice/ledger")
 		if err != nil || l.Verified || !strings.Contains(l.Note, "can't read") || l.Project.RepoURL != "https://github.com/alice/ledger" {
@@ -623,32 +623,30 @@ func TestLinkRepo(t *testing.T) {
 		}
 	})
 	t.Run("a host no provider reads", func(t *testing.T) {
-		svc, _, _, _ := newDraft(t)
+		svc, _, _, _ := draftService(t)
 		l, err := svc.LinkRepo(ctx, who, "ledger", "https://gitlab.example/acme/ledger")
 		if err != nil || l.Verified || !strings.Contains(l.Note, "not checked") || l.Project.RepoURL != "https://gitlab.example/acme/ledger" {
 			t.Errorf("link = %+v, %v", l, err)
 		}
 	})
+	// The input checks themselves are TestCheckLinkInput; here, that
+	// LinkRepo applies them and looks the name up.
 	t.Run("refused inputs", func(t *testing.T) {
-		svc, _, _, _ := newDraft(t)
-		for _, tc := range []struct{ name, url, want string }{
-			{"ledger", "http://github.com/acme/ledger", "https URL"},
-			{"ledger", "https://tok@github.com/acme/ledger", "https URL"},
-			{"ledger", "https://github.com/acme/ledger?x=1", "https URL"},
-			{"ledger", "github.com/acme/ledger", "https URL"},
-			{"ledger", "https://gitlab.example/", "https URL"},
-			{"other", "https://github.com/acme/other", "no draft"},
-			{"", "https://github.com/acme/ledger", "name is required"},
-			{"  ", "https://github.com/acme/ledger", "name is required"},
-			{"ledger", "https://github.com/" + strings.Repeat("a", maxLinkURL), "too long"},
-		} {
-			if _, err := svc.LinkRepo(ctx, who, tc.name, tc.url); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("%s %s: %v, want %q", tc.name, tc.url, err, tc.want)
-			}
+		svc, _, _, _ := draftService(t)
+		if _, err := svc.LinkRepo(ctx, who, "ledger", "http://github.com/acme/ledger"); err == nil || !strings.Contains(err.Error(), "https URL") {
+			t.Errorf("an http URL: %v", err)
+		}
+		if _, err := svc.LinkRepo(ctx, who, "other", "https://github.com/acme/other"); !errors.Is(err, ErrNoDraft) {
+			t.Errorf("an unknown name: %v", err)
+		}
+		// An empty name would match every project in the lookup, so it must
+		// be refused before it.
+		if _, err := svc.LinkRepo(ctx, who, " ", "https://github.com/acme/ledger"); err == nil || !strings.Contains(err.Error(), "name is required") {
+			t.Errorf("an empty name: %v", err)
 		}
 	})
 	t.Run("a project with a repository isn't a draft", func(t *testing.T) {
-		svc, store, _, _ := newDraft(t)
+		svc, store, _, _ := draftService(t)
 		if err := store.PutProject(ctx, catalog.Project{ID: "prj_x", Name: "billing", RepoURL: "https://github.com/acme/billing"}); err != nil {
 			t.Fatal(err)
 		}
@@ -658,7 +656,7 @@ func TestLinkRepo(t *testing.T) {
 		}
 	})
 	t.Run("an expired draft frees its name", func(t *testing.T) {
-		svc, store, _, _ := newDraft(t)
+		svc, store, _, _ := draftService(t)
 		store.Now = func() time.Time { return now.Add(svc.DraftTTL) }
 		if _, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger"); !errors.Is(err, ErrNoDraft) {
 			t.Errorf("an expired draft was claimed: %v", err)
@@ -667,31 +665,4 @@ func TestLinkRepo(t *testing.T) {
 			t.Errorf("the name stayed taken: %v", err)
 		}
 	})
-}
-
-func TestDraftWithoutTTL(t *testing.T) {
-	ctx := context.Background()
-	now := time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC)
-	svc, _, store, _ := newService(t)
-	store.Now = func() time.Time { return now }
-	svc.Now = func() time.Time { return now }
-	svc.DraftTTL = 0
-	svc.Providers = map[string]gitprovider.Provider{"laptop": &downloadProvider{}}
-	svc.DefaultProvider = "laptop"
-	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "o"}, PreviewOptions{Directory: "/code"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := svc.Deliver(ctx, pv.PreviewID, "dev")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.Register(ctx); err != nil {
-		t.Fatal(err)
-	}
-	// Unset, the TTL falls back to the default rather than expiring the draft at once.
-	got, _ := store.ListProjects(ctx, catalog.Filter{Name: "ledger"})
-	if len(got) != 1 || got[0].DraftExpiresAt == nil || !got[0].DraftExpiresAt.Equal(now.Add(DefaultDraftTTL)) {
-		t.Errorf("draft = %+v", got)
-	}
 }

@@ -1,0 +1,218 @@
+package scaffold
+
+// This file is the package's functional core: the decisions the Service
+// methods in scaffold.go make, as pure functions over values. The methods
+// are the shell: they read the catalog, call providers, read the clock,
+// make IDs and append audit events, and ask these functions what to do.
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/blakepettersson/feanor/internal/catalog"
+	"github.com/blakepettersson/feanor/internal/gitprovider"
+	"github.com/blakepettersson/feanor/internal/templates"
+)
+
+// nameTaken says why name can't be used, given the catalog's projects of
+// that name (at most one is needed), or nil when it is free.
+func nameTaken(name string, existing []catalog.Project) error {
+	if len(existing) == 0 {
+		return nil
+	}
+	if e := existing[0]; e.State == catalog.StateClient && e.DraftExpiresAt != nil {
+		return fmt.Errorf("%w: %s (a draft on a caller's machine, holding the name until %s unless claimed with link_repo)",
+			ErrNameTaken, name, e.DraftExpiresAt.UTC().Format(time.RFC3339))
+	}
+	return fmt.Errorf("%w: %s (%s)", ErrNameTaken, name, existing[0].RepoURL)
+}
+
+// checkPreviewOptions bounds what the caller controls: a path, and a name
+// from list_providers.
+func checkPreviewOptions(provider, directory string) error {
+	if len(directory) > maxDirectory || len(provider) > maxProviderName {
+		return fmt.Errorf("provider or directory too long (at most %d and %d characters)", maxProviderName, maxDirectory)
+	}
+	return nil
+}
+
+// newPreview assembles what preview_project returns from a render and the
+// provider's plan for it.
+func newPreview(id string, r *templates.Rendered, providerName string, dest gitprovider.Destination) *Preview {
+	warnings := dest.Warnings
+	if warnings == nil {
+		warnings = []string{}
+	}
+	p := &Preview{
+		PreviewID: id, Template: r.Template, Version: r.Version, Digest: r.Digest,
+		Inputs: r.Inputs, Repo: r.Repo, KeyFiles: map[string]string{},
+		Provider: providerName, Destination: dest.Location, Warnings: warnings,
+		ArchiveDigest: dest.ArchiveDigest,
+	}
+	for _, f := range r.Files {
+		p.Files = append(p.Files, FileInfo{Path: f.Path, Bytes: len(f.Content)})
+		for _, k := range keyFiles {
+			if f.Path == k && len(f.Content) <= maxKeyFile {
+				p.KeyFiles[k] = string(f.Content)
+			}
+		}
+	}
+	return p
+}
+
+// maxKeyFile bounds a key file shown inline in a preview.
+const maxKeyFile = 4096
+
+// owner is the project's owner: by convention templates declare an "owner"
+// input; without one, the caller.
+func owner(r *templates.Rendered, createdBy string) string {
+	if o, _ := r.Inputs["owner"].(string); o != "" {
+		return o
+	}
+	return createdBy
+}
+
+// newProject is the catalog entry for a repository created from r.
+func newProject(id string, r *templates.Rendered, repoURL, createdBy string, now time.Time) catalog.Project {
+	return catalog.Project{
+		ID: id, Name: r.Repo.Name, Owner: owner(r, createdBy), RepoURL: repoURL,
+		TemplateName: r.Template, TemplateVersion: r.Version, TemplateDigest: r.Digest, Inputs: r.Inputs,
+		Source: catalog.SourceFeanor, CreatedBy: createdBy, CreatedAt: now,
+	}
+}
+
+// newDraft is the catalog entry for a project delivered to a caller's
+// machine: no repository yet, and dropped at now+ttl unless claimed. A
+// zero ttl would register a draft that is already expired, so it means the
+// default.
+func newDraft(id string, r *templates.Rendered, createdBy string, now time.Time, ttl time.Duration) catalog.Project {
+	if ttl <= 0 {
+		ttl = DefaultDraftTTL
+	}
+	expires := now.Add(ttl)
+	p := newProject(id, r, "", createdBy, now)
+	p.State, p.DraftExpiresAt = catalog.StateClient, &expires
+	return p
+}
+
+// createFailed is the error for a provider that failed to create a
+// repository. A repository it left half-made is outside the catalog, so the
+// caller is told to delete it before retrying.
+func createFailed(err error, repoURL string) error {
+	if repoURL == "" {
+		return err
+	}
+	return fmt.Errorf("repository %s was created but not finished, and it is not in the catalog; delete it before retrying: %w", repoURL, err)
+}
+
+// createFailedDetails are the project.create_failed audit details.
+func createFailedDetails(err error, repoURL string, t *templates.Template, providerName string) map[string]any {
+	details := map[string]any{"error": err.Error(), "template": t.Ref(), "provider": providerName}
+	if repoURL != "" {
+		details["repo_url"] = repoURL
+	}
+	return details
+}
+
+// createdDetails are the project.create audit details.
+func createdDetails(p catalog.Project, t *templates.Template, providerName string, warnings []string) map[string]any {
+	details := map[string]any{"name": p.Name, "repo_url": p.RepoURL, "template": t.Ref(), "digest": t.Digest, "provider": providerName}
+	addOrigin(details, t.Origin)
+	if len(warnings) > 0 {
+		details["warnings"] = warnings
+	}
+	return details
+}
+
+// deliveryDetails are the project.delivery_created audit details.
+func deliveryDetails(name string, t *templates.Template, providerName string, d *gitprovider.Download) map[string]any {
+	return map[string]any{
+		"name": name, "template": t.Ref(), "digest": t.Digest, "provider": providerName,
+		"archive_digest": d.Digest, "expires_at": d.ExpiresAt.UTC().Format(time.RFC3339),
+	}
+}
+
+// draftDetails are the project.draft audit details.
+func draftDetails(p catalog.Project, t *templates.Template, providerName string) map[string]any {
+	details := map[string]any{
+		"name": p.Name, "template": t.Ref(), "digest": t.Digest, "provider": providerName,
+		"draft_expires_at": p.DraftExpiresAt.UTC().Format(time.RFC3339),
+	}
+	addOrigin(details, t.Origin)
+	return details
+}
+
+// addOrigin records which package served a template, and who signed it:
+// the content digest alone can't be looked up in a registry or tied to a
+// signature.
+func addOrigin(details map[string]any, o templates.Origin) {
+	if o.ManifestDigest == "" {
+		return
+	}
+	details["package_repository"] = o.Repository
+	details["manifest_digest"] = o.ManifestDigest
+	if o.Signer != "" {
+		details["signer"] = o.Signer
+	}
+}
+
+// checkLinkInput validates link_repo's inputs before anything is looked up.
+func checkLinkInput(name, repoURL string) error {
+	// An empty Filter.Name matches every project, so it must be refused here.
+	if strings.TrimSpace(name) == "" {
+		return errors.New("name is required: the draft project's name, as list_projects shows it")
+	}
+	if len(name) > maxLinkName || len(repoURL) > maxLinkURL {
+		return fmt.Errorf("name or repo_url too long (at most %d and %d characters)", maxLinkName, maxLinkURL)
+	}
+	u, err := url.Parse(repoURL)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.Trim(u.Path, "/") == "" {
+		return fmt.Errorf("repo_url %q must be an https URL of a repository, with no credentials or query, e.g. https://github.com/acme/ledger", repoURL)
+	}
+	return nil
+}
+
+// claimable picks the draft link_repo claims from the catalog's projects of
+// that name.
+func claimable(name string, found []catalog.Project) (catalog.Project, error) {
+	if len(found) == 0 {
+		return catalog.Project{}, fmt.Errorf("%w: %q", ErrNoDraft, name)
+	}
+	if found[0].State != catalog.StateClient {
+		return catalog.Project{}, fmt.Errorf("%w: %q is already linked to %s", ErrNoDraft, found[0].Name, found[0].RepoURL)
+	}
+	return found[0], nil
+}
+
+// linked is the draft p claimed for repoURL: a project like any other.
+func linked(p catalog.Project, repoURL string) catalog.Project {
+	p.RepoURL, p.State, p.DraftExpiresAt = repoURL, "", nil
+	return p
+}
+
+// compareAnswers checks a repository's .feanor/answers.json against the
+// draft it claims to be.
+func compareAnswers(b []byte, p catalog.Project) error {
+	var a templates.Answers
+	if err := json.Unmarshal(b, &a); err != nil {
+		return fmt.Errorf("%w: %s isn't valid JSON: %w", ErrRepoMismatch, templates.AnswersPath, err)
+	}
+	if a.Template != p.TemplateName || a.Version != p.TemplateVersion || a.Digest != p.TemplateDigest || !sameJSON(a.Inputs, p.Inputs) {
+		return fmt.Errorf("%w: it says %s@%s (%s), the draft is %s@%s (%s), or the inputs differ", ErrRepoMismatch,
+			a.Template, a.Version, a.Digest, p.TemplateName, p.TemplateVersion, p.TemplateDigest)
+	}
+	return nil
+}
+
+// sameJSON compares inputs as JSON, since the catalog and the answers file
+// decode numbers and nested values the same way only after a round trip.
+func sameJSON(a, b map[string]any) bool {
+	ja, errA := json.Marshal(a)
+	jb, errB := json.Marshal(b)
+	return errA == nil && errB == nil && bytes.Equal(ja, jb)
+}
