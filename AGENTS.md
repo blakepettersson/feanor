@@ -16,8 +16,7 @@ The developer starting a project. Success = from "I need a new service" to a wor
 ```
 cmd/feanor/                 cobra CLI: `serve` (flags, wiring, stdio or Streamable HTTP), `templates validate|render|schema|push|init` (`render --compare`), `version`
 internal/templates/        manifest parsing (YAML), input validation, deterministic rendering, Check, template sources
-internal/templates/oci/    OCI template packages: Source (background refresh, resolve, verify, pull, unpack with limits, cache by digest), Push
-internal/kube/             the ONLY package importing client-go: watches Package resources, feeds their refs to oci.Source, writes their status under a Lease
+internal/templates/oci/    OCI template packages: Source (background refresh, resolve, verify, pull, unpack with limits, cache by digest), Push, the packages file (parse, edit, follow)
 internal/templatise/       templates made from, and checked against, an existing project: source selection (git tracked files or a walk), init's rewrite plan, secret detection (gitleaks' rules, embedded as gitleaks.json), round trip, leak check
 internal/scaffold/         the use case: ListTemplates, Preview, Create
 internal/catalog/          Project, Store interface, MemoryStore, audit events
@@ -34,7 +33,7 @@ e2e/                       separate Go module: Docker-backed tests (testcontaine
 tools/                     separate Go module for dev tools run with `go tool -modfile=tools/go.mod` (goreleaser), so their dependencies stay out of feanor's go.mod
 ```
 
-Dependency direction: `mcpserver` → `scaffold` → `templates`, `catalog`, `gitprovider`, `principal`; `kube` → `templates/oci`; `templatise` → `templates`, `bundle`; `delivery` → `gitprovider`, `bundle` (wired in by `cmd/feanor`, so `scaffold` never imports it), and `catalog/postgres` → `delivery` for its Store. Core packages must not import the MCP SDK, and only `kube` imports client-go.
+Dependency direction: `mcpserver` → `scaffold` → `templates`, `catalog`, `gitprovider`, `principal`; `templatise` → `templates`, `bundle`; `delivery` → `gitprovider`, `bundle` (wired in by `cmd/feanor`, so `scaffold` never imports it), and `catalog/postgres` → `delivery` for its Store. Core packages must not import the MCP SDK.
 
 ## Commands
 
@@ -48,7 +47,7 @@ make secret-rules           # refresh internal/templatise/gitleaks.json from a g
 make release-snapshot       # goreleaser (tools/go.mod, .goreleaser.yaml) into dist/ without publishing or signing; refuses an existing dist/. A v* tag releases (.github/workflows/release.yml): the bundled templates as signed packages plus packages.yaml, then the binaries
 make run                    # stdio server with local provider and in-memory catalog
 make run-http               # Streamable HTTP on :8080/mcp
-make dev                    # Tilt harness: Package CRD + Packages in your local cluster, in-memory registry, feanor at :8090/mcp (Tiltfile; FEANOR_DEV_PACKAGES=release [FEANOR_DEV_VERIFY=1] serves the released, signed packages)
+make dev                    # Tilt harness, no cluster: in-memory registry, .dev/packages.yaml, feanor at :8090/mcp (Tiltfile; FEANOR_DEV_PACKAGES=release [FEANOR_DEV_VERIFY=1] serves the released, signed packages)
 make build && claude mcp add --transport stdio feanor -- "$PWD/bin/feanor" serve --templates "$PWD/templates" --out "$PWD/out"
 ```
 
@@ -60,9 +59,9 @@ make build && claude mcp add --transport stdio feanor -- "$PWD/bin/feanor" serve
 - Every generated project gets `.feanor/answers.json` (template, version, digest, inputs). It powers upgrades and rediscovery.
 - **Storage**: Postgres (CloudNativePG in-cluster). `DATABASE_URL` unset → in-memory store for local dev.
 - **Migrations**: goose v3, SQL files in `internal/catalog/postgres/migrations/` (`NNNNN_name.sql`), applied by every replica on start under a Postgres advisory lock. Forward-only: no `-- +goose Down`, and never edit an applied migration; add a new one. `TestMigrationFiles` enforces the naming and Up-only rules.
-- **Kubernetes**: client-go, only in `internal/kube`. `Package` resources are namespaced and read from the server's own namespace only, so other namespaces can't add templates; the API group is `feanor.blakepettersson.github.io`.
-- **OCI for anything authored** (templates, later policies/prompts). `templates.Source` is the seam: `oci.Source` pulls packages and, with `--trust-policy`, verifies their Sigstore signatures; `DirSource` reads a directory, a local, unsigned dev mode that `serve` allows only over stdio or on loopback (or with `--allow-local-on-network`). Anything real serves packages, even from a local registry; the image holds no templates. Signing is optional, never required: the server either verifies against a trust policy or, with an explicit `--allow-unsigned`, serves packages unverified. In-cluster, a `Package` custom resource (a reference, optionally pinned by digest, promoted by GitOps) installs each package. The server watches them, resolves each reference to a digest once, and verifies and pulls that same digest itself; templates are not mounted as image volumes, because a pod's volumes are fixed at start and one failed pull blocks the pod.
-- **Template identity**: `Template.Digest` is the content digest and stays the same whatever source served the files. A package's manifest digest (what cosign signs) is recorded beside it in `Template.Origin` and the create audit event, never in its place. A package's manifest `name` must match its `Package` name.
+- **No Kubernetes API.** Feanor runs in a cluster but never calls it: no CRDs, no client-go, no service account token. Configuration is files (a ConfigMap in-cluster), so the same deployment works on any host.
+- **OCI for anything authored** (templates, later policies/prompts). `templates.Source` is the seam: `oci.Source` pulls packages and, with `--trust-policy`, verifies their Sigstore signatures; `DirSource` reads a directory, a local, unsigned dev mode that `serve` allows only over stdio or on loopback (or with `--allow-local-on-network`). Anything real serves packages, even from a local registry; the image holds no templates. Signing is optional, never required: the server either verifies against a trust policy or, with an explicit `--allow-unsigned`, serves packages unverified. A packages file (`--packages`: a list of references, each optionally pinned by digest, promoted by GitOps; a ConfigMap in-cluster) lists the packages to serve. The server re-reads it as it changes (polling, since a ConfigMap update swaps a symlink), refuses a broken edit whole and keeps the last good set, resolves each reference to a digest once, and verifies and pulls that same digest itself; templates are not mounted as image volumes, because a pod's volumes are fixed at start and one failed pull blocks the pod.
+- **Template identity**: `Template.Digest` is the content digest and stays the same whatever source served the files. A package's manifest digest (what cosign signs) is recorded beside it in `Template.Origin` and the create audit event, never in its place. A package's manifest `name` must match its repository's last path segment.
 - **No authn/authz in the MVP.** All identity goes through `principal.Resolver`; tools never read credentials. The HTTP endpoint must not be exposed publicly; it listens on loopback by default and rejects cross-origin browser requests. Repos are created with one configured token (personal locally, bot in-cluster).
 - **Out of scope for v1**: operational actions (restart, scale, provision DBs), approvals, policy engine, scorecards.
 
@@ -164,7 +163,7 @@ When a task produced a diff, ask the user once, briefly, whether to run a code r
 
 ## Next steps (in build-plan order)
 
-1. **OCI template source** (design doc: "Template packages in the server"): done. `oci.Source` refreshes in the background, resolves tags to digests, verifies keyless Sigstore bundles with `--trust-policy` (`--allow-unsigned` stays a permanent mode), and records the package in the create audit event. Packages come from `--template-ref` or from `Package` resources (`--watch-packages`, group `feanor.blakepettersson.github.io`, the server's own namespace only); the replica holding the `feanor-package-status` Lease writes each Package's status. Possibly later: key-based signatures; the overlay `base` field; a signed CI run proving keyless verification end to end.
+1. **OCI template source** (design doc: "Template packages in the server"): done. `oci.Source` refreshes in the background, resolves tags to digests, verifies keyless Sigstore bundles with `--trust-policy` (`--allow-unsigned` stays a permanent mode), and records the package in the create audit event. Packages come from a packages file (`--packages`, followed as it changes) or `--template-ref`. Possibly later: reporting each package's state through MCP (`list_templates`); key-based signatures; the overlay `base` field; a signed CI run proving keyless verification end to end.
 2. **GitHub polish**: branch protection, team permissions from the `owner` input, a GitHub App token source.
 3. **Discovery**: a GitHub/GitLab connector that imports existing repos (read `.feanor/answers.json` when present), the claims model (source, observed_at, confidence), `search`, richer `get_context_for`.
 4. **Drift and upgrades**: `propose_upgrade` (re-render old and new versions with stored inputs, open the diff as a PR). Re-rendering the old version needs its exact package: store the package repository and manifest digest per project (a catalog column and/or `.feanor/answers.json`, keeping previews deterministic) so the build can be fetched again.

@@ -543,16 +543,16 @@ func TestTemplateSourceFlags(t *testing.T) {
 		{"refs with --allow-unsigned", serveOptions{templateRefs: ref, allowUnsigned: true, resolveInterval: time.Minute}, ""},
 		{"refs with --trust-policy", serveOptions{templateRefs: ref, trustPolicy: "trust.yaml", resolveInterval: time.Minute}, ""},
 		{"not both modes", serveOptions{templateRefs: ref, trustPolicy: "trust.yaml", allowUnsigned: true, resolveInterval: time.Minute}, "need one of --trust-policy"},
-		{"watch needs a mode", serveOptions{watchPackages: true, resolveInterval: time.Minute}, "need one of --trust-policy"},
-		{"watch with --allow-unsigned", serveOptions{watchPackages: true, allowUnsigned: true, resolveInterval: time.Minute}, ""},
-		{"watch with a namespace", serveOptions{watchPackages: true, packagesNS: "feanor", allowUnsigned: true, resolveInterval: time.Minute}, ""},
-		{"namespace without watch", serveOptions{packagesNS: "feanor"}, "applies only to --watch-packages"},
-		{"trust policy alone", serveOptions{trustPolicy: "trust.yaml"}, "apply only to --template-ref or --watch-packages"},
-		{"allow-unsigned alone", serveOptions{allowUnsigned: true}, "apply only to --template-ref or --watch-packages"},
+		{"file needs a mode", serveOptions{packagesFile: "packages.yaml", resolveInterval: time.Minute}, "need one of --trust-policy"},
+		{"file with --allow-unsigned", serveOptions{packagesFile: "packages.yaml", allowUnsigned: true, resolveInterval: time.Minute}, ""},
+		{"file with --trust-policy", serveOptions{packagesFile: "packages.yaml", trustPolicy: "trust.yaml", resolveInterval: time.Minute}, ""},
+		{"trust policy alone", serveOptions{trustPolicy: "trust.yaml"}, "apply only to --packages or --template-ref"},
+		{"allow-unsigned alone", serveOptions{allowUnsigned: true}, "apply only to --packages or --template-ref"},
 		{"templates and refs", serveOptions{templateRefs: ref, allowUnsigned: true, resolveInterval: time.Minute, templatesSet: true}, "choose one template source"},
-		{"templates and watch", serveOptions{watchPackages: true, allowUnsigned: true, resolveInterval: time.Minute, templatesSet: true}, "choose one template source"},
-		{"refs and watch", serveOptions{templateRefs: ref, watchPackages: true, allowUnsigned: true, resolveInterval: time.Minute}, "choose one template source"},
+		{"templates and file", serveOptions{packagesFile: "packages.yaml", allowUnsigned: true, resolveInterval: time.Minute, templatesSet: true}, "choose one template source"},
+		{"refs and file", serveOptions{templateRefs: ref, packagesFile: "packages.yaml", allowUnsigned: true, resolveInterval: time.Minute}, "choose one template source"},
 		{"interval must be positive", serveOptions{templateRefs: ref, allowUnsigned: true}, "must be positive"},
+		{"file interval must be positive", serveOptions{packagesFile: "packages.yaml", allowUnsigned: true}, "must be positive"},
 	} {
 		tc.o.transport, tc.o.providers = "stdio", []string{"local"}
 		err := tc.o.validate()
@@ -577,64 +577,50 @@ func TestTemplatesPushChecksBeforeContactingARegistry(t *testing.T) {
 			t.Errorf("%s: err = %v, want %q", tc.ref, err, tc.want)
 		}
 	}
-	// A --package-out under a file can't be written, and is refused first.
+	goService := filepath.Join("..", "..", "templates", "go-service")
+	// A --packages under a file can't be written, and is refused first.
 	file := filepath.Join(t.TempDir(), "file")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := run(t, "templates", "push", filepath.Join("..", "..", "templates", "go-service"), "127.0.0.1:9/acme/go-service",
-		"--package-out", filepath.Join(file, "go-service.yaml"))
-	if err == nil || !strings.Contains(err.Error(), "--package-out") || strings.Contains(err.Error(), "127.0.0.1:9") {
-		t.Errorf("--package-out under a file: %v", err)
+	_, err := run(t, "templates", "push", goService, "127.0.0.1:9/acme/go-service", "--packages", filepath.Join(file, "packages.yaml"))
+	if err == nil || !strings.Contains(err.Error(), "--packages") || strings.Contains(err.Error(), "127.0.0.1:9") {
+		t.Errorf("--packages under a file: %v", err)
+	}
+	// So is a packages file that doesn't parse: push won't rewrite it.
+	broken := filepath.Join(t.TempDir(), "packages.yaml")
+	if err := os.WriteFile(broken, []byte("packages:\n  - ref: ghcr.io/acme/no-tag\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = run(t, "templates", "push", goService, "127.0.0.1:9/acme/go-service", "--packages", broken)
+	if err == nil || !strings.Contains(err.Error(), "packages[0]") || strings.Contains(err.Error(), "127.0.0.1:9") {
+		t.Errorf("--packages naming a broken file: %v", err)
 	}
 	// A missing directory is made before the push (which then fails here,
-	// with no registry).
-	missing := filepath.Join(t.TempDir(), "deploy", "packages")
-	_, err = run(t, "templates", "push", filepath.Join("..", "..", "templates", "go-service"), "127.0.0.1:9/acme/go-service",
-		"--package-out", filepath.Join(missing, "go-service.yaml"))
+	// with no registry), and an empty file is fine.
+	missing := filepath.Join(t.TempDir(), "deploy", "feanor")
+	_, err = run(t, "templates", "push", goService, "127.0.0.1:9/acme/go-service", "--packages", filepath.Join(missing, "packages.yaml"))
 	if info, statErr := os.Stat(missing); statErr != nil || !info.IsDir() || err == nil || !strings.Contains(err.Error(), "127.0.0.1:9") {
-		t.Errorf("--package-out into a missing directory: %v (dir: %v)", err, statErr)
+		t.Errorf("--packages into a missing directory: %v (dir: %v)", err, statErr)
+	}
+	if _, err = run(t, "templates", "push", goService, "127.0.0.1:9/acme/go-service", "--packages", file); err == nil || !strings.Contains(err.Error(), "127.0.0.1:9") {
+		t.Errorf("--packages naming an empty file: %v, want it to get as far as the registry", err)
 	}
 	// A template that fails its checks makes no directory.
 	bad := filepath.Join(t.TempDir(), "made")
-	if _, err := run(t, "templates", "push", t.TempDir(), "127.0.0.1:9/acme/go-service",
-		"--package-out", filepath.Join(bad, "go-service.yaml")); err == nil {
+	if _, err := run(t, "templates", "push", t.TempDir(), "127.0.0.1:9/acme/go-service", "--packages", filepath.Join(bad, "packages.yaml")); err == nil {
 		t.Error("pushed an empty template")
 	}
 	if _, err := os.Stat(bad); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a failed push left %s: %v", bad, err)
 	}
-	// So is a --package-out that is itself a directory.
-	_, err = run(t, "templates", "push", filepath.Join("..", "..", "templates", "go-service"), "127.0.0.1:9/acme/go-service",
-		"--package-out", t.TempDir())
+	// Nor is a --packages that is itself a directory.
+	_, err = run(t, "templates", "push", goService, "127.0.0.1:9/acme/go-service", "--packages", t.TempDir())
 	if err == nil || !strings.Contains(err.Error(), "is a directory") {
-		t.Errorf("--package-out naming a directory: %v", err)
+		t.Errorf("--packages naming a directory: %v", err)
 	}
-	if _, err := run(t, "templates", "push", filepath.Join("..", "..", "templates", "go-service"), "127.0.0.1:9/acme/go-service", "--package-tag-only"); err == nil || !strings.Contains(err.Error(), "needs --package-out") {
-		t.Errorf("--package-tag-only alone: %v", err)
-	}
-}
-
-func TestWithCause(t *testing.T) {
-	watch := errors.New("watching Package resources: gone")
-	other := errors.New("listen: address in use")
-	for _, tc := range []struct {
-		name       string
-		err, cause error
-		want       error
-	}{
-		{"http: nil error", nil, watch, watch},
-		{"stdio: bare Canceled", context.Canceled, watch, watch},
-		{"own error wins", other, watch, other},
-		{"signal keeps nil", nil, context.Canceled, nil},
-		{"signal keeps Canceled", context.Canceled, context.Canceled, context.Canceled},
-		{"no cause", other, nil, other},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := withCause(tc.err, tc.cause); !errors.Is(got, tc.want) || (got == nil) != (tc.want == nil) {
-				t.Errorf("withCause(%v, %v) = %v, want %v", tc.err, tc.cause, got, tc.want)
-			}
-		})
+	if _, err := run(t, "templates", "push", goService, "127.0.0.1:9/acme/go-service", "--tag-only"); err == nil || !strings.Contains(err.Error(), "needs --packages") {
+		t.Errorf("--tag-only alone: %v", err)
 	}
 }
 

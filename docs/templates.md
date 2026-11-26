@@ -323,11 +323,11 @@ Ask: *"Preview a my-service called demo owned by platform."* Then check how the 
 
 ## Publishing
 
-A server others use serves OCI template packages (`--template-ref`, or `Package` resources with `--watch-packages`): pinned by digest, verifiable, and promoted through GitOps. The image holds no templates.
+A server others use serves OCI template packages, listed in a packages file (`--packages`) or named by `--template-ref`: pinned by digest, verifiable, and promoted through GitOps. The image holds no templates.
 
 **A directory** (`--templates`) is for developing templates on your own machine: edit a file and the next preview uses it, with nothing to push. It is a local, unsigned dev mode, so `feanor serve` allows it only over stdio or on a loopback address (or with `--allow-local-on-network`, for a container published to localhost). To run the whole package flow locally, `make dev` pushes the bundled templates to a local registry as you edit them.
 
-**The bundled templates** are published with each Feanor release, as signed packages on GHCR, with a `packages.yaml` of their `Package` resources pinned by digest; `deploy/k8s` trusts their signer (see the README, Releases). Your own templates follow the same path from your own pipeline: `push --package-out`, `cosign sign`, and your workflow added as a signer in the trust policy.
+**The bundled templates** are published with each Feanor release, as signed packages on GHCR, with a `packages.yaml` listing them pinned by digest; `deploy/k8s` trusts their signer (see the README, Releases). Your own templates follow the same path from your own pipeline: `push --packages`, `cosign sign`, and your workflow added as a signer in the trust policy.
 
 **Your own OCI template packages** are published independently of Feanor releases:
 
@@ -339,32 +339,28 @@ feanor templates push templates/python-service ghcr.io/acme/feanor-templates/pyt
 
 `push` validates the template first, tags it with its `version` unless the reference names a tag, and prints a pinned reference.
 
-**A released version is never replaced.** When the tag is the template's `version`, or the version recorded by the build it names now (so `1.0.1` can't be pushed to `:1.0.0`), and it already names a different build, `push` refuses: bump `version` in `feanor.yaml` instead, since previews and pinned `Package`s name that version's build. Pushing the same template again is fine (packing is reproducible, so it gives the same digest), other tags such as `dev` move as usual, and `--force` moves a version tag anyway (without looking it up, for a registry that refuses the lookup). The check is best-effort: registries can't move a tag only if it is unchanged, so two pushes racing for an unused version can both succeed.
+**A released version is never replaced.** When the tag is the template's `version`, or the version recorded by the build it names now (so `1.0.1` can't be pushed to `:1.0.0`), and it already names a different build, `push` refuses: bump `version` in `feanor.yaml` instead, since previews and pinned packages files name that version's build. Pushing the same template again is fine (packing is reproducible, so it gives the same digest), other tags such as `dev` move as usual, and `--force` moves a version tag anyway (without looking it up, for a registry that refuses the lookup). The check is best-effort: registries can't move a tag only if it is unchanged, so two pushes racing for an unused version can both succeed.
 
-**`--package-out FILE`** (making its directory if needed) also writes the `Package` resource that installs the template (below), pinned to the digest it just pushed, ready to commit to the repository your GitOps tool applies; `--package-tag-only` leaves the digest out, so the server follows the tag instead. It leaves out the namespace, which that repository sets:
+**`--packages FILE`** also sets the template's entry in a packages file (below), pinned to the digest it just pushed, ready to commit to the repository your deployment reads it from: the template's existing entry is replaced, or one is added, keeping the rest of the file and its comments. A missing file (and its directory) is made; one that doesn't parse is refused before anything is pushed. `--tag-only` leaves the digest out, so the server follows the tag instead:
 
 ```sh
 feanor templates push templates/python-service ghcr.io/acme/feanor-templates/python-service \
-  --package-out deploy/packages/python-service.yaml
+  --packages deploy/feanor/packages.yaml
 ```
 
 Plain oras produces the same package: `oras push --artifact-type application/vnd.feanor.template.v1 REF python-service/`, run from the directory that contains `python-service/`. (Its manifest records when it was pushed, so its digest differs from `feanor templates push`'s, and a version first published with oras needs `--force` to push again with Feanor. Nor does it record its version, so `push` can't tell that tag is a release when another version is pushed to it by name.) Either way:
 
 - **The repository's last path segment must be the template's `name`.** A package that declares another name is refused, so one repository can't stand in for another template.
-- **Serve it** with `feanor serve --template-ref REF`, once per package, plus exactly one of `--trust-policy FILE` (verify signatures, below) or `--allow-unsigned` (don't). A tag is re-resolved every `--template-resolve-interval` (5 minutes); a reference pinned with `@sha256:…` never is. A preview made before a tag moved can still be created while Feanor has the old build cached.
-- **In a cluster**, install packages as `Package` resources instead of flags: apply `deploy/k8s/crd-package.yaml`, then serve with `feanor serve --watch-packages` plus `--trust-policy` or `--allow-unsigned`. The server reads the Packages in its own namespace and follows them as they change; promote one by changing its `ref` through Flux or Argo CD.
+- **Serve it** from a packages file with `feanor serve --packages FILE`, plus exactly one of `--trust-policy FILE` (verify signatures, below) or `--allow-unsigned` (don't). (`--template-ref REF`, once per package, serves packages named on the command line instead, for a quick try.) A tag is re-resolved every `--template-resolve-interval` (5 minutes); a reference pinned with `@sha256:…` never is. A preview made before a tag moved can still be created while Feanor has the old build cached.
 
   ```yaml
-  apiVersion: feanor.blakepettersson.github.io/v1alpha1
-  kind: Package
-  metadata:
-    name: python-service      # the template name the package must declare
-  spec:
-    type: template
-    ref: ghcr.io/acme/feanor-templates/python-service:1.4.0   # optionally @sha256:…
+  # packages.yaml
+  packages:
+    - ref: ghcr.io/acme/feanor-templates/python-service:1.4.0@sha256:…   # pinned
+    - ref: ghcr.io/acme/feanor-templates/go-service:2.1.0               # a tag, followed
   ```
 
-  The server reports back in each Package's status: the resolved `manifestDigest`, the `contentDigest`, `version`, `signer`, and a `Ready` condition (`Verified` or `Loaded` when serving, `Updating` (`Ready=Unknown`) while a changed `ref` is fetched and the previous build is still served, `Stale` when serving the last good build after a failed attempt, `Loading`, or `Failed` with the reason). `kubectl get packages` shows the version and readiness; one replica, holding the `feanor-package-status` Lease, writes it.
+  Each template is listed once. The server re-reads the file every 10 seconds and serves what it lists as it changes, so adding, removing or promoting a template is an edit to the file: commit it and let your GitOps tool deliver it (in a cluster, as a ConfigMap, as `deploy/k8s` does; mount its directory, not a `subPath`, which the kubelet never updates). While a promoted ref loads, the template's previous build is still served. A file that can't be read or doesn't parse is logged and ignored, and the last good set keeps serving; at startup, it stops the server. Why a listed package isn't served (it can't be pulled, isn't signed, or declares another name) is logged, and asking for that template (`preview_project`) tells the agent.
 - **Credentials** come from the Docker config (`docker login`, `oras login`). Registries on `localhost` are reached over plain HTTP.
 - **Limits:** one gzipped tar layer of at most 16 MiB, unpacking to at most 64 MiB and 10,000 entries, holding only regular files and directories.
 

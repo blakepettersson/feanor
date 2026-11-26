@@ -89,9 +89,9 @@ func TestOCITemplatePackageFlow(t *testing.T) {
 	}
 }
 
-// push --package-out writes the Package that installs what it pushed, and a
-// released version can't be pushed again with other content.
-func TestPushWritesPackageAndKeepsVersions(t *testing.T) {
+// push --packages sets the entry that serves what it pushed, and a released
+// version can't be pushed again with other content.
+func TestPushWritesPackagesAndKeepsVersions(t *testing.T) {
 	ctx := t.Context()
 	reg, err := tcregistry.Run(ctx, tcregistry.DefaultImage)
 	t.Cleanup(func() { _ = testcontainers.TerminateContainer(reg) })
@@ -113,16 +113,24 @@ func TestPushWritesPackageAndKeepsVersions(t *testing.T) {
 	if err := os.CopyFS(tpl, os.DirFS(filepath.Join(repoRoot, "templates", "go-service"))); err != nil {
 		t.Fatal(err)
 	}
-	// In a directory that doesn't exist yet, as a new GitOps folder would be.
-	pkg := filepath.Join(t.TempDir(), "packages", "go-service.yaml")
-	out, err := push(tpl, "--package-out", pkg)
+	// In a directory that doesn't exist yet, beside another template's
+	// entry and a comment, which are kept.
+	pkg := filepath.Join(t.TempDir(), "deploy", "packages.yaml")
+	if err := os.MkdirAll(filepath.Dir(pkg), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	other := "ghcr.io/acme/feanor-templates/python-service:0.4.0"
+	if err := os.WriteFile(pkg, []byte("# prod\npackages:\n  - ref: "+other+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := push(tpl, "--packages", pkg)
 	if err != nil {
 		t.Fatalf("push: %v\n%s", err, out)
 	}
 	pinned := strings.Split(strings.TrimSpace(out), "\n")[1]
-	b, err := os.ReadFile(pkg)
-	if err != nil || !strings.Contains(string(b), "kind: Package") || !strings.Contains(string(b), `ref: "`+pinned+`"`) || !strings.Contains(string(b), `name: "go-service"`) {
-		t.Errorf("package = %s, %v (pushed %s)", b, err, pinned)
+	want := "# prod\npackages:\n  - ref: " + other + "\n  - ref: " + pinned + "\n"
+	if b, err := os.ReadFile(pkg); err != nil || string(b) != want {
+		t.Errorf("packages file = %q, %v; want %q", b, err, want)
 	}
 
 	// The same template again is fine; other content under its version isn't.
@@ -136,7 +144,7 @@ func TestPushWritesPackageAndKeepsVersions(t *testing.T) {
 	if out, err := push(tpl); err == nil || !strings.Contains(out, "a released version is never replaced") {
 		t.Errorf("other content, same version: %v\n%s", err, out)
 	}
-	if out, err := push(tpl, "--force", "--package-out", pkg, "--package-tag-only"); err != nil {
+	if out, err := push(tpl, "--force", "--packages", pkg, "--tag-only"); err != nil {
 		t.Errorf("--force: %v\n%s", err, out)
 	}
 	manifest, err := os.ReadFile(filepath.Join(tpl, "feanor.yaml"))
@@ -147,8 +155,10 @@ func TestPushWritesPackageAndKeepsVersions(t *testing.T) {
 	if version == nil {
 		t.Fatalf("no version in\n%s", manifest)
 	}
-	if b, _ := os.ReadFile(pkg); !strings.Contains(string(b), `ref: "`+repo+":"+string(version[1])+`"`) {
-		t.Errorf("--package-tag-only: %s", b)
+	// The template's entry is replaced, not added again.
+	want = "# prod\npackages:\n  - ref: " + other + "\n  - ref: " + repo + ":" + string(version[1]) + "\n"
+	if b, _ := os.ReadFile(pkg); string(b) != want {
+		t.Errorf("--tag-only: packages file = %q, want %q", b, want)
 	}
 }
 

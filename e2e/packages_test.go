@@ -3,94 +3,71 @@ package e2e
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/testcontainers/testcontainers-go"
-	tcexec "github.com/testcontainers/testcontainers-go/exec"
-	"github.com/testcontainers/testcontainers-go/modules/k3s"
 	tcregistry "github.com/testcontainers/testcontainers-go/modules/registry"
 )
 
-// k3sImage is a real Kubernetes API server, small enough for a test.
-const k3sImage = "rancher/k3s:v1.34.1-k3s1"
+// configMapDir lays out dir as the kubelet does a mounted ConfigMap:
+// packages.yaml is a symlink through ..data, a symlink to a directory
+// holding this version's files. Each call swaps ..data atomically to a new
+// version, which is how the file changes under a running server.
+type configMapDir struct {
+	dir     string
+	version int
+}
 
-// kubectl runs kubectl inside the k3s container; a manifest is copied in
-// first and passed with -f.
-func kubectl(t *testing.T, c *k3s.K3sContainer, manifest string, args ...string) string {
+func (c *configMapDir) path() string { return filepath.Join(c.dir, "packages.yaml") }
+
+func (c *configMapDir) write(t *testing.T, body string) {
 	t.Helper()
-	ctx := t.Context()
-	if manifest != "" {
-		if err := c.CopyToContainer(ctx, []byte(manifest), "/tmp/manifest.yaml", 0o644); err != nil {
+	c.version++
+	v := filepath.Join(c.dir, "..v"+strconv.Itoa(c.version))
+	if err := os.Mkdir(v, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v, "packages.yaml"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(c.dir, "..data_tmp")
+	if err := os.Symlink(filepath.Base(v), tmp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(c.dir, "..data")); err != nil {
+		t.Fatal(err)
+	}
+	if c.version == 1 {
+		if err := os.Symlink(filepath.Join("..data", "packages.yaml"), c.path()); err != nil {
 			t.Fatal(err)
 		}
-		args = append(args, "-f", "/tmp/manifest.yaml")
 	}
-	code, out, err := c.Exec(ctx, append([]string{"kubectl"}, args...), tcexec.Multiplexed())
-	b, _ := io.ReadAll(out)
-	if err != nil || code != 0 {
-		t.Fatalf("kubectl %v: exit %d, %v\n%s", args, code, err, b)
-	}
-	return string(b)
 }
 
-// waitForStatus polls a Package's status (a jsonpath under .status) until
-// it equals want, as the leader writes it asynchronously.
-func waitForStatus(t *testing.T, c *k3s.K3sContainer, name, jsonpath, want string) {
-	t.Helper()
-	deadline := time.Now().Add(60 * time.Second)
-	var got string
-	for time.Now().Before(deadline) {
-		got = strings.TrimSpace(kubectl(t, c, "", "get", "package", name, "-n", "default", "-o", "jsonpath={.status"+jsonpath+"}"))
-		if got == want {
-			return
-		}
-		time.Sleep(500 * time.Millisecond)
+func packagesYAML(refs ...string) string {
+	if len(refs) == 0 {
+		return "packages: []\n"
 	}
-	t.Fatalf("package %s status%s = %q, want %q", name, jsonpath, got, want)
+	s := "packages:\n"
+	for _, r := range refs {
+		s += "  - ref: " + r + "\n"
+	}
+	return s
 }
 
-// TestWatchPackages serves templates from Package resources in a real
-// cluster: they appear and disappear as Packages are applied and deleted.
-func TestWatchPackages(t *testing.T) {
+// TestPackagesFile serves templates from a packages file mounted as a
+// ConfigMap would be: they appear and disappear as the file changes, a
+// broken edit keeps the last good set, and a broken file refuses startup.
+func TestPackagesFile(t *testing.T) {
 	ctx := t.Context()
-	cluster, err := k3s.Run(ctx, k3sImage)
-	t.Cleanup(func() { _ = testcontainers.TerminateContainer(cluster) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	kubeconfig, err := cluster.GetKubeConfig(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	kcPath := filepath.Join(t.TempDir(), "kubeconfig")
-	if err := os.WriteFile(kcPath, kubeconfig, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("KUBECONFIG", kcPath)
-	t.Setenv("DOCKER_CONFIG", t.TempDir())
-
-	// Without the CRD, the server refuses to start instead of waiting forever.
-	out, err := exec.CommandContext(ctx, feanorBin, "serve", "--watch-packages", "--packages-namespace", "default", "--allow-unsigned").CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "crd-package.yaml") {
-		t.Fatalf("serve without the CRD: %v\n%s", err, out)
-	}
-
-	crd, err := os.ReadFile(filepath.Join(repoRoot, "deploy", "k8s", "crd-package.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	kubectl(t, cluster, string(crd), "apply")
-	kubectl(t, cluster, "", "wait", "--for=condition=established", "--timeout=60s", "crd/packages.feanor.blakepettersson.github.io")
-	checkRBAC(t, cluster)
-
 	reg, err := tcregistry.Run(ctx, tcregistry.DefaultImage)
 	t.Cleanup(func() { _ = testcontainers.TerminateContainer(reg) })
 	if err != nil {
@@ -100,36 +77,40 @@ func TestWatchPackages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref := host + "/feanor/go-service:0.1"
-	if out, err := exec.CommandContext(ctx, feanorBin, "templates", "push",
-		filepath.Join(repoRoot, "templates", "go-service"), ref).CombinedOutput(); err != nil {
-		t.Fatalf("templates push: %v\n%s", err, out)
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	refs := map[string]string{}
+	for _, name := range []string{"go-service", "python-service"} {
+		refs[name] = host + "/feanor/" + name + ":0.1"
+		if out, err := exec.CommandContext(ctx, feanorBin, "templates", "push",
+			filepath.Join(repoRoot, "templates", name), refs[name]).CombinedOutput(); err != nil {
+			t.Fatalf("templates push %s: %v\n%s", name, err, out)
+		}
 	}
 
-	cs := startStdioWith(t, newDB(t), t.TempDir(), "--watch-packages", "--packages-namespace", "default", "--allow-unsigned")
-	if got := templateNames(t, cs); len(got) != 0 {
-		t.Errorf("before any Package: %v", got)
+	cm := &configMapDir{dir: t.TempDir()}
+	cm.write(t, "packages:\n  - ref: "+host+"/feanor/no-tag\n")
+	out, err := exec.CommandContext(ctx, feanorBin, "serve", "--packages", cm.path(), "--allow-unsigned").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "packages[0]") {
+		t.Fatalf("serve with a broken packages file: %v\n%s", err, out)
 	}
 
-	pkg := "apiVersion: feanor.blakepettersson.github.io/v1alpha1\nkind: Package\nmetadata:\n  name: go-service\n  namespace: default\nspec:\n  type: template\n  ref: " + ref + "\n"
-	kubectl(t, cluster, pkg, "apply")
+	cm.write(t, packagesYAML(refs["go-service"]))
+	cs := startStdioWith(t, newDB(t), t.TempDir(), "--packages", cm.path(), "--allow-unsigned")
 	waitForTemplates(t, cs, []string{"go-service"})
 
-	// The replica holding the Lease (this one) reports what it resolved.
-	waitForStatus(t, cluster, "go-service", `.conditions[?(@.type=="Ready")].reason`, "Loaded")
-	waitForStatus(t, cluster, "go-service", ".version", "0.3.0")
-	waitForStatus(t, cluster, "go-service", ".observedGeneration", "1")
-	digest := strings.TrimSpace(kubectl(t, cluster, "", "get", "package", "go-service", "-n", "default", "-o", "jsonpath={.status.manifestDigest}"))
-	if !strings.HasPrefix(digest, "sha256:") {
-		t.Errorf("status.manifestDigest = %q", digest)
-	}
-	// A Package whose package can't be loaded says why.
-	broken := "apiVersion: feanor.blakepettersson.github.io/v1alpha1\nkind: Package\nmetadata:\n  name: broken\n  namespace: default\nspec:\n  type: template\n  ref: " + host + "/feanor/missing:1\n"
-	kubectl(t, cluster, broken, "apply")
-	waitForStatus(t, cluster, "broken", `.conditions[?(@.type=="Ready")].status`, "False")
-	kubectl(t, cluster, "", "delete", "package", "broken", "-n", "default")
+	cm.write(t, packagesYAML(refs["go-service"], refs["python-service"]))
+	waitForTemplates(t, cs, []string{"go-service", "python-service"})
 
-	kubectl(t, cluster, "", "delete", "package", "go-service", "-n", "default")
+	// A broken edit is refused whole; what was served stays.
+	cm.write(t, packagesYAML(refs["python-service"])+"  - ref: ''\n")
+	time.Sleep(12 * time.Second) // past a check of the file
+	if got := templateNames(t, cs); !slices.Equal(got, []string{"go-service", "python-service"}) {
+		t.Errorf("after a broken edit: %v, want both still served", got)
+	}
+
+	cm.write(t, packagesYAML(refs["python-service"]))
+	waitForTemplates(t, cs, []string{"python-service"})
+	cm.write(t, packagesYAML())
 	waitForTemplates(t, cs, []string{})
 }
 
@@ -162,16 +143,17 @@ func namesOf(t *testing.T, res *mcp.CallToolResult) []string {
 	return names
 }
 
-// waitForTemplates polls list_templates, since the server follows Package
-// changes asynchronously.
+// waitForTemplates polls list_templates, since the server follows changes
+// to the packages file asynchronously.
 func waitForTemplates(t *testing.T, cs *mcp.ClientSession, want []string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	// The file is checked every 10s, and the package is then fetched.
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	for {
 		var got []string
 		lastErr := ""
-		// A Package just applied is reported as still loading until its
+		// A package just listed is reported as still loading until its
 		// package has been fetched; that's a normal, transient answer. The
 		// names come from this same response: a second call could land in
 		// that window and fail.
@@ -191,56 +173,5 @@ func waitForTemplates(t *testing.T, cs *mcp.ClientSession, want []string) {
 			t.Fatalf("templates %v, want %v", got, want)
 		case <-time.After(200 * time.Millisecond):
 		}
-	}
-}
-
-// checkRBAC applies deploy/k8s/feanor.yaml in its own namespace and asks the
-// API server whether its service account may do what the server does: the
-// rest of this test runs as cluster admin, which would hide a missing verb.
-func checkRBAC(t *testing.T, c *k3s.K3sContainer) {
-	t.Helper()
-	manifest, err := os.ReadFile(filepath.Join(repoRoot, "deploy", "k8s", "feanor.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Only the RBAC documents: the Deployment would start a pod nobody uses.
-	var rbac []string
-	for doc := range strings.SplitSeq(string(manifest), "\n---\n") {
-		for _, kind := range []string{"kind: ServiceAccount", "kind: Role\n", "kind: RoleBinding"} {
-			if strings.Contains(doc, kind) {
-				rbac = append(rbac, doc)
-				break
-			}
-		}
-	}
-	if len(rbac) != 3 {
-		t.Fatalf("found %d of the 3 RBAC documents in feanor.yaml", len(rbac))
-	}
-	kubectl(t, c, "", "create", "namespace", "rbac-check")
-	kubectl(t, c, strings.Join(rbac, "\n---\n"), "apply", "-n", "rbac-check")
-	as := "--as=system:serviceaccount:rbac-check:feanor"
-	for _, verb := range [][]string{
-		{"get", "packages.feanor.blakepettersson.github.io"},
-		{"list", "packages.feanor.blakepettersson.github.io"},
-		{"watch", "packages.feanor.blakepettersson.github.io"},
-		{"patch", "packages.feanor.blakepettersson.github.io", "--subresource=status"},
-		{"get", "leases.coordination.k8s.io"},
-		{"create", "leases.coordination.k8s.io"},
-		{"update", "leases.coordination.k8s.io"},
-	} {
-		args := append([]string{"auth", "can-i", "-n", "rbac-check", as}, verb...)
-		if got := strings.TrimSpace(kubectl(t, c, "", args...)); got != "yes" {
-			t.Errorf("service account can't %v: %s", verb, got)
-		}
-	}
-	// And nothing in another namespace.
-	// can-i exits 1 for "no"; any other failure must not pass as a denial.
-	code, out, err := c.Exec(t.Context(), []string{"kubectl", "auth", "can-i", "-n", "default", as, "list", "packages.feanor.blakepettersson.github.io"}, tcexec.Multiplexed())
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, _ := io.ReadAll(out)
-	if got := strings.TrimSpace(string(b)); code == 0 || got != "no" {
-		t.Errorf("service account outside its namespace: can-i = %q (exit %d), want no", got, code)
 	}
 }

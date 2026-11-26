@@ -13,11 +13,10 @@ stringData:
   DATABASE_URL: "postgres://feanor:replace-me@feanor-db-rw:5432/feanor"
 ---
 # Who may sign the template packages this server serves. The bundled
-# templates are signed by this repository's release workflow on a v* tag;
-# install them with each release's packages.yaml (see README, Releases). To
-# serve your own, add the signer of your publishing workflow. The server reads
-# this at start, so restart it after a change (kubectl rollout restart
-# deployment/feanor).
+# templates are signed by this repository's release workflow on a v* tag
+# (see README, Releases). To serve your own, add the signer of your
+# publishing workflow. The server reads this at start, so restart it after a
+# change (kubectl rollout restart deployment/feanor).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -28,40 +27,19 @@ data:
       - issuer: https://token.actions.githubusercontent.com
         subjectRegExp: ^https://github\.com/blakepettersson/feanor/\.github/workflows/release\.yml@refs/tags/v
 ---
-# Reads Package resources (crd-package.yaml) for --watch-packages and writes
-# their status, in this namespace only: other namespaces can't add templates.
+# The template packages this server serves, each verified against the trust
+# policy above. Put a release's packages.yaml here to serve the bundled
+# templates, and add your own with `feanor templates push --packages`. The
+# server re-reads it as it changes: the kubelet updates the mounted file
+# within about a minute, and a broken edit is logged while the last good set
+# keeps serving.
 apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: feanor
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
+kind: ConfigMap
 metadata:
   name: feanor-packages
-rules:
-  - apiGroups: [feanor.blakepettersson.github.io]
-    resources: [packages]
-    verbs: [get, list, watch]
-  # The replica holding the Lease below reports what each Package resolved to.
-  - apiGroups: [feanor.blakepettersson.github.io]
-    resources: [packages/status]
-    verbs: [patch]
-  - apiGroups: [coordination.k8s.io]
-    resources: [leases]
-    verbs: [get, create, update]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: feanor-packages
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: feanor-packages
-subjects:
-  - kind: ServiceAccount
-    name: feanor
+data:
+  packages.yaml: |
+    packages: []
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -75,7 +53,8 @@ spec:
     metadata:
       labels: { app: feanor }
     spec:
-      serviceAccountName: feanor
+      # Feanor never calls the Kubernetes API.
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         seccompProfile: { type: RuntimeDefault }
@@ -86,17 +65,19 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: ["ALL"] }
-          # Serves the Package resources in this namespace (apply
-          # crd-package.yaml first, then a release's packages.yaml, or a
-          # Package per template of your own: `feanor templates push
-          # --package-out` writes one), each verified against the trust
-          # policy above. A template directory (--templates) is a local,
+          # Serves the packages listed in feanor-packages, verified against
+          # feanor-trust. A template directory (--templates) is a local,
           # unsigned dev mode, refused here.
-          args: ["serve", "--transport", "http", "--addr", ":8080", "--watch-packages",
-                 "--trust-policy", "/etc/feanor/trust.yaml",
+          args: ["serve", "--transport", "http", "--addr", ":8080",
+                 "--packages", "/etc/feanor/packages/packages.yaml",
+                 "--trust-policy", "/etc/feanor/trust/trust.yaml",
                  "--provider", "github", "--github-org", "your-org"]
+          # Whole directories, never subPath: a subPath mount is a copy the
+          # kubelet doesn't update, so a changed packages file would never
+          # reach the server.
           volumeMounts:
-            - { name: trust, mountPath: /etc/feanor, readOnly: true }
+            - { name: trust, mountPath: /etc/feanor/trust, readOnly: true }
+            - { name: packages, mountPath: /etc/feanor/packages, readOnly: true }
           envFrom:
             - secretRef: { name: feanor }
           ports:
@@ -109,6 +90,8 @@ spec:
       volumes:
         - name: trust
           configMap: { name: feanor-trust }
+        - name: packages
+          configMap: { name: feanor-packages }
 ---
 apiVersion: v1
 kind: Service

@@ -12,8 +12,8 @@ EXPOSE 8080
 # Kubernetes `args` replace CMD, not ENTRYPOINT, so keep flags out of ENTRYPOINT.
 ENTRYPOINT ["/feanor"]
 # The image holds no templates: a server serves template packages
-# (--template-ref, or Package resources with --watch-packages, as deploy/k8s
-# does), and needs a provider other than the default local one, since it
+# (--packages, a mounted packages file, as deploy/k8s does, or --template-ref),
+# and needs a provider other than the default local one, since it
 # listens on every interface. On your own machine, a mounted template
 # directory and projects directory work too, published to localhost only
 # (plain files: the image has no git; nonroot, hence --user for the mounts):
@@ -22,5 +22,6 @@ ENTRYPOINT ["/feanor"]
 #     --templates /templates --out /out --allow-local-on-network
 # No trust mode by default: give --trust-policy (verify signatures) or
 # --allow-unsigned yourself, as deploy/k8s does, so serving unverified
-# packages is always a choice someone made.
-CMD ["serve", "--transport", "http", "--addr", ":8080", "--watch-packages", "--provider", "github"]
+# packages is always a choice someone made. The packages file is where
+# deploy/k8s mounts it; mount yours there, or pass --packages.
+CMD ["serve", "--transport", "http", "--addr", ":8080", "--packages", "/etc/feanor/packages/packages.yaml", "--provider", "github"]

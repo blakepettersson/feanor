@@ -319,8 +319,8 @@ func manifestVersion(ctx context.Context, target oras.ReadOnlyTarget, desc ocisp
 }
 
 // checkTagMove refuses to point a released version's tag at a different
-// build: a version names one build, and the Packages and previews that
-// pinned it would otherwise disagree with the tag. A tag is a version's
+// build: a version names one build, and the packages files and previews
+// that pinned it would otherwise disagree with the tag. A tag is a version's
 // when it spells this template's version, or the version of the build it
 // names now (so 1.0.1 can't be pushed over 1.0.0 by naming the tag).
 // current.digest is "" when the tag is new.
