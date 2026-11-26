@@ -237,9 +237,9 @@ func TestResolve(t *testing.T) {
 
 func TestApply(t *testing.T) {
 	p := Project{ID: "prj_1", Name: "billing", Owner: "payments", RepoURL: "https://github.com/acme/billing", TemplateName: "go-service", TemplateVersion: "1.0.0"}
-	// No claims: a row written before claims existed keeps every field.
-	if got := Resolve(nil).Apply(p); !reflect.DeepEqual(got, p) {
-		t.Errorf("no claims changed the project: %+v", got)
+	// No claims: name and repo URL stay, the rest no source says any more.
+	if got := Resolve(nil).Apply(p); !reflect.DeepEqual(got, Project{ID: p.ID, Name: p.Name, RepoURL: p.RepoURL}) {
+		t.Errorf("no claims = %+v", got)
 	}
 	got := Resolve([]Claim{
 		claim(t, FromGitHubCodeowners, AttrOwner, "ledger"),

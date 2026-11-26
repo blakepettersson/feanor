@@ -17,7 +17,7 @@ func repo(t *testing.T, id, name string, archived bool, extra ...Claim) Observat
 		claim(t, FromGitHubRepo, AttrRepoURL, "https://github.com/"+ns+"/"+name),
 		claim(t, FromGitHubRepo, AttrArchived, archived),
 	}
-	return Observation{ExternalID: "github.com:" + id, Namespace: ns, Claims: append(cs, extra...)}
+	return Observation{ExternalID: "github.com:" + id, Namespace: ns, Sources: []string{FromGitHubRepo}, Claims: append(cs, extra...)}
 }
 
 func TestObserveProject(t *testing.T) {
@@ -25,7 +25,7 @@ func TestObserveProject(t *testing.T) {
 	topics := claim(t, FromGitHubRepo, AttrTopics, []string{"go", "payments"})
 	o := repo(t, "R_1", "billing", false, desc, topics)
 
-	p, cs, err := ObserveProject(nil, nil, FromGitHubRepo, o, "prj_new", t0)
+	p, cs, err := ObserveProject(nil, nil, o, "prj_new", t0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestObserveProject(t *testing.T) {
 	mine, _ := FeanorClaims(created)
 	mine, _ = ReplaceClaims(nil, FromFeanor, mine, t0)
 	renamed := repo(t, "R_1", "billing-api", true)
-	p, cs, err = ObserveProject(&created, mine, FromGitHubRepo, renamed, "unused", t1)
+	p, cs, err = ObserveProject(&created, mine, renamed, "unused", t1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,19 +57,31 @@ func TestObserveProject(t *testing.T) {
 
 	// Seen again after being marked gone: back, and unarchived.
 	p.State = StateGone
-	p, _, err = ObserveProject(&p, cs, FromGitHubRepo, repo(t, "R_1", "billing-api", false), "unused", t2)
+	p, _, err = ObserveProject(&p, cs, repo(t, "R_1", "billing-api", false), "unused", t2)
 	if err != nil || p.State != "" {
 		t.Errorf("gone project seen again: state %q, %v", p.State, err)
 	}
 
-	if _, _, err := ObserveProject(nil, nil, FromGitHubRepo, Observation{Namespace: "acme", Claims: o.Claims}, "x", t0); err == nil {
+	// A row with no claims (written by a release before claims): its fields
+	// are Feanor's record, kept rather than cleared, and claimed from now on.
+	legacy := Project{ID: "prj_2", Name: "ledger", Owner: "payments", TemplateName: "go-service", TemplateVersion: "1.0.0",
+		RepoURL: "https://github.com/acme/ledger", Source: SourceFeanor, CreatedAt: t0}
+	p, cs, err = ObserveProject(&legacy, nil, repo(t, "R_3", "ledger", false), "unused", t1)
+	if err != nil || p.Owner != "payments" || p.TemplateName != "go-service" || p.TemplateVersion != "1.0.0" {
+		t.Errorf("claimless row: %+v, %v", p, err)
+	}
+	if got := attributes(cs); got != "archived(github.repo) name(github.repo) name owner repo_url(github.repo) repo_url template" {
+		t.Errorf("claimless row's claims = %s", got)
+	}
+
+	if _, _, err := ObserveProject(nil, nil, Observation{Namespace: "acme", Sources: o.Sources, Claims: o.Claims}, "x", t0); err == nil {
 		t.Error("an observation without an external ID was recorded")
 	}
-	noName := Observation{ExternalID: "github.com:R_2", Claims: []Claim{claim(t, FromGitHubRepo, AttrArchived, false)}}
-	if _, _, err := ObserveProject(nil, nil, FromGitHubRepo, noName, "x", t0); err == nil {
+	noName := Observation{ExternalID: "github.com:R_2", Sources: []string{FromGitHubRepo}, Claims: []Claim{claim(t, FromGitHubRepo, AttrArchived, false)}}
+	if _, _, err := ObserveProject(nil, nil, noName, "x", t0); err == nil {
 		t.Error("an observation without a name was recorded")
 	}
-	if _, _, err := ObserveProject(nil, nil, FromGitHubRepo, Observation{ExternalID: "x", Claims: mine}, "x", t0); err == nil {
+	if _, _, err := ObserveProject(nil, nil, Observation{ExternalID: "x", Sources: []string{FromGitHubRepo}, Claims: mine}, "x", t0); err == nil {
 		t.Error("Feanor's claims were recorded as GitHub's")
 	}
 }
@@ -116,7 +128,8 @@ func TestMemoryStoreObserve(t *testing.T) {
 	}
 	scan := func(start time.Time, complete bool, page ...Observation) []Skipped {
 		t.Helper()
-		skipped, err := s.Observe(ctx, FromGitHubRepo, page, start)
+		res, err := s.Observe(ctx, page, start)
+		skipped := res.Skipped
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -172,17 +185,17 @@ func TestMemoryStoreGoneScope(t *testing.T) {
 		}
 		return n
 	}
-	if _, err := s.Observe(ctx, FromGitHubRepo, []Observation{repo(t, "R_1", "api", false), repo(t, "R_2", "web", false), ghe}, t0); err != nil {
+	if _, err := s.Observe(ctx, []Observation{repo(t, "R_1", "api", false), repo(t, "R_2", "web", false), ghe}, t0); err != nil {
 		t.Fatal(err)
 	}
 	finish(t0, "github.com:")
 	finish(t0, "ghe.example:")
 	// web is renamed to api's name: skipped, but seen.
-	if sk, _ := s.Observe(ctx, FromGitHubRepo, []Observation{repo(t, "R_1", "api", false), repo(t, "R_2", "api", false)}, t1); len(sk) != 1 {
-		t.Fatalf("skipped = %+v", sk)
+	if res, _ := s.Observe(ctx, []Observation{repo(t, "R_1", "api", false), repo(t, "R_2", "api", false)}, t1); len(res.Skipped) != 1 {
+		t.Fatalf("skipped = %+v", res)
 	}
 	finish(t1, "github.com:")
-	if _, err := s.Observe(ctx, FromGitHubRepo, []Observation{repo(t, "R_1", "api", false), repo(t, "R_2", "api", false)}, t2); err != nil {
+	if _, err := s.Observe(ctx, []Observation{repo(t, "R_1", "api", false), repo(t, "R_2", "api", false)}, t2); err != nil {
 		t.Fatal(err)
 	}
 	if n := finish(t2, "github.com:"); n != 0 {
@@ -200,7 +213,7 @@ func TestMemoryStoreAbsorbsOwnRepository(t *testing.T) {
 	ctx := context.Background()
 	s := NewMemoryStore()
 	s.Now = func() time.Time { return t1 }
-	if _, err := s.Observe(ctx, FromGitHubRepo, []Observation{repo(t, "R_1", "payments", false, claim(t, FromGitHubRepo, AttrDescription, "Payments"))}, t0); err != nil {
+	if _, err := s.Observe(ctx, []Observation{repo(t, "R_1", "payments", false, claim(t, FromGitHubRepo, AttrDescription, "Payments"))}, t0); err != nil {
 		t.Fatal(err)
 	}
 	created := Project{ID: "prj_mine", Name: "payments", Owner: "team-pay", RepoURL: "https://github.com/acme/payments", Source: SourceFeanor, CreatedAt: t1}
@@ -226,8 +239,8 @@ func TestMemoryStoreAbsorbsOwnRepository(t *testing.T) {
 		t.Errorf("claims = %s", got)
 	}
 	// Discovery's next scan finds the same project by external ID.
-	if sk, err := s.Observe(ctx, FromGitHubRepo, []Observation{repo(t, "R_1", "payments", false)}, t2); err != nil || len(sk) != 0 {
-		t.Errorf("next scan: %+v, %v", sk, err)
+	if res, err := s.Observe(ctx, []Observation{repo(t, "R_1", "payments", false)}, t2); err != nil || len(res.Skipped) != 0 {
+		t.Errorf("next scan: %+v, %v", res, err)
 	}
 	if all, _ := s.ListProjects(ctx, Filter{}); len(all) != 1 {
 		t.Errorf("projects after the next scan = %+v", all)
@@ -301,5 +314,80 @@ func TestMemoryStoreScanHistoryBounded(t *testing.T) {
 	}
 	if len(s.attempts) != 2 {
 		t.Errorf("%d attempts kept, want 2", len(s.attempts))
+	}
+}
+
+// A source an observation lists replaces its claims, even with none (a file
+// deleted); one it doesn't list keeps its claims (a file not read).
+func TestObserveProjectSources(t *testing.T) {
+	owner := claim(t, FromGitHubCodeowners, AttrOwner, "payments")
+	tmpl := claim(t, FromGitHubAnswers, AttrTemplate, TemplateClaim{Name: "go-service", Version: "1.0.0"})
+	o := repo(t, "R_1", "billing", false, owner, tmpl)
+	o.Sources = []string{FromGitHubRepo, FromGitHubCodeowners, FromGitHubAnswers}
+	p, cs, err := ObserveProject(nil, nil, o, "prj_1", t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Owner != "payments" || p.TemplateName != "go-service" {
+		t.Fatalf("project = %+v", p)
+	}
+	// CODEOWNERS deleted; answers.json not read this time.
+	next := repo(t, "R_1", "billing", false)
+	next.Sources = []string{FromGitHubRepo, FromGitHubCodeowners}
+	p, cs, err = ObserveProject(&p, cs, next, "prj_1", t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := attributes(cs); got != "archived(github.repo) name(github.repo) repo_url(github.repo) template(github.answers)" {
+		t.Errorf("claims = %s", got)
+	}
+	if p.TemplateName != "go-service" {
+		t.Errorf("template = %q", p.TemplateName)
+	}
+	// A claim from a source the observation doesn't list is a bug.
+	bad := repo(t, "R_1", "billing", false, owner)
+	if _, _, err := ObserveProject(nil, nil, bad, "prj_2", t0); err == nil || !strings.Contains(err.Error(), "doesn't list") {
+		t.Errorf("unlisted source: %v", err)
+	}
+}
+
+// A repository pushed from a draft, recognised by its answers.json, claims
+// the draft; one whose answers differ is skipped on the name.
+func TestMemoryStoreClaimsDraft(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryStore()
+	s.Now = func() time.Time { return t0 }
+	expires := t0.Add(24 * time.Hour)
+	inputs := map[string]any{"name": "ledger", "port": float64(8080)}
+	for _, d := range []Project{
+		{ID: "prj_ledger", Name: "ledger", Owner: "payments", TemplateName: "go-service", TemplateVersion: "1.0.0", TemplateDigest: "sha256:ab", Inputs: inputs, Source: SourceFeanor, State: StateClient, DraftExpiresAt: &expires},
+		{ID: "prj_audit", Name: "audit", Owner: "payments", TemplateName: "go-service", TemplateVersion: "1.0.0", TemplateDigest: "sha256:ab", Inputs: inputs, Source: SourceFeanor, State: StateClient, DraftExpiresAt: &expires},
+	} {
+		if err := s.PutProject(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pushed := func(id, name string, in map[string]any) Observation {
+		o := repo(t, id, name, false, claim(t, FromGitHubAnswers, AttrTemplate, TemplateClaim{Name: "go-service", Version: "1.0.0", Digest: "sha256:ab", Inputs: in}))
+		o.Sources = append(o.Sources, FromGitHubAnswers)
+		return o
+	}
+	res, err := s.Observe(ctx, []Observation{pushed("R_1", "ledger", inputs), pushed("R_2", "audit", map[string]any{"name": "other"})}, t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Linked) != 1 || res.Linked[0].ID != "prj_ledger" || len(res.Skipped) != 1 || res.Skipped[0].Name != "audit" {
+		t.Fatalf("result = %+v", res)
+	}
+	p, _ := s.GetProject(ctx, "prj_ledger")
+	if p.State != "" || p.DraftExpiresAt != nil || p.ExternalID != "github.com:R_1" || p.RepoURL != "https://github.com/acme/ledger" || p.Source != SourceFeanor || p.Owner != "payments" {
+		t.Errorf("claimed draft = %+v", p)
+	}
+	if p, _ := s.GetProject(ctx, "prj_audit"); p.State != StateClient {
+		t.Errorf("draft with other answers = %+v", p)
+	}
+	// An expired draft is never claimed.
+	if ClaimsDraft(Project{State: StateClient, DraftExpiresAt: &t0}, nil, pushed("R_3", "x", inputs), t1) {
+		t.Error("an expired draft was claimed")
 	}
 }

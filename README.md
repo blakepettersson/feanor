@@ -46,12 +46,12 @@ With it, Feanor applies any pending schema migrations on start ([goose](https://
 ### Discover existing repositories
 
 ```sh
-export FEANOR_DISCOVERY_TOKEN=...   # read-only: fine-grained, owned by the org, Metadata read on all repositories
+export FEANOR_DISCOVERY_TOKEN=...   # read-only: fine-grained, owned by the org, Metadata and Contents read on all repositories
 feanor serve --discover github,org=acme,org=acme-labs   # scans now, then every 30m (--discover-interval)
 feanor discover github,org=acme                         # or one scan into DATABASE_URL's catalog, then exit
 ```
 
-Discovery lists every repository in the orgs and records what GitHub says about each (name, URL, description, language, topics, archived) as claims, beside what Feanor itself recorded, so `list_projects` and `get_context_for` know the repositories that already exist. A repository Feanor created is matched to its project, a rename keeps the project, and one missing from two complete scans in a row is marked gone and hidden, never deleted. Forks are left out unless `forks=true`; private repositories are included unless `private=false`, and every caller sees what the token sees, so keep the endpoint internal. With Postgres one replica scans at a time; in memory, the first scan after each start rebuilds the catalog.
+Discovery lists every repository in the orgs and records what GitHub says about each (name, URL, description, language, topics, archived) as claims, beside what Feanor itself recorded, so `list_projects` and `get_context_for` know the repositories that already exist. For each repository whose default branch moved since the last scan, it also reads `.feanor/answers.json` (the template, version and inputs, which outrank what Feanor recorded at creation, so an upgrade merged in the repository shows) and `CODEOWNERS` (its catch-all rule as the owner, and every rule for owners by path; a team of the scanned org by its bare name, `@acme/payments` as `payments`). A repository pushed from a client provider's delivery claims its draft when its `answers.json` matches, so `link_repo` isn't needed. A repository Feanor created is matched to its project, a rename keeps the project, and one missing from two complete scans in a row is marked gone and hidden, never deleted. Forks are left out unless `forks=true`; private repositories are included unless `private=false`, and every caller sees what the token sees, so keep the endpoint internal. With Postgres one replica scans at a time; in memory, the first scan after each start rebuilds the catalog.
 
 ## Tools
 

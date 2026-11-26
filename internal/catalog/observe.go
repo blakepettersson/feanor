@@ -14,12 +14,23 @@ import (
 // project Feanor created there; otherwise it becomes a new discovered
 // project. This file is the pure part; the stores apply it a page at a time.
 
-// Observation is what a connector saw of one repository: all of one source's
-// claims about it.
+// Observation is what a connector saw of one repository: everything each
+// of Sources says about it. A source listed with no claims says nothing any
+// more (a file deleted), so its earlier claims go; a source not listed is
+// left as it was (a file not read this time).
 type Observation struct {
 	ExternalID string
 	Namespace  string
+	Sources    []string
 	Claims     []Claim
+}
+
+// ObserveResult is what a store did with a page of observations.
+type ObserveResult struct {
+	Skipped []Skipped
+	// Linked are drafts the page claimed: repositories pushed from a
+	// client provider's delivery, recognised by their answers.json.
+	Linked []Project
 }
 
 // Skipped is an observed repository a store didn't record, and why.
@@ -60,20 +71,49 @@ type ScanTimes struct {
 // project it matched (nil for a new one, which gets id) and current its
 // claims. Being observed means the repository is there, so a gone project
 // comes back.
-func ObserveProject(existing *Project, current []Claim, source string, o Observation, id string, now time.Time) (Project, []Claim, error) {
+func ObserveProject(existing *Project, current []Claim, o Observation, id string, now time.Time) (Project, []Claim, error) {
 	if o.ExternalID == "" {
 		return Project{}, nil, errors.New("an observed repository needs its external ID")
 	}
-	claims, err := ReplaceClaims(current, source, o.Claims, now)
-	if err != nil {
-		return Project{}, nil, err
+	claims := current
+	if existing != nil && len(current) == 0 {
+		// A row with no claims was written by a release before claims (one
+		// still running beside this one in a rolling deploy): its fields are
+		// Feanor's record, so they stay claimed rather than cleared by Apply.
+		seed, err := FeanorClaims(*existing)
+		if err != nil {
+			return Project{}, nil, err
+		}
+		if claims, err = ReplaceClaims(nil, FromFeanor, seed, existing.CreatedAt); err != nil {
+			return Project{}, nil, err
+		}
+	}
+	for _, src := range o.Sources {
+		var mine []Claim
+		for _, c := range o.Claims {
+			if c.Source == src {
+				mine = append(mine, c)
+			}
+		}
+		var err error
+		if claims, err = ReplaceClaims(claims, src, mine, now); err != nil {
+			return Project{}, nil, err
+		}
+	}
+	for _, c := range o.Claims {
+		if !slices.Contains(o.Sources, c.Source) {
+			return Project{}, nil, fmt.Errorf("repository %s: a %s claim from %s, which the observation doesn't list", o.ExternalID, c.Attribute, c.Source)
+		}
 	}
 	p := Project{ID: id, Source: SourceDiscovered, CreatedBy: discoveredBy, CreatedAt: now}
 	if existing != nil {
 		p = *existing
 	}
-	if p.State == StateGone {
+	switch p.State {
+	case StateGone:
 		p.State = ""
+	case StateClient: // a draft this repository claims (ClaimsDraft)
+		p.State, p.DraftExpiresAt = "", nil
 	}
 	p.Namespace, p.ExternalID = o.Namespace, o.ExternalID
 	p = Resolve(claims).Apply(p)
@@ -81,6 +121,27 @@ func ObserveProject(existing *Project, current []Claim, source string, o Observa
 		return Project{}, nil, fmt.Errorf("repository %s has no name claim", o.ExternalID)
 	}
 	return p, claims, nil
+}
+
+// ClaimsDraft reports whether o is the repository a draft was pushed to:
+// its answers.json names the draft's template, version, digest and inputs,
+// the comparison link_repo makes. draftClaims are the draft's own.
+func ClaimsDraft(draft Project, draftClaims []Claim, o Observation, now time.Time) bool {
+	if draft.State != StateClient || draft.Expired(now) {
+		return false
+	}
+	var answers, mine *Claim
+	for i, c := range o.Claims {
+		if c.Source == FromGitHubAnswers && c.Attribute == AttrTemplate {
+			answers = &o.Claims[i]
+		}
+	}
+	for i, c := range draftClaims {
+		if c.Source == FromFeanor && c.Attribute == AttrTemplate {
+			mine = &draftClaims[i]
+		}
+	}
+	return answers != nil && mine != nil && sameValue(answers.Value, mine.Value)
 }
 
 // ObservedName is the name o claims for its repository, for checking it

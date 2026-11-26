@@ -9,7 +9,7 @@ type: Opaque
 stringData:
   # Bot or GitHub App token allowed to create repos in the org.
   GITHUB_TOKEN: "replace-me"
-  # Read-only token for discovery: fine-grained, owned by the org, Metadata
+  # Read-only token for discovery: fine-grained, owned by the org, Metadata and Contents
   # read on all repositories. Never the token above.
   FEANOR_DISCOVERY_TOKEN: "replace-me"
   # e.g. the app secret from a CloudNativePG Cluster named feanor-db.

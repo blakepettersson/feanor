@@ -7,39 +7,76 @@ import (
 	"time"
 )
 
-// Observe records a page of observed repositories from source, as the
-// Postgres store does: each matched to its project or added as a new one,
-// and skipped when another project has its name.
-func (s *MemoryStore) Observe(_ context.Context, source string, page []Observation, now time.Time) ([]Skipped, error) {
+// Observe records a page of observed repositories, as the Postgres store
+// does: each matched to its project, to a draft it was pushed from, or added
+// as a new one, and skipped when another project has its name.
+func (s *MemoryStore) Observe(_ context.Context, page []Observation, now time.Time) (ObserveResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	skipped := []Skipped{}
+	res := ObserveResult{Skipped: []Skipped{}, Linked: []Project{}}
 	for _, o := range page {
 		existing := s.match(o)
+		if existing == nil {
+			existing = s.draftFor(o, now)
+		}
 		current, id := []Claim(nil), NewID()
 		if existing != nil {
 			current, id = s.claims[existing.ID], existing.ID
 		}
-		p, claims, err := ObserveProject(existing, current, source, o, id, now)
+		p, claims, err := ObserveProject(existing, current, o, id, now)
 		if err != nil {
-			return nil, err
+			return ObserveResult{}, err
 		}
 		if other := s.holder(p.Name, p.ID, now); other != "" {
-			skipped = append(skipped, Skipped{ExternalID: o.ExternalID, Name: p.Name, Reason: NameTaken(p.Name, other)})
+			res.Skipped = append(res.Skipped, Skipped{ExternalID: o.ExternalID, Name: p.Name, Reason: NameTaken(p.Name, other)})
 			// A recorded repository skipped for its new name is still there:
 			// confirm what it said before, so it isn't marked gone.
 			if existing != nil {
 				for i, c := range s.claims[existing.ID] {
-					if c.Source == source {
+					if slices.Contains(o.Sources, c.Source) {
 						s.claims[existing.ID][i].ConfirmedAt = now
 					}
 				}
 			}
 			continue
 		}
+		if existing != nil && existing.State == StateClient {
+			res.Linked = append(res.Linked, p)
+		}
 		s.projects[p.ID], s.claims[p.ID] = p, claims
 	}
-	return skipped, nil
+	return res, nil
+}
+
+// draftFor is the live draft o's repository was pushed from, if any: the
+// draft holding o's name, whose template o's answers.json matches.
+func (s *MemoryStore) draftFor(o Observation, now time.Time) *Project {
+	name := ObservedName(o)
+	for id, p := range s.projects {
+		if strings.EqualFold(p.Name, name) && ClaimsDraft(p, s.claims[id], o, now) {
+			return &p
+		}
+	}
+	return nil
+}
+
+// CurrentClaims returns, by external ID, the projects' claims of attribute
+// from source: what discovery compares a new observation with.
+func (s *MemoryStore) CurrentClaims(_ context.Context, externalIDs []string, source, attribute string) (map[string]Claim, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := map[string]Claim{}
+	for id, p := range s.projects {
+		if p.ExternalID == "" || !slices.Contains(externalIDs, p.ExternalID) {
+			continue
+		}
+		for _, c := range s.claims[id] {
+			if c.Source == source && c.Attribute == attribute {
+				out[p.ExternalID] = c
+			}
+		}
+	}
+	return out, nil
 }
 
 // match finds o's project: by external ID, or else the project Feanor

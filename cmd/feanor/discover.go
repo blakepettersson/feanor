@@ -102,7 +102,7 @@ func discoverSpecs(values []string) ([]discoverSpec, error) {
 		}
 		seen[d.name] = true
 		if os.Getenv(d.tokenEnv) == "" {
-			errs = append(errs, fmt.Errorf("discovery %s needs %s set to a read-only token (Metadata read on the org's repositories)", d.name, d.tokenEnv))
+			errs = append(errs, fmt.Errorf("discovery %s needs %s set to a read-only token (Metadata and Contents read on the org's repositories)", d.name, d.tokenEnv))
 		}
 		// The token goes in every request, so never over plain HTTP to a remote host.
 		if !secureAPI(d.api) {
@@ -202,7 +202,7 @@ func reportScans(out io.Writer, results []discovery.Result, namespaces int) erro
 			// Listed in full, but recording the scan (and marking gone) failed.
 			state, incomplete = "not recorded: "+r.Err.Error(), incomplete+1
 		}
-		_, _ = fmt.Fprintf(out, "%s/%s: %d listed, %d skipped, %d gone, cost %d, %s\n", r.Connector, r.Namespace, r.Listed, r.Skipped, r.Gone, r.Cost, state)
+		_, _ = fmt.Fprintf(out, "%s/%s: %d listed, %d read, %d skipped, %d linked, %d gone, cost %d, %s\n", r.Connector, r.Namespace, r.Listed, r.Read, r.Skipped, r.Linked, r.Gone, r.Cost, state)
 	}
 	unreached := max(namespaces-len(results), 0)
 	if incomplete+unreached > 0 {
