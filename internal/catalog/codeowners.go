@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
@@ -156,4 +157,29 @@ func codeownersPattern(p string) *regexp.Regexp {
 	}
 	re.WriteString("$")
 	return regexp.MustCompile(re.String())
+}
+
+// PathOwnership is who owns one path of a project, by its rules: the rule
+// that decides it (Matched false when none does, leaving the path unowned)
+// and the source of the rules.
+type PathOwnership struct {
+	Source  string
+	Rule    CodeownersRule
+	Matched bool
+}
+
+// OwnersOf is path's owners by the project's chosen owners_by_path claim.
+// ok is false when no source has recorded the project's rules, or this
+// release can't read them.
+func OwnersOf(claims []Claim, path string) (o PathOwnership, ok bool) {
+	c, ok := Resolve(claims).Chosen[AttrOwnersByPath]
+	if !ok {
+		return PathOwnership{}, false
+	}
+	var rules []CodeownersRule
+	if err := json.Unmarshal(c.Value, &rules); err != nil {
+		return PathOwnership{}, false
+	}
+	rule, matched := MatchCodeowners(rules, path)
+	return PathOwnership{Source: c.Source, Rule: rule, Matched: matched}, true
 }

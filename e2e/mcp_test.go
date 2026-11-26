@@ -57,6 +57,11 @@ type projectOut struct {
 	CreatedBy       string         `json:"created_by"`
 	State           string         `json:"state"`
 	DraftExpiresAt  string         `json:"draft_expires_at"`
+	Namespace       string         `json:"namespace"`
+	ExternalID      string         `json:"external_id"`
+	Description     string         `json:"description"`
+	Language        string         `json:"language"`
+	Topics          []string       `json:"topics"`
 }
 
 // startStdio runs the feanor binary as an MCP server over stdio, the way a

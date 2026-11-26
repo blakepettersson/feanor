@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 )
@@ -84,6 +85,11 @@ type Filter struct {
 	Owner           string
 	TemplateName    string
 	TemplateVersion string
+	Language        string // exact, ignoring ASCII case (FoldASCII)
+	// Query is free text: every word in it must appear, ignoring ASCII case
+	// (FoldASCII), in the project's name, description, language, owner or
+	// one of its topics.
+	Query string
 	// IncludeGone also lists StateGone projects, which are hidden otherwise.
 	IncludeGone bool
 	Limit       int
@@ -105,14 +111,46 @@ func (f Filter) EffectiveLimit() int {
 	return f.Limit
 }
 
+// Bounds on Query, which callers write: a few words find a project, and
+// each word is another condition in the store's query.
+const (
+	MaxQueryBytes = 256
+	MaxQueryTerms = 8
+)
+
+// Terms is Query's words, folded (FoldASCII).
+func (f Filter) Terms() []string { return strings.Fields(FoldASCII(f.Query)) }
+
+// FoldASCII lowers A to Z only: the fold Postgres's lower() makes under
+// COLLATE "C" whatever the database's own collation, so query and language
+// match alike in both stores. Other letters match only in the same case.
+func FoldASCII(s string) string {
+	return strings.Map(func(r rune) rune {
+		if 'A' <= r && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		return r
+	}, s)
+}
+
 // Matches reports whether p passes the filter (used by MemoryStore).
 func (f Filter) Matches(p Project) bool {
+	terms := f.Terms()
 	return (f.Name == "" || strings.EqualFold(p.Name, f.Name)) &&
 		(f.NameContains == "" || strings.Contains(strings.ToLower(p.Name), strings.ToLower(f.NameContains))) &&
 		(f.Owner == "" || p.Owner == f.Owner) &&
 		(f.TemplateName == "" || p.TemplateName == f.TemplateName) &&
 		(f.TemplateVersion == "" || p.TemplateVersion == f.TemplateVersion) &&
+		(f.Language == "" || FoldASCII(p.Language) == FoldASCII(f.Language)) &&
+		!slices.ContainsFunc(terms, func(t string) bool { return !p.mentions(t) }) &&
 		(f.IncludeGone || p.State != StateGone)
+}
+
+// mentions reports whether term (folded, FoldASCII) is in one of the fields Query
+// searches.
+func (p Project) mentions(term string) bool {
+	has := func(s string) bool { return strings.Contains(FoldASCII(s), term) }
+	return has(p.Name) || has(p.Description) || has(p.Language) || has(p.Owner) || slices.ContainsFunc(p.Topics, has)
 }
 
 // AuditEvent records who did what. Principal is unverified in the MVP.

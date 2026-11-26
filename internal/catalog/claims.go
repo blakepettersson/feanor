@@ -297,9 +297,17 @@ func sameValue(a, b json.RawMessage) bool {
 	return reflect.DeepEqual(x, y)
 }
 
-// decodeExact decodes one JSON value with each number as its exact
-// rational in lowest terms, so equal numbers spelled differently match.
-func decodeExact(b []byte) (any, error) {
+// DecodeValue decodes a claim's value for showing: one JSON value, numbers
+// as json.Number, exact. It fails exactly when Resolve can't read the value
+// to compare it, so a value shown is one Resolve compared.
+func DecodeValue(b []byte) (any, error) {
+	if _, err := decodeExact(b); err != nil {
+		return nil, err
+	}
+	return decodeOne(b) // again: decodeExact rewrites numbers in place
+}
+
+func decodeOne(b []byte) (any, error) {
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.UseNumber()
 	var v any
@@ -308,6 +316,16 @@ func decodeExact(b []byte) (any, error) {
 	}
 	if _, err := d.Token(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("trailing data after JSON value")
+	}
+	return v, nil
+}
+
+// decodeExact decodes one JSON value with each number as its exact
+// rational in lowest terms, so equal numbers spelled differently match.
+func decodeExact(b []byte) (any, error) {
+	v, err := decodeOne(b)
+	if err != nil {
+		return nil, err
 	}
 	return exactNumbers(v)
 }

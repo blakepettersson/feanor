@@ -3,6 +3,8 @@ package e2e
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -225,5 +227,86 @@ func TestPostgresAppendAudit(t *testing.T) {
 	}
 	if action != "project.create" || repoURL != "https://github.com/acme/svc" {
 		t.Errorf("audit row: %s %s", action, repoURL)
+	}
+}
+
+// observed is a repository as discovery records it, with the fields query
+// searches.
+func observed(t *testing.T, id, name, owner, description, language string, topics ...string) catalog.Observation {
+	t.Helper()
+	cl := func(source, attr string, v any) catalog.Claim {
+		c, err := catalog.NewClaim(source, attr, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	cs := []catalog.Claim{
+		cl(catalog.FromGitHubRepo, catalog.AttrName, name),
+		cl(catalog.FromGitHubRepo, catalog.AttrRepoURL, "https://github.com/acme/"+name),
+		cl(catalog.FromGitHubRepo, catalog.AttrDescription, description),
+		cl(catalog.FromGitHubRepo, catalog.AttrLanguage, language),
+		cl(catalog.FromGitHubCodeowners, catalog.AttrOwner, owner),
+	}
+	if len(topics) > 0 {
+		cs = append(cs, cl(catalog.FromGitHubRepo, catalog.AttrTopics, topics))
+	}
+	return catalog.Observation{ExternalID: "github.com:" + id, Namespace: "acme",
+		Sources: []string{catalog.FromGitHubRepo, catalog.FromGitHubCodeowners}, Claims: cs}
+}
+
+// query and language filter alike in both stores: every word somewhere in
+// the name, description, language, owner or a topic.
+func TestListQuery(t *testing.T) {
+	ctx := context.Background()
+	page := []catalog.Observation{
+		observed(t, "R_1", "ledger", "payments", "Double-entry ledger for card payments", "Go", "kafka", "postgres"),
+		observed(t, "R_2", "checkout-web", "storefront", "Checkout pages", "TypeScript", "web"),
+		observed(t, "R_3", "fraud", "risk", "Scores card transactions", "Python", "ml", "kafka-streams"),
+		observed(t, "R_4", "100%_done", "misc", "Odd characters", "Go"),
+		observed(t, "R_5", "uber", "misc", "Über-Service", "Rust"),
+	}
+	for name, s := range map[string]catalog.Store{"postgres": openStore(t, newDB(t)), "memory": catalog.NewMemoryStore()} {
+		obs := s.(interface {
+			Observe(context.Context, []catalog.Observation, time.Time) (catalog.ObserveResult, error)
+		})
+		if _, err := obs.Observe(ctx, page, base); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			filter catalog.Filter
+			want   string // names, sorted
+		}{
+			{catalog.Filter{Query: "KAFKA"}, "fraud ledger"},           // topics, by substring
+			{catalog.Filter{Query: "card kafka"}, "fraud ledger"},      // description and topic
+			{catalog.Filter{Query: "card web"}, ""},                    // every word must match
+			{catalog.Filter{Query: "payments"}, "ledger"},              // owner and description
+			{catalog.Filter{Query: "storefront"}, "checkout-web"},      // owner only
+			{catalog.Filter{Query: "script"}, "checkout-web"},          // language
+			{catalog.Filter{Query: "  checkout  "}, "checkout-web"},    // name, spaces trimmed
+			{catalog.Filter{Query: "%"}, "100%_done"},                  // literal, not a pattern
+			{catalog.Filter{Query: "_"}, "100%_done"},                  // literal, not a pattern
+			{catalog.Filter{Language: "go"}, "100%_done ledger"},       // exact, any case
+			{catalog.Filter{Language: "Go", Query: "kafka"}, "ledger"}, // combined
+			{catalog.Filter{Language: "Pyth"}, ""},                     // not a substring
+			{catalog.Filter{Query: "kafka", Owner: "risk"}, "fraud"},   // with the other filters
+			{catalog.Filter{Query: "Über"}, "uber"},                    // non-ASCII letters in the same case
+			{catalog.Filter{Query: "über-"}, ""},                       // but not in another: A to Z fold only
+			{catalog.Filter{Query: "SERVICE Über"}, "uber"},
+			{catalog.Filter{Language: "RUST"}, "uber"},
+		} {
+			ps, err := s.ListProjects(ctx, tc.filter)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, p := range ps {
+				got = append(got, p.Name)
+			}
+			slices.Sort(got)
+			if strings.Join(got, " ") != tc.want {
+				t.Errorf("%s %+v: got %v, want %s", name, tc.filter, got, tc.want)
+			}
+		}
 	}
 }

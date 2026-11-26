@@ -321,3 +321,20 @@ func TestSameValue(t *testing.T) {
 		}
 	}
 }
+
+// DecodeValue reads exactly what Resolve can compare: anything else is an
+// error, so a value shown is never one Resolve treated as unreadable.
+func TestDecodeValue(t *testing.T) {
+	v, err := DecodeValue([]byte(`{"seed": 9007199254740993} `))
+	if b, _ := json.Marshal(v); err != nil || string(b) != `{"seed":9007199254740993}` {
+		t.Errorf("exact number: %s, %v", b, err)
+	}
+	for _, bad := range []string{`"a" "b"`, `{`, `1e1000000000`, ``} {
+		if _, err := DecodeValue([]byte(bad)); err == nil {
+			t.Errorf("%q decoded", bad)
+		}
+		if sameValue(json.RawMessage(bad), json.RawMessage(" "+bad)) { // different bytes: decoded to compare
+			t.Errorf("%q: Resolve compares what DecodeValue can't read", bad)
+		}
+	}
+}

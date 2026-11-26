@@ -4,7 +4,9 @@ package mcpserver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -92,16 +94,18 @@ func New(d Deps) *mcp.Server {
 	}, h.linkRepo)
 
 	mcp.AddTool(s, &mcp.Tool{
-		Name:        "list_projects",
-		Title:       "List projects",
-		Description: "List projects in the catalog, newest first. Filter by owner, template, template version or name.",
+		Name:  "list_projects",
+		Title: "List projects",
+		Description: "List projects in the catalog, newest first. Search with query (words found in the name, description, language, owner or topics: \"payments kafka\"), " +
+			"or filter by owner, template, template version, language or name.",
 		Annotations: readOnly,
 	}, h.listProjects)
 
 	mcp.AddTool(s, &mcp.Tool{
-		Name:        "get_project",
-		Title:       "Get a project",
-		Description: "Get one project by ID, including the template version and inputs it was created with.",
+		Name:  "get_project",
+		Title: "Get a project",
+		Description: "Get one project by ID, including the template version and inputs it was created with, " +
+			"each source's claims about it (Feanor, the repository, answers.json, CODEOWNERS), and where they disagree on owner or template.",
 		Annotations: readOnly,
 	}, h.getProject)
 
@@ -109,7 +113,8 @@ func New(d Deps) *mcp.Server {
 		Name:  "get_context_for",
 		Title: "Find the project for a repo",
 		Description: "Resolve a repository URL, owner/repo name or project name to its catalog entry and owner. " +
-			"Useful when working inside a repo and asking who owns it or which template it uses.",
+			"Useful when working inside a repo and asking who owns it or which template it uses. " +
+			"Pass path (relative to the repository root) for the owners of that file or directory, by CODEOWNERS.",
 		Annotations: readOnly,
 	}, h.getContextFor)
 
@@ -223,6 +228,8 @@ type listProjectsIn struct {
 	Template        string `json:"template,omitempty" jsonschema:"only projects created from this template"`
 	TemplateVersion string `json:"template_version,omitempty" jsonschema:"only projects on this template version, e.g. to find outdated ones"`
 	NameContains    string `json:"name_contains,omitempty" jsonschema:"case-insensitive substring of the project name"`
+	Query           string `json:"query,omitempty" jsonschema:"free-text search: every word must appear (case-insensitive) in the name, description, language, owner or a topic; up to 8 words"`
+	Language        string `json:"language,omitempty" jsonschema:"only projects whose main language is this, e.g. Go (case-insensitive)"`
 	Limit           int    `json:"limit,omitempty" jsonschema:"maximum results (default 50, max 500)"`
 }
 
@@ -231,10 +238,17 @@ type listProjectsOut struct {
 }
 
 func (h *handlers) listProjects(ctx context.Context, _ *mcp.CallToolRequest, in listProjectsIn) (*mcp.CallToolResult, listProjectsOut, error) {
-	ps, err := h.d.Catalog.ListProjects(ctx, catalog.Filter{
+	f := catalog.Filter{
 		Owner: in.Owner, TemplateName: in.Template, TemplateVersion: in.TemplateVersion,
-		NameContains: in.NameContains, Limit: in.Limit,
-	})
+		NameContains: in.NameContains, Query: in.Query, Language: in.Language, Limit: in.Limit,
+	}
+	if len(in.Query) > catalog.MaxQueryBytes || len(f.Terms()) > catalog.MaxQueryTerms {
+		return nil, listProjectsOut{}, fmt.Errorf("query is too long: use at most %d words (%d bytes); the most distinctive ones find a project", catalog.MaxQueryTerms, catalog.MaxQueryBytes)
+	}
+	if len(in.Language) > catalog.MaxQueryBytes {
+		return nil, listProjectsOut{}, fmt.Errorf("language is over %d bytes: pass a language name such as Go", catalog.MaxQueryBytes)
+	}
+	ps, err := h.d.Catalog.ListProjects(ctx, f)
 	if err != nil {
 		return nil, listProjectsOut{}, err
 	}
@@ -253,6 +267,10 @@ type getProjectIn struct {
 
 type getProjectOut struct {
 	Project projectDTO `json:"project"`
+	// Claims are what each source says about the project; the project's
+	// fields are the chosen ones.
+	Claims    []claimDTO    `json:"claims"`
+	Conflicts []conflictDTO `json:"conflicts"`
 }
 
 func (h *handlers) getProject(ctx context.Context, _ *mcp.CallToolRequest, in getProjectIn) (*mcp.CallToolResult, getProjectOut, error) {
@@ -263,23 +281,48 @@ func (h *handlers) getProject(ctx context.Context, _ *mcp.CallToolRequest, in ge
 	if err != nil {
 		return nil, getProjectOut{}, err
 	}
-	return nil, getProjectOut{Project: toDTO(p)}, nil
+	claims, err := h.d.Catalog.Claims(ctx, p.ID)
+	if err != nil {
+		return nil, getProjectOut{}, err
+	}
+	out := getProjectOut{Project: toDTO(p), Claims: claimDTOs(claims), Conflicts: conflictDTOs(claims)}
+	return nil, out, nil
 }
 
 // --- get_context_for ---
 
 type contextIn struct {
-	Ref string `json:"ref" jsonschema:"a repository URL, owner/repo, or project name"`
+	Ref  string `json:"ref" jsonschema:"a repository URL, owner/repo, or project name"`
+	Path string `json:"path,omitempty" jsonschema:"a file or directory in the repository, relative to its root, to get its owners by CODEOWNERS; end a directory with / (internal/billing/), as CODEOWNERS rules for a directory match what is in it"`
 }
 
 type contextOut struct {
 	Found   bool        `json:"found"`
 	Project *projectDTO `json:"project,omitempty"`
-	Hint    string      `json:"hint,omitempty"`
+	// PathOwners is path's owners by the repository's CODEOWNERS, when a
+	// path was asked for and the rules are recorded.
+	PathOwners *pathOwnersDTO `json:"path_owners,omitempty"`
+	// Conflicts are the sources disagreeing on owner or template.
+	Conflicts []conflictDTO `json:"conflicts,omitempty"`
+	Hint      string        `json:"hint,omitempty"`
 }
 
-// getContextFor matches the catalog by name or repo URL. File paths and
-// owners from CODEOWNERS come with discovery's file reads.
+type pathOwnersDTO struct {
+	Path string `json:"path"`
+	// Owners is empty when no rule matches, or the matching rule names no
+	// one: the path is unowned, and the project's owner is who to ask.
+	Owners []string `json:"owners"`
+	// Rule is the CODEOWNERS pattern that decided it (the last that
+	// matches), or empty.
+	Rule   string `json:"rule,omitempty"`
+	Source string `json:"source"`
+}
+
+// maxContextPath bounds path: Linux's PATH_MAX, longer than any real
+// repository path.
+const maxContextPath = 4096
+
+// getContextFor matches the catalog by name or repo URL.
 func (h *handlers) getContextFor(ctx context.Context, _ *mcp.CallToolRequest, in contextIn) (*mcp.CallToolResult, contextOut, error) {
 	// Reduce any URL or remote form (https, ssh://, scp-style, with userinfo or
 	// a port) to lowercase path segments; only owner/repo is compared, since
@@ -293,6 +336,10 @@ func (h *handlers) getContextFor(ctx context.Context, _ *mcp.CallToolRequest, in
 	if name == "" {
 		return nil, contextOut{}, errors.New("ref is empty: pass a repository URL (e.g. the output of `git remote get-url origin`), owner/repo, or a project name")
 	}
+	path := strings.TrimPrefix(strings.TrimSpace(in.Path), "./")
+	if len(path) > maxContextPath {
+		return nil, contextOut{}, fmt.Errorf("path is over %d bytes: pass a path relative to the repository root", maxContextPath)
+	}
 	ps, err := h.d.Catalog.ListProjects(ctx, catalog.Filter{Name: name, Limit: 5})
 	if err != nil {
 		return nil, contextOut{}, err
@@ -300,11 +347,114 @@ func (h *handlers) getContextFor(ctx context.Context, _ *mcp.CallToolRequest, in
 	for _, p := range ps {
 		url := segs(p.RepoURL)
 		if len(ref) == 1 || (len(url) >= 2 && url[len(url)-2] == ref[len(ref)-2]) {
-			dto := toDTO(p)
-			return nil, contextOut{Found: true, Project: &dto}, nil
+			return h.context(ctx, p, path)
 		}
 	}
 	return nil, contextOut{Found: false, Hint: "Not in the catalog. Projects created through Feanor are listed, and, on a server that runs discovery, repositories in the orgs it scans, from the next scan after they are created."}, nil
+}
+
+// context is a found project's context: its claims' conflicts, and path's
+// owners when asked for.
+func (h *handlers) context(ctx context.Context, p catalog.Project, path string) (*mcp.CallToolResult, contextOut, error) {
+	claims, err := h.d.Catalog.Claims(ctx, p.ID)
+	if err != nil {
+		return nil, contextOut{}, err
+	}
+	dto := toDTO(p)
+	out := contextOut{Found: true, Project: &dto}
+	if cs := conflictDTOs(claims); len(cs) > 0 {
+		out.Conflicts = cs
+	}
+	if path == "" {
+		return nil, out, nil
+	}
+	o, ok := catalog.OwnersOf(claims, path)
+	if !ok {
+		out.Hint = "No CODEOWNERS rules are recorded for this repository that this server can read (none in it, or discovery hasn't read it yet), so the project's owner is who to ask about " + path + "."
+		return nil, out, nil
+	}
+	out.PathOwners = &pathOwnersDTO{Path: path, Owners: o.Rule.Owners, Rule: o.Rule.Pattern, Source: o.Source}
+	if out.PathOwners.Owners == nil {
+		out.PathOwners.Owners = []string{}
+	}
+	return nil, out, nil
+}
+
+// claimDTO is the wire form of catalog.Claim, with its value decoded.
+type claimDTO struct {
+	Attribute string `json:"attribute"`
+	Source    string `json:"source"`
+	// Value is left out for owners_by_path, which can run to a thousand
+	// rules: Rules counts them, and get_context_for answers for a path.
+	Value any  `json:"value,omitempty"`
+	Rules *int `json:"rules,omitempty"`
+	// Unreadable is a value this server can't decode: corrupt, or written
+	// in a newer release's shape.
+	Unreadable  bool   `json:"unreadable,omitempty"`
+	Confidence  string `json:"confidence"`
+	Chosen      bool   `json:"chosen"`
+	ObservedAt  string `json:"observed_at"`
+	ConfirmedAt string `json:"confirmed_at"`
+}
+
+func claimDTOs(claims []catalog.Claim) []claimDTO {
+	chosen := catalog.Resolve(claims).Chosen
+	out := make([]claimDTO, 0, len(claims))
+	for _, c := range claims {
+		d := claimDTO{
+			Attribute: c.Attribute, Source: c.Source, Confidence: c.Confidence,
+			Chosen:     chosen[c.Attribute].Source == c.Source,
+			ObservedAt: c.ObservedAt.UTC().Format(time.RFC3339), ConfirmedAt: c.ConfirmedAt.UTC().Format(time.RFC3339),
+		}
+		if c.Attribute == catalog.AttrOwnersByPath {
+			var rules []json.RawMessage
+			if err := json.Unmarshal(c.Value, &rules); err != nil {
+				d.Unreadable = true
+			} else {
+				n := len(rules)
+				d.Rules = &n
+			}
+		} else {
+			d.Value, d.Unreadable = claimValue(c.Value)
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+// claimValue decodes a claim's value for the wire, numbers kept exact (as
+// json.Number) as the catalog keeps them: a template input can be an
+// integer past float64's precision. unreadable reports a value Resolve
+// can't compare either (catalog.DecodeValue), so a conflict never shows two
+// equal values unmarked.
+func claimValue(b json.RawMessage) (v any, unreadable bool) {
+	v, err := catalog.DecodeValue(b)
+	return v, err != nil
+}
+
+// conflictDTO is two sources disagreeing on an attribute: the value
+// chosen, by precedence, and the other. A value this server can't decode
+// goes out as null, marked unreadable so it isn't read as a null claim.
+type conflictDTO struct {
+	Attribute        string `json:"attribute"`
+	ChosenSource     string `json:"chosen_source"`
+	ChosenValue      any    `json:"chosen_value"`
+	ChosenUnreadable bool   `json:"chosen_unreadable,omitempty"`
+	OtherSource      string `json:"other_source"`
+	OtherValue       any    `json:"other_value"`
+	OtherUnreadable  bool   `json:"other_unreadable,omitempty"`
+}
+
+func conflictDTOs(claims []catalog.Claim) []conflictDTO {
+	out := []conflictDTO{}
+	for _, c := range catalog.Resolve(claims).Conflicts {
+		d := conflictDTO{Attribute: c.Attribute, ChosenSource: c.Chosen.Source, OtherSource: c.Other.Source}
+		// Resolve lists a value that doesn't decode as differing too.
+		d.ChosenValue, d.ChosenUnreadable = claimValue(c.Chosen.Value)
+		d.OtherValue, d.OtherUnreadable = claimValue(c.Other.Value)
+		out = append(out, d)
+	}
+	return out
 }
 
 // projectDTO is the wire form of catalog.Project (times as RFC 3339 strings).
@@ -326,6 +476,13 @@ type projectDTO struct {
 	// archived in its git host, and "gone" one discovery no longer finds.
 	State          string `json:"state,omitempty"`
 	DraftExpiresAt string `json:"draft_expires_at,omitempty"`
+	// Namespace and ExternalID are where discovery found the repository:
+	// its org, and its ID in the git host, which survives renames.
+	Namespace   string   `json:"namespace,omitempty"`
+	ExternalID  string   `json:"external_id,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Language    string   `json:"language,omitempty"`
+	Topics      []string `json:"topics,omitempty"`
 }
 
 func toDTO(p catalog.Project) projectDTO {
@@ -334,6 +491,7 @@ func toDTO(p catalog.Project) projectDTO {
 		TemplateName: p.TemplateName, TemplateVersion: p.TemplateVersion, TemplateDigest: p.TemplateDigest,
 		Inputs: p.Inputs, Source: p.Source, CreatedBy: p.CreatedBy,
 		CreatedAt: p.CreatedAt.UTC().Format(time.RFC3339), State: p.State,
+		Namespace: p.Namespace, ExternalID: p.ExternalID, Description: p.Description, Language: p.Language, Topics: p.Topics,
 	}
 	if p.DraftExpiresAt != nil {
 		d.DraftExpiresAt = p.DraftExpiresAt.UTC().Format(time.RFC3339)
