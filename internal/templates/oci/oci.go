@@ -13,8 +13,8 @@
 //
 // Registry calls happen only in Run, in the background: List and Get read
 // what the last refresh loaded, so a tool call never waits on a registry.
-// The set of references can change while running (SetRefs), as Package
-// resources come and go.
+// The set of references can change while running (SetRefs), as a packages
+// file is edited.
 //
 // A refresh's scheduling and serving decisions (what is due, what a fetch's
 // outcome means, what to revoke, publish and evict, when to wake) are pure
@@ -89,38 +89,6 @@ type Options struct {
 	Open Opener
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
-	// OnPublish, if set, receives every reference's state each time List and
-	// Get see a new view: for writing Package status. It is called from Run
-	// and must not block.
-	OnPublish func([]RefStatus)
-}
-
-// RefStatus is what one reference resolves to, as of the last publish.
-type RefStatus struct {
-	Ref Ref
-	// Template is the build being served; nil until one has loaded.
-	Template *templates.Template
-	// Err is the latest attempt's error. With a Template, that last good
-	// build is still served; with neither set, the first fetch is pending.
-	Err error
-	// Pending means Ref changed and its first fetch hasn't finished: the
-	// Template is the build this installation served under its previous ref.
-	Pending bool
-}
-
-// Ref is one template package to serve.
-type Ref struct {
-	// Ref is registry/path/name:tag, optionally pinned as :tag@sha256:… or
-	// @sha256:….
-	Ref string
-	// Name is the template name the package must declare. Empty means the
-	// repository's last path segment; a Package resource sets its own name.
-	Name string
-	// ID identifies the object that installed the package, such as a
-	// Package's UID; empty for flags. A new ID under the same name is a new
-	// installation: the old one's builds are revoked, even if the watch only
-	// ever saw the name present (a delete and recreate between two lists).
-	ID string
 }
 
 type reference struct {
@@ -128,22 +96,13 @@ type reference struct {
 	repository string // registry/path
 	ref        string // the tag or digest to resolve
 	pinned     bool
-	name       string // the template name the package must declare
-	nameFrom   string // what name comes from, for the mismatch message
-	id         string // Ref.ID
+	name       string // the template name the package must declare: the repository's last segment
 	parseErr   error  // set if raw isn't a usable reference
-	in         Ref    // as given, for RefStatus
 }
 
-type installedBuild struct {
-	id  string
-	tpl *templates.Template
-}
-
-// key identifies a reference's entry. The name is part of it: a Package
-// renamed over the same ref must be checked again, not served from an entry
-// that passed under the old name.
-func (r reference) key() string { return r.raw + "\x00" + r.name + "\x00" + r.id }
+// key identifies a reference's entry. The name comes from raw, so raw alone
+// says which package, and which template, an entry is for.
+func (r reference) key() string { return r.raw }
 
 // entry is what one reference currently resolves to.
 type entry struct {
@@ -168,11 +127,11 @@ type Source struct {
 	// refreshMu serializes refreshes, and so registry calls, and guards current.
 	refreshMu sync.Mutex
 	current   map[string]*entry // by reference.key
-	// previous is the build each installation (template name, Ref.ID) last
-	// served, so a ref change keeps serving it until the new ref's first
-	// fetch finishes: a promotion doesn't hide the template while it loads.
-	// If that fetch fails, the template is reported as failed instead.
-	previous map[string]installedBuild
+	// previous is the build each template name last served, so a ref
+	// change keeps serving it until the new ref's first fetch finishes: a
+	// promotion doesn't hide the template while it loads. If that fetch
+	// fails, the template is reported as failed instead.
+	previous map[string]*templates.Template
 
 	// mu guards everything below and is never held across a registry call,
 	// so reads never wait on a refresh.
@@ -188,22 +147,21 @@ type Source struct {
 	// by repository: a cached build keeps the repository it was first loaded
 	// from, so a package copied to another repository still matches.
 	served map[string]bool
-	// installed is each configured template name's installation ID, as of
-	// the last refresh, for revoke.
-	installed map[string]string
+	// installed is the configured template names as of the last refresh,
+	// for revoke.
+	installed map[string]bool
 
 	ready     chan struct{} // closed after the first refresh with refs known
 	readyOnce sync.Once
 	kick      chan struct{} // wakes Run when refs change
 	readyWait time.Duration // maxReadyWait; shorter in tests
-	onPublish func([]RefStatus)
 }
 
 var _ templates.Source = (*Source)(nil)
 
 // New checks the options and parses the references. It contacts no registry:
 // Run fetches. With no Refs, reads wait until SetRefs has been called and
-// refreshed, so a server watching Package resources doesn't start out empty.
+// refreshed, so a server given its refs after New doesn't start out empty.
 func New(o Options) (*Source, error) {
 	if (o.Verifier == nil) == !o.AllowUnsigned {
 		return nil, errors.New("choose one: a trust policy to verify template packages, or allow unsigned packages")
@@ -217,12 +175,11 @@ func New(o Options) (*Source, error) {
 		interval:  cmp.Or(o.ResolveInterval, DefaultResolveInterval),
 		now:       o.Now,
 		current:   map[string]*entry{},
-		previous:  map[string]installedBuild{},
+		previous:  map[string]*templates.Template{},
 		builds:    map[digest.Digest]*build{},
 		ready:     make(chan struct{}),
 		kick:      make(chan struct{}, 1),
 		readyWait: maxReadyWait,
-		onPublish: o.OnPublish,
 	}
 	if s.open == nil {
 		var err error
@@ -234,12 +191,8 @@ func New(o Options) (*Source, error) {
 		s.now = time.Now
 	}
 	if len(o.Refs) > 0 {
-		refs := make([]Ref, 0, len(o.Refs))
-		for _, r := range o.Refs {
-			refs = append(refs, Ref{Ref: r})
-		}
 		// Configured by hand, so a bad reference is a startup error.
-		if err := s.SetRefs(refs); err != nil {
+		if err := s.SetRefs(o.Refs); err != nil {
 			return nil, err
 		}
 	}
@@ -249,7 +202,7 @@ func New(o Options) (*Source, error) {
 // SetRefs replaces the references to serve and wakes Run. A reference that
 // doesn't parse is kept, as an error that List and Get report, and also
 // returned; the others take effect either way.
-func (s *Source) SetRefs(refs []Ref) error {
+func (s *Source) SetRefs(refs []string) error {
 	parsed := make([]reference, 0, len(refs))
 	var errs []error
 	for _, r := range refs {
@@ -269,22 +222,20 @@ func (s *Source) SetRefs(refs []Ref) error {
 	return errors.Join(errs...)
 }
 
-func parseRef(in Ref) reference {
-	out := reference{raw: in.Ref, name: in.Name, id: in.ID, in: in, nameFrom: "its Package is named"}
-	r, err := registry.ParseReference(in.Ref)
+func parseRef(raw string) reference {
+	out := reference{raw: raw}
+	r, err := registry.ParseReference(raw)
 	switch {
 	case err != nil:
-		out.parseErr = fmt.Errorf("template package %q: %w", in.Ref, err)
+		out.parseErr = fmt.Errorf("template package %q: %w", raw, err)
 		return out
 	case r.Reference == "":
-		out.parseErr = fmt.Errorf("template package %q: add a tag or digest, e.g. %s:1.0.0", in.Ref, in.Ref)
+		out.parseErr = fmt.Errorf("template package %q: add a tag or digest, e.g. %s:1.0.0", raw, raw)
 		return out
 	}
 	_, digestErr := r.Digest()
 	out.repository, out.ref, out.pinned = r.Registry+"/"+r.Repository, r.Reference, digestErr == nil
-	if out.name == "" {
-		out.name, out.nameFrom = path.Base(r.Repository), "its repository is named"
-	}
+	out.name = path.Base(r.Repository)
 	return out
 }
 
@@ -377,7 +328,7 @@ func (s *Source) Get(ctx context.Context, ref string) (*templates.Template, erro
 // findBuild resolves a digest ref among the cached builds and marks the match
 // used, so eviction spares builds that outstanding previews still name. Only
 // builds of a template name still configured count, from any repository;
-// revoke drops the rest, so removing a Package revokes its builds for good.
+// revoke drops the rest, so removing a package revokes its builds for good.
 func (s *Source) findBuild(ref string, errs []error) (*templates.Template, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -420,7 +371,7 @@ func (s *Source) refresh(ctx context.Context) time.Time {
 	if s.revoke(refs) {
 		// Published at once, so List and Get by name stop serving a revoked
 		// build now rather than after the first fetch, which can take a
-		// while. Only then: a Package that merely moves to a new tag keeps
+		// while. Only then: a package that merely moves to a new ref keeps
 		// serving its current build until the new one has loaded.
 		s.publish(refs)
 	}
@@ -493,9 +444,6 @@ func (s *Source) publish(refs []reference) {
 	s.view, s.viewErrs, s.served = p.view, p.errs, p.served
 	s.published = true
 	s.mu.Unlock()
-	if s.onPublish != nil {
-		s.onPublish(p.statuses)
-	}
 }
 
 // fetch resolves r and returns its build, from the cache when the digest is
@@ -537,7 +485,7 @@ func (s *Source) fetch(ctx context.Context, r reference, now time.Time) (*templa
 	// another repository. Otherwise a package in one repository could stand
 	// in for another template, past the allow-list.
 	if b.tpl.Manifest.Name != r.name {
-		return nil, fmt.Errorf("%s: the package declares template %q, but %s %q; they must match", r.raw, b.tpl.Manifest.Name, r.nameFrom, r.name)
+		return nil, fmt.Errorf("%s: the package declares template %q, but its repository is named %q; they must match", r.raw, b.tpl.Manifest.Name, r.name)
 	}
 	s.mu.Lock()
 	b.used = now

@@ -576,11 +576,11 @@ func TestSetRefsAddsAndRemoves(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	if err := s.SetRefs([]Ref{{Ref: repo + ":1.0.0"}, {Ref: "registry.test/acme/other:2.0.0"}}); err != nil {
+	if err := s.SetRefs([]string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}); err != nil {
 		t.Fatal(err)
 	}
 	waitFor("other@2.0.0,svc@1.0.0")
-	if err := s.SetRefs([]Ref{{Ref: "registry.test/acme/other:2.0.0"}}); err != nil {
+	if err := s.SetRefs([]string{"registry.test/acme/other:2.0.0"}); err != nil {
 		t.Fatal(err)
 	}
 	waitFor("other@2.0.0")
@@ -592,39 +592,13 @@ func otherFS() fstest.MapFS {
 	return fsys
 }
 
-// A Package resource names the template its package must declare, whatever
-// the repository is called.
-func TestRefNameOverridesRepository(t *testing.T) {
-	reg := &registryFake{}
-	reg.push(t, "registry.test/acme/templates", templateFS("1.0.0", "x\n"), "1")
-	s, err := New(Options{AllowUnsigned: true, Open: reg.open})
-	if err != nil {
-		t.Fatal(err)
-	}
-	src := testSource{s}
-	for _, tc := range []struct {
-		name, want string // want "" = loads
-	}{
-		{"svc", ""},
-		{"billing", `its Package is named "billing"`},
-	} {
-		if err := s.SetRefs([]Ref{{Ref: "registry.test/acme/templates:1", Name: tc.name}}); err != nil {
-			t.Fatal(err)
-		}
-		_, err := src.Get(t.Context(), "svc")
-		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
-			t.Errorf("Package %q: err = %v, want %q", tc.name, err, tc.want)
-		}
-	}
-}
-
 // A reference that doesn't parse is reported by reads, not dropped silently.
 func TestSetRefsKeepsBadRefsAsErrors(t *testing.T) {
 	s, err := New(Options{AllowUnsigned: true, Open: (&registryFake{}).open})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetRefs([]Ref{{Ref: "registry.test/acme/svc", Name: "svc"}}); err == nil {
+	if err := s.SetRefs([]string{"registry.test/acme/svc"}); err == nil {
 		t.Error("SetRefs accepted a reference without a tag or digest")
 	}
 	_, err = testSource{s}.Get(t.Context(), "svc")
@@ -797,7 +771,7 @@ func TestRemovedRefIsNotServedByDigest(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := testSource{s}
-	if err := s.SetRefs([]Ref{{Ref: repo + ":1.0.0"}, {Ref: "registry.test/acme/other:2.0.0"}}); err != nil {
+	if err := s.SetRefs([]string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}); err != nil {
 		t.Fatal(err)
 	}
 	svc, err := src.Get(t.Context(), "svc")
@@ -807,7 +781,7 @@ func TestRemovedRefIsNotServedByDigest(t *testing.T) {
 	if got, err := src.Get(t.Context(), "svc@"+svc.Digest); err != nil || got != svc {
 		t.Fatalf("by digest while configured: %v, %v", got, err)
 	}
-	if err := s.SetRefs([]Ref{{Ref: "registry.test/acme/other:2.0.0"}}); err != nil {
+	if err := s.SetRefs([]string{"registry.test/acme/other:2.0.0"}); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := src.Get(t.Context(), "svc@"+svc.Digest); err == nil {
@@ -851,7 +825,7 @@ func TestSlowFirstRefreshServesWhatLoaded(t *testing.T) {
 	}
 }
 
-// A source watching Package resources has no refs until the first SetRefs.
+// A source given its refs after New has none until the first SetRefs.
 // The refresh Run makes before then must not count as loaded, or a slow
 // first fetch would let reads answer "no templates" as if that were complete.
 func TestRefreshBeforeRefsKnownIsNotReady(t *testing.T) {
@@ -868,7 +842,7 @@ func TestRefreshBeforeRefsKnownIsNotReady(t *testing.T) {
 	}
 	s.readyWait = 100 * time.Millisecond
 	s.refresh(t.Context()) // Run's first pass, before the watch has listed anything
-	if err := s.SetRefs([]Ref{{Ref: repo + ":1.0.0"}}); err != nil {
+	if err := s.SetRefs([]string{repo + ":1.0.0"}); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -902,7 +876,7 @@ func TestMovedRepositoryStillServesByDigest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetRefs([]Ref{{Ref: moved + ":1.0.0"}}); err != nil {
+	if err := s.SetRefs([]string{moved + ":1.0.0"}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := src.Get(t.Context(), "svc@"+svc.Digest)
@@ -914,9 +888,9 @@ func TestMovedRepositoryStillServesByDigest(t *testing.T) {
 	}
 }
 
-// Deleting a Package revokes its builds; recreating one of the same name,
+// Removing a package revokes its builds; listing the template again,
 // pointing elsewhere, doesn't bring the old builds back for old previews.
-func TestRecreatedPackageDoesNotRestoreRevokedBuilds(t *testing.T) {
+func TestRelistedTemplateDoesNotRestoreRevokedBuilds(t *testing.T) {
 	reg := &registryFake{}
 	reg.push(t, repo, templateFS("1.0.0", "bad\n"), "1.0.0")
 	reg.push(t, "registry.test/fixed/svc", templateFS("1.0.1", "good\n"), "1.0.1")
@@ -925,148 +899,30 @@ func TestRecreatedPackageDoesNotRestoreRevokedBuilds(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := testSource{s}
-	set := func(refs ...Ref) {
+	set := func(refs ...string) {
 		t.Helper()
 		if err := s.SetRefs(refs); err != nil {
 			t.Fatal(err)
 		}
 		s.refresh(t.Context())
 	}
-	set(Ref{Ref: repo + ":1.0.0", Name: "svc"})
+	set(repo + ":1.0.0")
 	bad, err := src.Source.Get(t.Context(), "svc")
 	if err != nil {
 		t.Fatal(err)
 	}
-	set() // the Package is deleted
-	set(Ref{Ref: "registry.test/fixed/svc:1.0.1", Name: "svc"})
+	set() // the package is removed
+	set("registry.test/fixed/svc:1.0.1")
 	if got, err := src.Source.Get(t.Context(), "svc@"+bad.Digest); !errors.Is(err, templates.ErrTemplateNotFound) {
-		t.Errorf("revoked build by digest after recreating the Package: %v, %v", got, err)
+		t.Errorf("revoked build by digest after listing the template again: %v, %v", got, err)
 	}
 	if got, err := src.Source.Get(t.Context(), "svc"); err != nil || got.Manifest.Version != "1.0.1" {
-		t.Errorf("the recreated Package: %v, %v", got, err)
+		t.Errorf("the listed-again template: %v, %v", got, err)
 	}
 }
 
-// A Package whose ref is briefly unusable hides its builds but keeps them:
-// once the ref is fixed, previews made before still find theirs by digest.
-func TestUnparsableRefKeepsCachedBuilds(t *testing.T) {
-	reg := &registryFake{}
-	reg.push(t, repo, templateFS("1.0.0", "old\n"), "stable")
-	s, err := New(Options{AllowUnsigned: true, Open: reg.open})
-	if err != nil {
-		t.Fatal(err)
-	}
-	src := testSource{s}
-	set := func(refs ...Ref) {
-		t.Helper()
-		_ = s.SetRefs(refs) // the unparsable ref is reported here, and kept
-		s.refresh(t.Context())
-	}
-	set(Ref{Ref: repo + ":stable", Name: "svc"})
-	old, err := src.Source.Get(t.Context(), "svc")
-	if err != nil {
-		t.Fatal(err)
-	}
-	set(Ref{Ref: repo, Name: "svc"}) // no tag: doesn't parse
-	if got, err := src.Source.Get(t.Context(), "svc@"+old.Digest); err == nil {
-		t.Errorf("by digest while the ref is unusable: got %s, want an error", got.Ref())
-	}
-	reg.push(t, repo, templateFS("1.0.1", "new\n"), "stable")
-	set(Ref{Ref: repo + ":stable", Name: "svc"})
-	if got, err := src.Source.Get(t.Context(), "svc@"+old.Digest); err != nil || got.Manifest.Version != "1.0.0" {
-		t.Errorf("by digest after fixing the ref: %v, %v", got, err)
-	}
-	if got, err := src.Source.Get(t.Context(), "svc"); err != nil || got.Manifest.Version != "1.0.1" {
-		t.Errorf("the fixed ref: %v, %v", got, err)
-	}
-}
-
-// A Package deleted and recreated between two refreshes is seen only as a
-// new ID under the same name; that alone revokes the old installation's
-// builds, while the new one's still load.
-func TestNewInstallationIDRevokesOldBuilds(t *testing.T) {
-	reg := &registryFake{}
-	reg.push(t, repo, templateFS("1.0.0", "bad\n"), "1.0.0")
-	reg.push(t, "registry.test/fixed/svc", templateFS("1.0.1", "good\n"), "1.0.1")
-	s, err := New(Options{AllowUnsigned: true, Open: reg.open})
-	if err != nil {
-		t.Fatal(err)
-	}
-	set := func(refs ...Ref) {
-		t.Helper()
-		if err := s.SetRefs(refs); err != nil {
-			t.Fatal(err)
-		}
-		s.refresh(t.Context())
-	}
-	set(Ref{Ref: repo + ":1.0.0", Name: "svc", ID: "uid-1"})
-	bad, err := s.Get(t.Context(), "svc")
-	if err != nil {
-		t.Fatal(err)
-	}
-	set(Ref{Ref: "registry.test/fixed/svc:1.0.1", Name: "svc", ID: "uid-2"}) // no refresh saw it gone
-	if got, err := s.Get(t.Context(), "svc@"+bad.Digest); !errors.Is(err, templates.ErrTemplateNotFound) {
-		t.Errorf("the old installation's build by digest: %v, %v", got, err)
-	}
-	good, err := s.Get(t.Context(), "svc")
-	if err != nil || good.Manifest.Version != "1.0.1" {
-		t.Fatalf("the new installation: %v, %v", good, err)
-	}
-	if got, err := s.Get(t.Context(), "svc@"+good.Digest); err != nil || got != good {
-		t.Errorf("the new installation's build by digest: %v, %v", got, err)
-	}
-	// Same ID, same ref: nothing is revoked.
-	set(Ref{Ref: "registry.test/fixed/svc:1.0.1", Name: "svc", ID: "uid-2"})
-	if _, err := s.Get(t.Context(), "svc@"+good.Digest); err != nil {
-		t.Errorf("an unchanged installation lost its build: %v", err)
-	}
-}
-
-// While the new installation is still being fetched, the old one's build is
-// no longer served by name either.
-func TestNewInstallationHidesOldBuildDuringFetch(t *testing.T) {
-	reg := &registryFake{}
-	reg.push(t, repo, templateFS("1.0.0", "bad\n"), "1.0.0")
-	reg.push(t, "registry.test/fixed/svc", templateFS("1.0.1", "good\n"), "1.0.1")
-	var s *Source
-	var during []string // what Get "svc" returned while each fetch was under way
-	open := func(repository string) (oras.Target, error) {
-		got, err := s.Get(t.Context(), "svc")
-		switch {
-		case err == nil:
-			during = append(during, got.Manifest.Version)
-		case strings.Contains(err.Error(), "still loading"):
-			during = append(during, "still loading")
-		default:
-			during = append(during, err.Error())
-		}
-		return reg.open(repository)
-	}
-	s, err := New(Options{AllowUnsigned: true, Open: open})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.readyWait = time.Millisecond // the first fetch's Get has nothing to wait for
-	if err := s.SetRefs([]Ref{{Ref: repo + ":1.0.0", Name: "svc", ID: "uid-1"}}); err != nil {
-		t.Fatal(err)
-	}
-	s.refresh(t.Context())
-	during = nil
-	if err := s.SetRefs([]Ref{{Ref: "registry.test/fixed/svc:1.0.1", Name: "svc", ID: "uid-2"}}); err != nil {
-		t.Fatal(err)
-	}
-	s.refresh(t.Context())
-	if want := []string{"still loading"}; !slices.Equal(during, want) {
-		t.Errorf("Get svc during the new installation's fetch = %v, want %v", during, want)
-	}
-	if got, err := s.Get(t.Context(), "svc"); err != nil || got.Manifest.Version != "1.0.1" {
-		t.Errorf("Get svc after the fetch = %v, %v; want the 1.0.1 build", got, err)
-	}
-}
-
-// A Package that only moves to a new tag (same installation) keeps serving
-// its current build while the new one is fetched; promotions don't make the
-// template disappear.
+// A package that only moves to a new tag keeps serving its current build
+// while the new one is fetched; promotions don't make the template disappear.
 func TestRefChangeKeepsServingDuringFetch(t *testing.T) {
 	reg := &registryFake{}
 	reg.push(t, repo, templateFS("1.0.0", "a\n"), "1.0.0")
@@ -1088,11 +944,11 @@ func TestRefChangeKeepsServingDuringFetch(t *testing.T) {
 	if s, err = New(Options{AllowUnsigned: true, Open: open}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetRefs([]Ref{{Ref: repo + ":1.0.0", Name: "svc", ID: "uid-1"}}); err != nil {
+	if err := s.SetRefs([]string{repo + ":1.0.0"}); err != nil {
 		t.Fatal(err)
 	}
 	s.refresh(t.Context())
-	if err := s.SetRefs([]Ref{{Ref: repo + ":1.1.0", Name: "svc", ID: "uid-1"}}); err != nil {
+	if err := s.SetRefs([]string{repo + ":1.1.0"}); err != nil {
 		t.Fatal(err)
 	}
 	fetching.Store(true)
@@ -1106,42 +962,9 @@ func TestRefChangeKeepsServingDuringFetch(t *testing.T) {
 	}
 }
 
-// OnPublish reports each reference's state: loading, then the build, then
-// the build with the latest error when the registry fails, and a bad ref as
-// an error from the start.
-func TestOnPublishReportsEachRef(t *testing.T) {
-	reg, clk := &registryFake{}, newClock()
-	reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0.0")
-	var got [][]RefStatus
-	s, err := New(Options{AllowUnsigned: true, Open: reg.open, Now: clk.now, ResolveInterval: time.Minute,
-		OnPublish: func(st []RefStatus) { got = append(got, st) }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	good, bad := Ref{Ref: repo + ":1.0.0", Name: "svc", ID: "u1"}, Ref{Ref: "registry.test/acme/x", Name: "x", ID: "u2"}
-	_ = s.SetRefs([]Ref{good, bad})
-	s.refresh(t.Context())
-	last := got[len(got)-1]
-	if len(last) != 2 || last[0].Ref != good || last[0].Template == nil || last[0].Err != nil {
-		t.Fatalf("after loading: %+v", last)
-	}
-	if last[1].Ref != bad || last[1].Template != nil || last[1].Err == nil {
-		t.Errorf("bad ref: %+v", last[1])
-	}
-
-	reg.down = true
-	clk.advance(time.Hour)
-	s.refresh(t.Context())
-	last = got[len(got)-1]
-	if last[0].Template == nil || last[0].Err == nil {
-		t.Errorf("registry down: want the last good build and the error, got %+v", last[0])
-	}
-}
-
 // With several packages, an earlier one's publish in the same refresh must
 // not drop a package whose ref just changed: until the new ref's first fetch
-// finishes, the installation's previous build is served, and reported as
-// pending.
+// finishes, the template's previous build is served.
 func TestRefChangeAmongOthersKeepsServing(t *testing.T) {
 	reg, clk := &registryFake{}, newClock()
 	reg.push(t, "registry.test/acme/other", otherFS(), "2.0.0")
@@ -1149,7 +972,6 @@ func TestRefChangeAmongOthersKeepsServing(t *testing.T) {
 	reg.push(t, "registry.test/moved/svc", templateFS("1.0.1", "b\n"), "1.0.1")
 	var s *Source
 	var during []string
-	var pending []bool
 	open := func(repository string) (oras.Target, error) {
 		if repository == "registry.test/moved/svc" {
 			if got, err := s.Get(context.Background(), "svc"); err != nil {
@@ -1160,41 +982,23 @@ func TestRefChangeAmongOthersKeepsServing(t *testing.T) {
 		}
 		return reg.open(repository)
 	}
-	var last []RefStatus
 	var err error
-	s, err = New(Options{AllowUnsigned: true, Open: open, Now: clk.now, ResolveInterval: time.Minute,
-		OnPublish: func(st []RefStatus) {
-			last = st
-			for _, r := range st {
-				if r.Ref.Name == "svc" {
-					pending = append(pending, r.Pending)
-				}
-			}
-		}})
+	s, err = New(Options{AllowUnsigned: true, Open: open, Now: clk.now, ResolveInterval: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
-	other := Ref{Ref: "registry.test/acme/other:2.0.0", Name: "other", ID: "u-other"}
-	_ = s.SetRefs([]Ref{other, {Ref: repo + ":1.0.0", Name: "svc", ID: "u-svc"}})
+	other := "registry.test/acme/other:2.0.0"
+	_ = s.SetRefs([]string{other, repo + ":1.0.0"})
 	s.refresh(t.Context())
 
 	clk.advance(time.Hour) // other is due again, so it's fetched (and published) first
-	_ = s.SetRefs([]Ref{other, {Ref: "registry.test/moved/svc:1.0.1", Name: "svc", ID: "u-svc"}})
-	pending = nil
+	_ = s.SetRefs([]string{other, "registry.test/moved/svc:1.0.1"})
 	s.refresh(t.Context())
 	if !slices.Equal(during, []string{"1.0.0"}) {
 		t.Errorf("svc while its new ref was fetched = %v, want [1.0.0]", during)
 	}
-	if len(pending) < 2 || !pending[0] || pending[len(pending)-1] {
-		t.Errorf("svc pending across publishes = %v, want true then false", pending)
-	}
 	if got, err := s.Get(t.Context(), "svc"); err != nil || got.Manifest.Version != "1.0.1" {
 		t.Errorf("after the fetch: %v, %v", got, err)
-	}
-	for _, r := range last {
-		if r.Ref.Name == "svc" && (r.Pending || r.Template == nil || r.Template.Manifest.Version != "1.0.1") {
-			t.Errorf("final status for svc: %+v", r)
-		}
 	}
 }
 
@@ -1221,13 +1025,13 @@ func TestFailedPromotionDropsTheFallback(t *testing.T) {
 	if s, err = New(Options{AllowUnsigned: true, Open: open, Now: clk.now, ResolveInterval: time.Minute}); err != nil {
 		t.Fatal(err)
 	}
-	other := Ref{Ref: "registry.test/acme/other:2.0.0", Name: "other", ID: "u-other"}
+	other := "registry.test/acme/other:2.0.0"
 	set := func(ref string) {
 		t.Helper()
 		// other comes first and is due each time, so a publish happens
 		// before svc's new ref is fetched.
 		clk.advance(time.Hour)
-		_ = s.SetRefs([]Ref{other, {Ref: ref, Name: "svc", ID: "u"}})
+		_ = s.SetRefs([]string{other, ref})
 		s.refresh(t.Context())
 	}
 	set(repo + ":1.0.0")

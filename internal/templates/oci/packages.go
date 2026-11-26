@@ -44,7 +44,7 @@ type packageEntry struct {
 // different template; unlike SetRefs, which keeps bad references as errors,
 // a file with any problem is refused whole, so the server can keep the last
 // good set instead of serving part of a broken edit.
-func ParsePackages(b []byte) ([]Ref, error) {
+func ParsePackages(b []byte) ([]string, error) {
 	if len(b) > MaxPackagesFile {
 		return nil, fmt.Errorf("%d bytes; the limit is %d", len(b), MaxPackagesFile)
 	}
@@ -69,11 +69,11 @@ func ParsePackages(b []byte) ([]Ref, error) {
 	if doc.Packages == nil {
 		return nil, fmt.Errorf("no %q list; write %s: [] to serve none", packagesKey, packagesKey)
 	}
-	refs := make([]Ref, 0, len(*doc.Packages))
+	refs := make([]string, 0, len(*doc.Packages))
 	byName := map[string]string{}
 	var errs []error
 	for i, p := range *doc.Packages {
-		r := parseRef(Ref{Ref: strings.TrimSpace(p.Ref)})
+		r := parseRef(strings.TrimSpace(p.Ref))
 		switch {
 		case r.raw == "":
 			errs = append(errs, fmt.Errorf("%s[%d]: ref is empty", packagesKey, i))
@@ -89,7 +89,7 @@ func ParsePackages(b []byte) ([]Ref, error) {
 			continue
 		}
 		byName[r.name] = r.raw
-		refs = append(refs, r.in)
+		refs = append(refs, r.raw)
 	}
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
@@ -102,7 +102,7 @@ func ParsePackages(b []byte) ([]Ref, error) {
 // new file. Comments and the other entries are kept; the file is refused if
 // it doesn't parse, so a broken file is never rewritten into a different one.
 func SetPackage(b []byte, ref string) ([]byte, error) {
-	r := parseRef(Ref{Ref: ref})
+	r := parseRef(ref)
 	if r.parseErr != nil {
 		return nil, r.parseErr
 	}
@@ -130,7 +130,7 @@ func SetPackage(b []byte, ref string) ([]byte, error) {
 		{Kind: yaml.ScalarNode, Tag: "!!str", Value: ref},
 	}}
 	// refs holds the list's entries in order, since every one parsed.
-	if i := slices.IndexFunc(refs, func(x Ref) bool { return parseRef(x).name == r.name }); i >= 0 {
+	if i := slices.IndexFunc(refs, func(x string) bool { return parseRef(x).name == r.name }); i >= 0 {
 		for j := 0; j+1 < len(list.Content[i].Content); j += 2 {
 			if list.Content[i].Content[j].Value == "ref" {
 				list.Content[i].Content[j+1].Value = ref

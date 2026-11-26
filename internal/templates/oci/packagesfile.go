@@ -18,7 +18,7 @@ const DefaultPackagesPoll = 10 * time.Second
 
 // ReadPackages reads and parses the packages file at path, returning its
 // bytes too, so FollowPackages can tell when it changes.
-func ReadPackages(path string) ([]Ref, []byte, error) {
+func ReadPackages(path string) ([]string, []byte, error) {
 	b, err := readBounded(path)
 	if err != nil {
 		return nil, nil, err
@@ -51,7 +51,7 @@ func readBounded(path string) ([]byte, error) {
 // last (what was read before). A file that can't be read or doesn't parse is
 // logged, once per distinct problem, and the references set last stay in
 // place: a bad edit doesn't take every template away.
-func FollowPackages(ctx context.Context, path string, last []byte, every time.Duration, set func([]Ref) error) {
+func FollowPackages(ctx context.Context, path string, last []byte, every time.Duration, set func([]string) error) {
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	var problem string // the last problem logged, so it isn't repeated each tick
@@ -69,7 +69,7 @@ func FollowPackages(ctx context.Context, path string, last []byte, every time.Du
 			}
 			continue
 		}
-		var refs []Ref
+		var refs []string
 		if err == nil {
 			if refs, err = ParsePackages(b); err != nil {
 				err = fmt.Errorf("packages file %s: %w", path, err)

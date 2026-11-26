@@ -264,7 +264,7 @@ func (o *serveOptions) run(ctx context.Context) error {
 		opts := oci.Options{Refs: o.templateRefs, AllowUnsigned: o.allowUnsigned, ResolveInterval: o.resolveInterval}
 		// Read before anything starts, so a missing or broken file fails
 		// startup; once running, a bad edit keeps the last good set.
-		var listed []oci.Ref
+		var listed []string
 		var listedBytes []byte
 		if o.packagesFile != "" {
 			var err error

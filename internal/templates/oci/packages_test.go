@@ -15,14 +15,6 @@ const (
 	pyRef = "ghcr.io/acme/feanor-templates/python-service:0.4.0"
 )
 
-func refStrings(refs []Ref) []string {
-	out := make([]string, 0, len(refs))
-	for _, r := range refs {
-		out = append(out, r.Ref)
-	}
-	return out
-}
-
 func TestParsePackages(t *testing.T) {
 	pinned := goRef + "@sha256:" + strings.Repeat("ab", 32)
 	for _, tc := range []struct {
@@ -42,8 +34,8 @@ func TestParsePackages(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !slices.Equal(refStrings(got), tc.want) {
-				t.Errorf("refs = %v, want %v", refStrings(got), tc.want)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("refs = %v, want %v", got, tc.want)
 			}
 			if got == nil {
 				t.Error("nil refs: SetRefs needs a list, even an empty one")
@@ -100,8 +92,8 @@ func TestSetPackage(t *testing.T) {
 			if err != nil {
 				t.Fatalf("result doesn't parse: %v\n%s", err, out)
 			}
-			if !slices.Equal(refStrings(refs), tc.want) {
-				t.Errorf("refs = %v, want %v\n%s", refStrings(refs), tc.want, out)
+			if !slices.Equal(refs, tc.want) {
+				t.Errorf("refs = %v, want %v\n%s", refs, tc.want, out)
 			}
 			for _, k := range tc.keep {
 				if !strings.Contains(string(out), k) {
@@ -145,7 +137,7 @@ func TestReadPackages(t *testing.T) {
 	body := "packages:\n  - ref: " + goRef + "\n"
 	writeFile(t, path, body)
 	refs, b, err := ReadPackages(path)
-	if err != nil || !slices.Equal(refStrings(refs), []string{goRef}) || string(b) != body {
+	if err != nil || !slices.Equal(refs, []string{goRef}) || string(b) != body {
 		t.Errorf("ReadPackages = %v, %q, %v", refs, b, err)
 	}
 	writeFile(t, path, "packages: []\n#"+strings.Repeat("x", MaxPackagesFile))
@@ -166,8 +158,8 @@ func TestFollowPackages(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		FollowPackages(ctx, path, []byte(first), time.Millisecond, func(refs []Ref) error {
-			sets <- refStrings(refs)
+		FollowPackages(ctx, path, []byte(first), time.Millisecond, func(refs []string) error {
+			sets <- refs
 			return nil
 		})
 	}()

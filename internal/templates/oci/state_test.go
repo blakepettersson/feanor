@@ -3,6 +3,7 @@ package oci
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,9 +19,9 @@ func tpl(name, version, contentDigest string) *templates.Template {
 	return &templates.Template{Manifest: &templates.Manifest{Name: name, Version: version}, Digest: contentDigest}
 }
 
-func ref(t *testing.T, raw, id string) reference {
+func ref(t *testing.T, raw string) reference {
 	t.Helper()
-	r := parseRef(Ref{Ref: raw, ID: id})
+	r := parseRef(raw)
 	if r.parseErr != nil {
 		t.Fatal(r.parseErr)
 	}
@@ -29,18 +30,17 @@ func ref(t *testing.T, raw, id string) reference {
 
 func TestRevoked(t *testing.T) {
 	refs := []reference{
-		{name: "go-service", id: "uid-1"},
-		{name: "python-service", id: "uid-new"},
-		{name: "typo", id: "uid-3", parseErr: errors.New("bad ref")},
+		ref(t, "r.example/go-service:1.0.0"),
+		ref(t, "r.example/python-service:2.0.0"),
+		parseRef("r.example/typo"), // no tag: doesn't parse
 	}
-	installed := map[string]string{"go-service": "uid-1", "python-service": "uid-old", "removed": "uid-9", "typo": "uid-3"}
+	installed := map[string]bool{"go-service": true, "python-service": true, "removed": true, "typo": true}
 	gone, now := revoked(installed, refs)
-	// Recreated under a new ID, or no longer configured; a ref that doesn't
-	// parse still holds its template's installation.
-	if want := []string{"python-service", "removed"}; !slices.Equal(gone, want) {
+	// No longer configured, or named only by a ref that doesn't parse.
+	if want := []string{"removed", "typo"}; !slices.Equal(gone, want) {
 		t.Errorf("gone = %v, want %v", gone, want)
 	}
-	if len(now) != 3 || now["python-service"] != "uid-new" || now["typo"] != "uid-3" {
+	if len(now) != 2 || !now["go-service"] || !now["python-service"] {
 		t.Errorf("installed now = %v", now)
 	}
 	if gone, _ := revoked(now, refs); len(gone) != 0 {
@@ -101,9 +101,9 @@ func TestAfterFetch(t *testing.T) {
 
 func TestNextWake(t *testing.T) {
 	now := time.Unix(1000, 0)
-	tagA, tagB := ref(t, "r.example/a:1", ""), ref(t, "r.example/b:1", "")
-	pin := ref(t, "r.example/c@sha256:"+digest.FromString("c").Encoded(), "")
-	unloadedPin := ref(t, "r.example/d@sha256:"+digest.FromString("d").Encoded(), "")
+	tagA, tagB := ref(t, "r.example/a:1"), ref(t, "r.example/b:1")
+	pin := ref(t, "r.example/c@sha256:"+digest.FromString("c").Encoded())
+	unloadedPin := ref(t, "r.example/d@sha256:"+digest.FromString("d").Encoded())
 	bad := reference{raw: "x", parseErr: errors.New("bad")}
 	built := tpl("c", "1.0.0", "sha256:c")
 	current := map[string]*entry{
@@ -129,64 +129,59 @@ func TestNextWake(t *testing.T) {
 func TestView(t *testing.T) {
 	v1, v2 := tpl("go-service", "1.0.0", "sha256:one"), tpl("go-service", "2.0.0", "sha256:two")
 	py := tpl("python-service", "1.0.0", "sha256:py")
-	promoted := ref(t, "r.example/go-service:2.0.0", "uid-go")
-	pyTag := ref(t, "r.example/python-service:1.0.0", "uid-py")
-	pyPin := ref(t, "r.example/python-service@sha256:"+digest.FromString("py").Encoded(), "uid-py")
-	bad := reference{raw: "not a ref", in: Ref{Ref: "not a ref"}, parseErr: errors.New("bad ref")}
+	promoted := ref(t, "r.example/go-service:2.0.0")
+	pyTag := ref(t, "r.example/python-service:1.0.0")
+	pyPin := ref(t, "r.example/python-service@sha256:"+digest.FromString("py").Encoded())
+	bad := reference{raw: "not a ref", parseErr: errors.New("bad ref")}
 
 	// A promotion (go-service moved to 2.0.0, not loaded yet) keeps serving
-	// the installation's previous build, marked pending; two refs to the
-	// same files list once, sorted whatever the refs' order; a bad ref is
-	// reported.
+	// the template's previous build; two refs to the same files list once,
+	// sorted whatever the refs' order; a bad ref is reported.
 	current := map[string]*entry{pyTag.key(): {tpl: py}, pyPin.key(): {tpl: py}}
-	previous := map[string]installedBuild{"go-service": {id: "uid-go", tpl: v1}}
+	previous := map[string]*templates.Template{"go-service": v1}
 	p := view([]reference{pyTag, promoted, pyPin, bad}, current, previous)
 	if want := []*templates.Template{v1, py}; !slices.Equal(p.view, want) {
 		t.Errorf("view = %v, want the previous go-service and python-service once", p.view)
 	}
-	if st := p.statuses[1]; st.Template != v1 || !st.Pending || st.Err != nil {
-		t.Errorf("promotion status = %+v, want pending on 1.0.0", st)
-	}
-	if len(p.errs) != 1 || p.errs[0].Error() != "bad ref" || p.statuses[3].Err == nil {
-		t.Errorf("errs = %v, statuses = %+v", p.errs, p.statuses)
+	if len(p.errs) != 1 || p.errs[0].Error() != "bad ref" {
+		t.Errorf("errs = %v", p.errs)
 	}
 	if !p.served["go-service"] || !p.served["python-service"] || len(p.served) != 2 {
 		t.Errorf("served = %v", p.served)
 	}
-	if previous["go-service"].tpl != v1 || len(previous) != 1 {
+	if previous["go-service"] != v1 || len(previous) != 1 {
 		t.Errorf("view changed its input: %v", previous)
 	}
 
-	// The new ref loads: it is served, and becomes the installation's build.
+	// The new ref loads: it is served, and becomes the template's build.
 	current[promoted.key()] = &entry{tpl: v2}
 	p = view([]reference{promoted}, current, p.previous)
-	if !slices.Equal(p.view, []*templates.Template{v2}) || p.statuses[0].Pending || p.previous["go-service"].tpl != v2 {
-		t.Errorf("after loading: view %v, status %+v, previous %v", p.view, p.statuses[0], p.previous)
+	if !slices.Equal(p.view, []*templates.Template{v2}) || p.previous["go-service"] != v2 {
+		t.Errorf("after loading: view %v, previous %v", p.view, p.previous)
 	}
 
 	// A failed promotion is reported, and forgets the previous build, so
 	// moving the ref again can't bring it back.
-	failed := ref(t, "r.example/go-service:3.0.0", "uid-go")
+	failed := ref(t, "r.example/go-service:3.0.0")
 	current[failed.key()] = &entry{err: errors.New("no such tag")}
 	p = view([]reference{failed}, current, p.previous)
-	if len(p.view) != 0 || p.errs[0].Error() != "no such tag" || p.statuses[0].Template != nil {
-		t.Errorf("failed promotion: view %v, errs %v, status %+v", p.view, p.errs, p.statuses[0])
+	if len(p.view) != 0 || len(p.errs) != 1 || p.errs[0].Error() != "no such tag" {
+		t.Errorf("failed promotion: view %v, errs %v", p.view, p.errs)
 	}
 	if _, ok := p.previous["go-service"]; ok {
 		t.Errorf("a failed promotion kept the previous build: %v", p.previous)
 	}
 
-	// A new installation (another ID) never inherits the old one's build,
-	// and an unloaded ref says it is still loading.
-	recreated := ref(t, "r.example/go-service:1.0.0", "uid-other")
-	p = view([]reference{recreated}, map[string]*entry{}, map[string]installedBuild{"go-service": {id: "uid-go", tpl: v1}})
-	if len(p.view) != 0 || p.statuses[0].Template != nil || len(p.errs) != 1 {
-		t.Errorf("new installation: view %v, status %+v, errs %v", p.view, p.statuses[0], p.errs)
+	// A template with no previous build and an unloaded ref says it is
+	// still loading.
+	p = view([]reference{ref(t, "r.example/go-service:1.0.0")}, map[string]*entry{}, nil)
+	if len(p.view) != 0 || len(p.errs) != 1 || !strings.Contains(p.errs[0].Error(), "still loading") {
+		t.Errorf("first load: view %v, errs %v", p.view, p.errs)
 	}
 
 	// No previous builds at all: the first publish still records what it serves.
 	p = view([]reference{pyTag}, current, nil)
-	if p.previous["python-service"].tpl != py {
+	if p.previous["python-service"] != py {
 		t.Errorf("from nil previous: %v", p.previous)
 	}
 }
