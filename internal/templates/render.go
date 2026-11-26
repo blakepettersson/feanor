@@ -13,6 +13,10 @@ import (
 	"sort"
 	"strings"
 	"text/template"
+	"unicode"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 // File is one rendered project file.
@@ -138,20 +142,12 @@ func renderResolved(t *Template, resolved map[string]any, funcs template.FuncMap
 				return nil
 			}
 		}
-		content, err := fs.ReadFile(t.FS, p)
-		if err != nil {
-			return err
-		}
-		outPath := rel
-		if before, ok := strings.CutSuffix(rel, TemplateSuffix); ok {
-			outPath = before
-			content = []byte(r.str(rel, string(content)))
-		}
+		outPath, rendered := strings.CutSuffix(rel, TemplateSuffix)
 		if strings.Contains(outPath, "{{") {
 			outPath = r.str("path "+rel, outPath)
 		}
 		if outPath == "" {
-			return nil // a path that renders empty is skipped
+			return nil // a path that renders empty is skipped; its content is never read
 		}
 		clean := path.Clean(outPath)
 		if path.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, "../") {
@@ -172,6 +168,17 @@ func renderResolved(t *Template, resolved map[string]any, funcs template.FuncMap
 			return nil
 		}
 		seen[clean] = true
+		// Content is read only once the path is accepted, so a rejected or
+		// skipped file spends none of the render's budget.
+		content, err := fs.ReadFile(t.FS, p)
+		if err != nil {
+			return err
+		}
+		if rendered {
+			content = []byte(r.str(rel, string(content)))
+		} else {
+			r.count(len(content))
+		}
 		exec := false
 		if fi, err := fs.Stat(t.FS, p); err == nil && fi.Mode().Perm()&0o111 != 0 {
 			exec = true
@@ -201,6 +208,35 @@ type renderer struct {
 	funcs template.FuncMap
 	data  map[string]any
 	err   error
+	// written is what this render has produced so far, against
+	// MaxRenderedBytes.
+	written int
+}
+
+// MaxRenderedBytes bounds one render's output, every file and field
+// together: a template's loops, over inputs or constants, can otherwise
+// write until the replica runs out of memory. It counts what is written,
+// not values a template builds in variables, which only its author
+// controls. It matches what a package may unpack to and what a bundle may
+// hold.
+const MaxRenderedBytes = 64 << 20
+
+// errRenderTooLarge stops a render that writes past MaxRenderedBytes.
+var errRenderTooLarge = fmt.Errorf("the rendered project is over %d bytes", MaxRenderedBytes)
+
+// cappedWriter counts what a render writes, refusing past its budget;
+// text/template stops at the first write that fails.
+type cappedWriter struct {
+	buf bytes.Buffer
+	r   *renderer
+}
+
+func (w *cappedWriter) Write(p []byte) (int, error) {
+	if w.r.written+len(p) > MaxRenderedBytes {
+		return 0, errRenderTooLarge
+	}
+	w.r.written += len(p)
+	return w.buf.Write(p)
 }
 
 func (r *renderer) fail(err error) {
@@ -209,8 +245,22 @@ func (r *renderer) fail(err error) {
 	}
 }
 
+// count adds n bytes that a render produces without executing a template
+// (a file copied as it is) to what it has written.
+func (r *renderer) count(n int) {
+	if r.written+n > MaxRenderedBytes {
+		r.fail(errRenderTooLarge)
+		return
+	}
+	r.written += n
+}
+
 func (r *renderer) str(name, text string) string {
-	if r.err != nil || !strings.Contains(text, "{{") {
+	if r.err != nil {
+		return text
+	}
+	if !strings.Contains(text, "{{") {
+		r.count(len(text))
 		return text
 	}
 	tpl := template.New(name).Option("missingkey=error")
@@ -222,12 +272,12 @@ func (r *renderer) str(name, text string) string {
 		r.fail(fmt.Errorf("parse %s: %w", name, err))
 		return ""
 	}
-	var buf bytes.Buffer
-	if err := tpl.Execute(&buf, r.data); err != nil {
+	w := &cappedWriter{r: r}
+	if err := tpl.Execute(w, r.data); err != nil {
 		r.fail(fmt.Errorf("render %s: %w", name, err))
 		return ""
 	}
-	return buf.String()
+	return w.buf.String()
 }
 
 // Check renders t with sample inputs, so mistakes show up without real
@@ -311,11 +361,13 @@ func Check(t *Template, funcs template.FuncMap) error {
 		if _, conditional := m.Conditions[rel]; conditional {
 			in = included[rel]
 		}
-		if strings.Contains(rel, "{{") {
+		// As in the render, the path renders without its suffix, so a
+		// template whose path renders empty is skipped, not executed.
+		if outPath := strings.TrimSuffix(rel, TemplateSuffix); strings.Contains(outPath, "{{") {
 			if in {
-				in = exec("path "+rel, rel) != ""
+				in = exec("path "+rel, outPath) != ""
 			} else {
-				parse("path "+rel, rel)
+				parse("path "+rel, outPath)
 			}
 		}
 		if strings.HasSuffix(rel, TemplateSuffix) {
@@ -348,6 +400,26 @@ func Check(t *Template, funcs template.FuncMap) error {
 // macOS and Windows ignore case, and Windows drops trailing dots and spaces,
 // so .GIT and ".git." are .git there and a file under them lands in the
 // repository's own .git.
-func isGitDir(elem string) bool {
-	return strings.EqualFold(strings.TrimRight(elem, ". "), ".git")
+func isGitDir(elem string) bool { return FoldPath(elem) == ".git" }
+
+// FoldPath maps p to the name a case-insensitive filesystem sees: format
+// characters dropped (HFS+ ignores some, such as U+200C), then Unicode case
+// folding between NFC passes (APFS and HFS+ ignore normalization), then
+// trailing dots and spaces trimmed from each element (Windows drops them).
+// Format characters go first because one can sit between a letter and its
+// combining mark, and only once it is gone does NFC see the pair. Render's
+// .git check and bundle's collision check both use it, so they agree.
+func FoldPath(p string) string {
+	p = strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, p)
+	// A Caser isn't safe for concurrent use, so one per call.
+	elems := strings.Split(norm.NFC.String(cases.Fold().String(norm.NFC.String(p))), "/")
+	for i, e := range elems {
+		elems[i] = strings.TrimRight(e, ". ")
+	}
+	return strings.Join(elems, "/")
 }

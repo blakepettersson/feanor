@@ -263,7 +263,7 @@ func TestCreateProjectFlow(t *testing.T) {
 	if len(createdOut.Warnings) != 1 || !strings.Contains(createdOut.Warnings[0], "payments:maintain") {
 		t.Errorf("create_project warnings = %v", createdOut.Warnings)
 	}
-	if created.Name != "orders" || created.Owner != "payments" || created.TemplateVersion != "0.3.0" || created.CreatedBy != "e2e-user" {
+	if created.Name != "orders" || created.Owner != "payments" || created.TemplateVersion != "0.4.0" || created.CreatedBy != "e2e-user" {
 		t.Errorf("create_project: %+v", created)
 	}
 	// The local provider makes a repository with one commit, as GitHub does.

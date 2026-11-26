@@ -27,9 +27,6 @@ import (
 	"time"
 	"unicode"
 
-	"golang.org/x/text/cases"
-	"golang.org/x/text/unicode/norm"
-
 	"github.com/blakepettersson/feanor/internal/templates"
 )
 
@@ -144,7 +141,6 @@ func validate(files []templates.File) error {
 	var errs []error
 	bad := func(p, why string) { errs = append(errs, fmt.Errorf("%q: %s", p, why)) }
 	total := 0
-	caser := cases.Fold()         // not safe for concurrent use, so one per call
 	folded := map[string]string{} // folded file path → path
 	// clash is set when the first file to reach a directory found one of
 	// its parents spelled another way; any later file reaching it with the
@@ -169,7 +165,7 @@ func validate(files []templates.File) error {
 			bad(p, fmt.Sprintf("has a name longer than %d bytes", MaxName))
 			continue
 		}
-		key := fold(caser, p)
+		key := templates.FoldPath(p)
 		elems := strings.Split(key, "/")
 		// An element that folds to nothing ("...", " ", U+200B) has no name
 		// of its own on the caller's machine, and would also leave key
@@ -247,24 +243,4 @@ func validate(files []templates.File) error {
 	// Map order made the list random; sort it so the error reads the same each time.
 	slices.SortFunc(errs, func(a, b error) int { return strings.Compare(a.Error(), b.Error()) })
 	return fmt.Errorf("%w: %w", ErrInvalid, errors.Join(errs...))
-}
-
-// fold maps p to the name a case-insensitive filesystem sees: format
-// characters dropped (HFS+ ignores some, such as U+200C), then Unicode case
-// folding between NFC passes (APFS and HFS+ ignore normalization), then
-// trailing dots and spaces trimmed from each element (Windows drops them).
-// Format characters go first because one can sit between a letter and its
-// combining mark, and only once it is gone does NFC see the pair.
-func fold(caser cases.Caser, p string) string {
-	p = strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		return r
-	}, p)
-	elems := strings.Split(norm.NFC.String(caser.String(norm.NFC.String(p))), "/")
-	for i, e := range elems {
-		elems[i] = strings.TrimRight(e, ". ")
-	}
-	return strings.Join(elems, "/")
 }

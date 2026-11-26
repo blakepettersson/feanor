@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=../feanor.schema.json
 name: go-service
-version: 0.3.0
+version: 0.4.0
 title: Go HTTP service
 description: A minimal Go HTTP service with a health endpoint, CI and an optional Dockerfile.
 
@@ -23,7 +23,10 @@ inputs:
     example: Bills customers for usage.
   - name: module_prefix
     type: string
-    description: Go module path prefix; the module becomes <prefix>/<name>.
+    description: Go module path prefix, such as github.com/acme; the module becomes <prefix>/<name>.
+    # A host and path segments only: it is also written into CODEOWNERS,
+    # where a space or "@" would add an owner.
+    pattern: "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?$"
     default: github.com/your-org
   - name: port
     type: int
