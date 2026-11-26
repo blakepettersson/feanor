@@ -439,3 +439,38 @@ func TestStatusMessageTruncatesOnRuneBoundary(t *testing.T) {
 		t.Errorf("truncate: valid=%v len=%d", utf8.ValidString(got), len(got))
 	}
 }
+
+// needsStatus without a cluster: only a template Package whose UID and ref
+// match the result, and whose status differs from it, needs a write.
+func TestNeedsStatus(t *testing.T) {
+	now := time.Unix(1000, 0)
+	ref := oci.Ref{Ref: "reg.test/t/svc:1", Name: "svc", ID: "uid-1"}
+	st := oci.RefStatus{Ref: ref, Template: build(t, "1.0.0", "")}
+	pkg := func(typ, uid, specRef string, status map[string]any) *unstructured.Unstructured {
+		u := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"type": typ, "ref": specRef}}}
+		u.SetName("svc")
+		u.SetUID(types.UID(uid))
+		u.SetGeneration(2)
+		if status != nil {
+			u.Object["status"] = status
+		}
+		return u
+	}
+	written := statusFor(st, 2, nil, now)
+	for _, tc := range []struct {
+		name string
+		u    *unstructured.Unstructured
+		want bool
+	}{
+		{"no status yet", pkg(TypeTemplate, "uid-1", ref.Ref, nil), true},
+		{"status already written", pkg(TypeTemplate, "uid-1", ref.Ref, written), false},
+		{"status for an older generation", pkg(TypeTemplate, "uid-1", ref.Ref, statusFor(st, 1, nil, now)), true},
+		{"not a template", pkg("policy", "uid-1", ref.Ref, nil), false},
+		{"recreated under another UID", pkg(TypeTemplate, "uid-2", ref.Ref, nil), false},
+		{"spec moved to another ref", pkg(TypeTemplate, "uid-1", "reg.test/t/svc:2", nil), false},
+	} {
+		if got := needsStatus(tc.u, st, now); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

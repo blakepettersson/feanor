@@ -93,16 +93,8 @@ func (g GitHub) CreateRepository(ctx context.Context, spec templates.RepoSpec, f
 		"private":     spec.Private,
 		"auto_init":   true,
 	}, &repo)
-	// GitHub uses 422 for every validation failure; only a name clash is ErrRepoExists.
-	if status == http.StatusUnprocessableEntity && err != nil && strings.Contains(err.Error(), "name already exists") {
-		return Repository{}, fmt.Errorf("%w: %s (%w)", ErrRepoExists, spec.Name, err)
-	}
-	// No status, a 5xx, or an unreadable 2xx: GitHub may have created the repo.
-	if err != nil && (status == 0 || status < 300 || status >= 500) {
-		return Repository{}, fmt.Errorf("create repo: unclear whether GitHub created %s; check before retrying: %w", spec.Name, err)
-	}
-	if err != nil {
-		return Repository{}, fmt.Errorf("create repo: %w", err)
+	if err := createFailure(status, err, spec.Name); err != nil {
+		return Repository{}, err
 	}
 	out := Repository{FullName: repo.FullName, URL: repo.HTMLURL, Warnings: warnings}
 	base := "/repos/" + repo.FullName
@@ -118,13 +110,14 @@ func (g GitHub) CreateRepository(ctx context.Context, spec templates.RepoSpec, f
 		if err == nil {
 			break
 		}
-		if attempt >= 5 || (status != http.StatusNotFound && status != http.StatusConflict) {
+		wait, again := branchRetry(attempt, status)
+		if !again {
 			return out, fmt.Errorf("repo %s created, but reading its default branch failed: %w", repo.FullName, err)
 		}
 		select {
 		case <-ctx.Done():
 			return out, ctx.Err()
-		case <-time.After(time.Duration(attempt+1) * 500 * time.Millisecond):
+		case <-time.After(wait):
 		}
 	}
 
@@ -191,6 +184,38 @@ func (g GitHub) CreateRepository(ctx context.Context, spec templates.RepoSpec, f
 	}
 	// TODO: branch protection once the token's permissions are settled.
 	return out, nil
+}
+
+// createFailure is what a failed create call means, or nil if it didn't
+// fail. GitHub uses 422 for every validation failure, and says only in its
+// message which one (no error code to match), so only a name clash is
+// ErrRepoExists. With no status, a 5xx, or a 2xx whose body couldn't be
+// read, GitHub may have created the repository anyway, so the caller is
+// told to check before retrying.
+func createFailure(status int, err error, name string) error {
+	switch {
+	case err == nil:
+		return nil
+	case status == http.StatusUnprocessableEntity && strings.Contains(err.Error(), "name already exists"):
+		return fmt.Errorf("%w: %s (%w)", ErrRepoExists, name, err)
+	case status == 0 || status < 300 || status >= 500:
+		return fmt.Errorf("create repo: unclear whether GitHub created %s; check before retrying: %w", name, err)
+	}
+	return fmt.Errorf("create repo: %w", err)
+}
+
+// branchRetries bounds the wait for a new repository's default branch: its
+// initial commit (auto_init) can take a moment to appear.
+const branchRetries = 5
+
+// branchRetry says whether to read the default branch again after a failed
+// attempt, and how long to wait first: only while GitHub answers 404 or 409
+// (not there yet), backing off by half a second each time.
+func branchRetry(attempt, status int) (time.Duration, bool) {
+	if attempt >= branchRetries || (status != http.StatusNotFound && status != http.StatusConflict) {
+		return 0, false
+	}
+	return time.Duration(attempt+1) * 500 * time.Millisecond, true
 }
 
 // checkTeams confirms that every team exists in the org, so CreateRepository

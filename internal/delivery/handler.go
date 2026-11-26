@@ -73,23 +73,92 @@ func validHandle(s string) bool {
 	})
 }
 
+// refusal is an answer that sends no archive: a status, and what the caller
+// does next, which the one-liner prints.
+type refusal struct {
+	code  int
+	msg   string
+	allow string // the Allow header, for a refused method
+}
+
+// The decisions ServeHTTP makes, as pure functions: each returns the
+// refusal to send, or nil to carry on (prepareRefusal only runs on an
+// error, so it always refuses).
+
+var notFound = refusal{code: http.StatusNotFound, msg: "no such download link; call create_project again"}
+
+// requestRefusal checks the request itself. Only GET: a "GET" route also
+// matches HEAD, whose body net/http discards while Write still succeeds, so
+// a HEAD would use the link up unseen.
+func requestRefusal(method, handle string) *refusal {
+	switch {
+	case method != http.MethodGet:
+		return &refusal{code: http.StatusMethodNotAllowed, msg: "download links answer GET only", allow: http.MethodGet}
+	case !validHandle(handle):
+		nf := notFound
+		return &nf
+	}
+	return nil
+}
+
+// linkRefusal checks the stored link at now: used once, or past its expiry.
+func linkRefusal(d Delivery, now time.Time) *refusal {
+	switch {
+	case !d.UsedAt.IsZero():
+		return &refusal{code: http.StatusGone, msg: "this download link was already used; call create_project again for a new one"}
+	case !now.Before(d.ExpiresAt):
+		return &refusal{code: http.StatusGone, msg: "this download link expired; call create_project again for a new one"}
+	}
+	return nil
+}
+
+// prepareRefusal answers a failed Prepare, and says whether to log the
+// error, which the caller isn't shown.
+func prepareRefusal(err error) (refusal, bool) {
+	switch {
+	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+		// Rendering didn't finish, which says nothing about the preview.
+		return refusal{code: http.StatusServiceUnavailable, msg: "the project couldn't be rendered in time; run the command again"}, false
+	case errors.Is(err, ErrStale):
+		return refusal{code: http.StatusConflict, msg: "the project can't be delivered (" + err.Error() + "); preview it again"}, false
+	}
+	// The link isn't used up, so trying again costs nothing.
+	return refusal{code: http.StatusServiceUnavailable, msg: "the project couldn't be prepared; run the command again, and preview it again if that keeps failing"}, true
+}
+
+// archiveRefusal checks the archive built for the link against the digest
+// the caller was shown. Rendering is deterministic, so it only differs if
+// the template's files or this server's Go build changed since create.
+func archiveRefusal(a bundle.Archive, err error, want string) *refusal {
+	switch {
+	case err != nil:
+		return &refusal{code: http.StatusConflict, msg: "the project can't be packed (" + err.Error() + "); preview it again"}
+	case a.Digest != want:
+		return &refusal{code: http.StatusConflict, msg: "the archive no longer matches the digest you were shown; preview the project again"}
+	}
+	return nil
+}
+
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// A "GET" route also matches HEAD, whose body net/http discards while
-	// Write still succeeds, so a HEAD would use the link up unseen.
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		fail(w, http.StatusMethodNotAllowed, "download links answer GET only")
-		return
+	refuse := func(rf *refusal) bool {
+		if rf == nil {
+			return false
+		}
+		if rf.allow != "" {
+			w.Header().Set("Allow", rf.allow)
+		}
+		fail(w, rf.code, rf.msg)
+		return true
 	}
 	handle := r.PathValue("handle")
-	if !validHandle(handle) {
-		fail(w, http.StatusNotFound, "no such download link; call create_project again")
+	if refuse(requestRefusal(r.Method, handle)) {
 		return
 	}
 	hash := HashHandle(handle)
 	d, err := h.Store.GetDelivery(r.Context(), hash)
 	if errors.Is(err, ErrNotFound) {
-		fail(w, http.StatusNotFound, "no such download link; call create_project again")
+		nf := notFound
+		refuse(&nf)
 		return
 	}
 	if err != nil {
@@ -97,42 +166,22 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "couldn't look up the download link; try again")
 		return
 	}
-	now := h.now()
-	switch {
-	case !d.UsedAt.IsZero():
-		fail(w, http.StatusGone, "this download link was already used; call create_project again for a new one")
-		return
-	case !now.Before(d.ExpiresAt):
-		fail(w, http.StatusGone, "this download link expired; call create_project again for a new one")
+	if refuse(linkRefusal(d, h.now())) {
 		return
 	}
 	prep, err := h.Prepare(r.Context(), d.PreviewID, d.CreatedBy)
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		// Rendering didn't finish, which says nothing about the preview.
-		fail(w, http.StatusServiceUnavailable, "the project couldn't be rendered in time; run the command again")
-		return
-	}
-	if errors.Is(err, ErrStale) {
-		fail(w, http.StatusConflict, "the project can't be delivered ("+err.Error()+"); preview it again")
-		return
-	}
 	if err != nil {
-		// The link isn't used up, so trying again costs nothing. The error
-		// stays in the log: it may be the catalog's, which an anonymous link
-		// holder has no business reading.
-		h.Log.Error("delivery prepare", "name", d.Name, "err", err)
-		fail(w, http.StatusServiceUnavailable, "the project couldn't be prepared; run the command again, and preview it again if that keeps failing")
+		rf, logIt := prepareRefusal(err)
+		if logIt {
+			// The error stays in the log: it may be the catalog's, which an
+			// anonymous link holder has no business reading.
+			h.Log.Error("delivery prepare", "name", d.Name, "err", err)
+		}
+		refuse(&rf)
 		return
 	}
 	a, err := bundle.Build(prep.Files)
-	if err != nil {
-		fail(w, http.StatusConflict, "the project can't be packed ("+err.Error()+"); preview it again")
-		return
-	}
-	// Rendering is deterministic, so this only differs if the template's
-	// files or this server's Go build changed since create.
-	if a.Digest != d.Digest {
-		fail(w, http.StatusConflict, "the archive no longer matches the digest you were shown; preview the project again")
+	if refuse(archiveRefusal(a, err, d.Digest)) {
 		return
 	}
 	// The connection's own clock, not h.Now: a deadline is wall time.

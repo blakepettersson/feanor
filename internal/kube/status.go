@@ -146,7 +146,7 @@ func (p *Packages) writeOnce(ctx context.Context, now time.Time) {
 			continue
 		}
 		st, ok := latest[u.GetName()]
-		if !ok || !p.needsStatus(u, st, now) {
+		if !ok || !needsStatus(u, st, now) {
 			continue
 		}
 		p.writeFresh(ctx, u.GetName(), st, now)
@@ -166,7 +166,7 @@ func (p *Packages) writeFresh(ctx context.Context, name string, st oci.RefStatus
 		slog.Warn("can't read Package to write status", "package", name, "err", err)
 		return
 	}
-	if !p.needsStatus(fresh, st, now) {
+	if !needsStatus(fresh, st, now) {
 		return
 	}
 	current, _, _ := unstructured.NestedMap(fresh.Object, "status")
@@ -183,7 +183,7 @@ func (p *Packages) writeFresh(ctx context.Context, name string, st oci.RefStatus
 
 // needsStatus reports whether u's status differs from what st says it
 // should be, and st describes u at all.
-func (p *Packages) needsStatus(u *unstructured.Unstructured, st oci.RefStatus, now time.Time) bool {
+func needsStatus(u *unstructured.Unstructured, st oci.RefStatus, now time.Time) bool {
 	// Only template Packages are served. One whose type just changed still
 	// has results from when it was a template until the source catches up;
 	// writing them would describe a build no longer served.
