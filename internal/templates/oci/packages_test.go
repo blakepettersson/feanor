@@ -1,0 +1,213 @@
+package oci
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	goRef = "ghcr.io/acme/feanor-templates/go-service:1.2.0"
+	pyRef = "ghcr.io/acme/feanor-templates/python-service:0.4.0"
+)
+
+func refStrings(refs []Ref) []string {
+	out := make([]string, 0, len(refs))
+	for _, r := range refs {
+		out = append(out, r.Ref)
+	}
+	return out
+}
+
+func TestParsePackages(t *testing.T) {
+	pinned := goRef + "@sha256:" + strings.Repeat("ab", 32)
+	for _, tc := range []struct {
+		name string
+		in   string
+		want []string
+	}{
+		{"two", "packages:\n  - ref: " + goRef + "\n  - ref: " + pyRef + "\n", []string{goRef, pyRef}},
+		{"order kept", "packages:\n  - ref: " + pyRef + "\n  - ref: " + goRef + "\n", []string{pyRef, goRef}},
+		{"pinned", "packages:\n  - ref: " + pinned + "\n", []string{pinned}},
+		{"spaces trimmed", "packages:\n  - ref: ' " + goRef + " '\n", []string{goRef}},
+		{"none", "packages: []\n", []string{}},
+		{"comments", "# served by prod\npackages:\n  - ref: " + goRef + " # promoted\n", []string{goRef}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParsePackages([]byte(tc.in))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(refStrings(got), tc.want) {
+				t.Errorf("refs = %v, want %v", refStrings(got), tc.want)
+			}
+			if got == nil {
+				t.Error("nil refs: SetRefs needs a list, even an empty one")
+			}
+		})
+	}
+}
+
+func TestParsePackagesRefuses(t *testing.T) {
+	for _, tc := range []struct {
+		name, in, want string
+	}{
+		{"empty", "", "empty"},
+		{"no list", "other: 1\n", "field other not found"},
+		{"null list", "packages:\n", "no \"packages\" list"},
+		{"unknown entry key", "packages:\n  - ref: " + goRef + "\n    name: x\n", "field name not found"},
+		{"bare string entry", "packages:\n  - " + goRef + "\n", "cannot unmarshal"},
+		{"empty ref", "packages:\n  - ref: ''\n", "packages[0]: ref is empty"},
+		{"no tag", "packages:\n  - ref: " + goRef + "\n  - ref: ghcr.io/acme/x\n", "packages[1]:"},
+		{"duplicate template", "packages:\n  - ref: " + goRef + "\n  - ref: other.example/go-service:2.0.0\n", `both template "go-service"`},
+		{"two documents", "packages: []\n---\npackages:\n  - ref: " + goRef + "\n", "single YAML document"},
+		{"too large", "packages: []\n#" + strings.Repeat("x", MaxPackagesFile), "limit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refs, err := ParsePackages([]byte(tc.in))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v (refs %v), want it to mention %q", err, refs, tc.want)
+			}
+		})
+	}
+}
+
+func TestSetPackage(t *testing.T) {
+	newGo := "ghcr.io/acme/feanor-templates/go-service:1.3.0@sha256:" + strings.Repeat("cd", 32)
+	for _, tc := range []struct {
+		name, in, ref string
+		want          []string
+		keep          []string // text the result must still hold
+	}{
+		{"new file", "", goRef, []string{goRef}, nil},
+		{"whitespace file", "\n  \n", goRef, []string{goRef}, nil},
+		{"append", "packages:\n  - ref: " + pyRef + "\n", goRef, []string{pyRef, goRef}, nil},
+		{"append to empty flow list", "packages: []\n", goRef, []string{goRef}, []string{"packages:\n  - ref: "}},
+		{"replace in place", "packages:\n  - ref: " + goRef + "\n  - ref: " + pyRef + "\n", newGo, []string{newGo, pyRef}, nil},
+		{"same template, another repository", "packages:\n  - ref: " + goRef + "\n", "registry.example/mirror/go-service:1.2.0", []string{"registry.example/mirror/go-service:1.2.0"}, nil},
+		{"comments kept", "# prod templates\npackages:\n  # the Go one\n  - ref: " + goRef + "\n  - ref: " + pyRef + " # python\n", newGo, []string{newGo, pyRef}, []string{"# prod templates", "# the Go one", "# python"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := SetPackage([]byte(tc.in), tc.ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			refs, err := ParsePackages(out)
+			if err != nil {
+				t.Fatalf("result doesn't parse: %v\n%s", err, out)
+			}
+			if !slices.Equal(refStrings(refs), tc.want) {
+				t.Errorf("refs = %v, want %v\n%s", refStrings(refs), tc.want, out)
+			}
+			for _, k := range tc.keep {
+				if !strings.Contains(string(out), k) {
+					t.Errorf("result lost %q:\n%s", k, out)
+				}
+			}
+			if strings.Contains(string(out), "\n    - ref") {
+				t.Errorf("want two-space indents:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestSetPackageRefuses(t *testing.T) {
+	if _, err := SetPackage([]byte("packages:\n  - ref: "+goRef+"\n"), "ghcr.io/acme/no-tag"); err == nil {
+		t.Error("a ref without a tag was written")
+	}
+	// A broken file is left for its owner to fix, not rewritten.
+	if _, err := SetPackage([]byte("packages:\n  - ref: ''\n"), goRef); err == nil {
+		t.Error("a file that doesn't parse was rewritten")
+	}
+}
+
+func writeFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReadPackages(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "packages.yaml")
+	if _, _, err := ReadPackages(path); err == nil {
+		t.Error("a missing file was accepted")
+	}
+	writeFile(t, path, "packages:\n  - ref: ''\n")
+	if _, _, err := ReadPackages(path); err == nil || !strings.Contains(err.Error(), path) {
+		t.Errorf("a bad file: %v, want an error naming the file", err)
+	}
+	body := "packages:\n  - ref: " + goRef + "\n"
+	writeFile(t, path, body)
+	refs, b, err := ReadPackages(path)
+	if err != nil || !slices.Equal(refStrings(refs), []string{goRef}) || string(b) != body {
+		t.Errorf("ReadPackages = %v, %q, %v", refs, b, err)
+	}
+	writeFile(t, path, "packages: []\n#"+strings.Repeat("x", MaxPackagesFile))
+	if _, _, err := ReadPackages(path); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Errorf("an oversized file: %v", err)
+	}
+}
+
+// FollowPackages sets each new valid version of the file, skips a broken one
+// (keeping what was set), and picks up the fix.
+func TestFollowPackages(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "packages.yaml")
+	first := "packages:\n  - ref: " + goRef + "\n"
+	writeFile(t, path, first)
+	sets := make(chan []string, 10)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		FollowPackages(ctx, path, []byte(first), time.Millisecond, func(refs []Ref) error {
+			sets <- refStrings(refs)
+			return nil
+		})
+	}()
+	next := func() []string {
+		t.Helper()
+		select {
+		case got := <-sets:
+			return got
+		case <-time.After(5 * time.Second):
+			t.Fatal("no set within 5s")
+			return nil
+		}
+	}
+
+	writeFile(t, path, "packages:\n  - ref: "+goRef+"\n  - ref: "+pyRef+"\n")
+	if got := next(); !slices.Equal(got, []string{goRef, pyRef}) {
+		t.Errorf("after adding python-service: %v", got)
+	}
+	writeFile(t, path, "packages:\n  - ref: ghcr.io/acme/no-tag\n")
+	time.Sleep(20 * time.Millisecond) // many ticks over the broken file
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond) // and over a missing one
+	select {
+	case got := <-sets:
+		t.Errorf("a broken or missing file was set: %v", got)
+	default:
+	}
+	writeFile(t, path, "packages:\n  - ref: "+pyRef+"\n")
+	if got := next(); !slices.Equal(got, []string{pyRef}) {
+		t.Errorf("after the fix: %v", got)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("FollowPackages didn't return when its context ended")
+	}
+	if len(sets) != 0 {
+		t.Errorf("unchanged contents were set again: %v", <-sets)
+	}
+}
