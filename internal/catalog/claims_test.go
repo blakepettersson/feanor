@@ -54,7 +54,12 @@ func TestNewClaim(t *testing.T) {
 		{"template as string", FromFeanor, AttrTemplate, "go-service", "TemplateClaim"},
 		{"string attribute as template", FromFeanor, AttrOwner, TemplateClaim{Name: "x"}, "string"},
 		{"template without name", FromGitHubAnswers, AttrTemplate, TemplateClaim{Version: "1.0.0"}, "no name"},
-		{"other type", FromFeanor, AttrName, 42, "unsupported"},
+		{"other type", FromFeanor, AttrName, 42, "not a int"},
+		{"topics as a string", FromGitHubRepo, AttrTopics, "go", "[]string"},
+		{"no topics", FromGitHubRepo, AttrTopics, []string{}, "1 to"},
+		{"blank topic", FromGitHubRepo, AttrTopics, []string{"go", " "}, "empty"},
+		{"oversized description", FromGitHubRepo, AttrDescription, strings.Repeat("x", maxClaimString+1), "limit"},
+		{"archived as a string", FromGitHubRepo, AttrArchived, "true", "bool"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := NewClaim(tc.source, tc.attribute, tc.value); err == nil || !strings.Contains(err.Error(), tc.want) {

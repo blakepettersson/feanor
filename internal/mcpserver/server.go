@@ -278,9 +278,8 @@ type contextOut struct {
 	Hint    string      `json:"hint,omitempty"`
 }
 
-// getContextFor is deliberately simple in the MVP: it matches the catalog by
-// name or repo URL. The Discovery phase adds file paths, remotes and owners
-// from CODEOWNERS.
+// getContextFor matches the catalog by name or repo URL. File paths and
+// owners from CODEOWNERS come with discovery's file reads.
 func (h *handlers) getContextFor(ctx context.Context, _ *mcp.CallToolRequest, in contextIn) (*mcp.CallToolResult, contextOut, error) {
 	// Reduce any URL or remote form (https, ssh://, scp-style, with userinfo or
 	// a port) to lowercase path segments; only owner/repo is compared, since
@@ -305,7 +304,7 @@ func (h *handlers) getContextFor(ctx context.Context, _ *mcp.CallToolRequest, in
 			return nil, contextOut{Found: true, Project: &dto}, nil
 		}
 	}
-	return nil, contextOut{Found: false, Hint: "Not in the catalog yet. Only projects created through Feanor are listed until repo discovery is added."}, nil
+	return nil, contextOut{Found: false, Hint: "Not in the catalog. Projects created through Feanor are listed, and, on a server that runs discovery, repositories in the orgs it scans, from the next scan after they are created."}, nil
 }
 
 // projectDTO is the wire form of catalog.Project (times as RFC 3339 strings).
@@ -323,7 +322,8 @@ type projectDTO struct {
 	CreatedAt       string         `json:"created_at"`
 	// State is "client" for a draft: a project on a caller's machine, not
 	// yet pushed and claimed with link_repo; it has no repo_url and is
-	// dropped at draft_expires_at unless claimed.
+	// dropped at draft_expires_at unless claimed. "archived" is a repository
+	// archived in its git host, and "gone" one discovery no longer finds.
 	State          string `json:"state,omitempty"`
 	DraftExpiresAt string `json:"draft_expires_at,omitempty"`
 }

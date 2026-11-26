@@ -20,6 +20,7 @@ import (
 	"github.com/blakepettersson/feanor/internal/catalog"
 	"github.com/blakepettersson/feanor/internal/catalog/postgres"
 	"github.com/blakepettersson/feanor/internal/delivery"
+	"github.com/blakepettersson/feanor/internal/discovery"
 	"github.com/blakepettersson/feanor/internal/mcpserver"
 	"github.com/blakepettersson/feanor/internal/principal"
 	"github.com/blakepettersson/feanor/internal/scaffold"
@@ -53,6 +54,9 @@ type serveOptions struct {
 	outDir        string
 	githubOrg     string
 	githubAPI     string
+	discover      []string
+	// discoverInterval is --discover-interval: a duration, or "once".
+	discoverInterval string
 }
 
 func newServeCmd() *cobra.Command {
@@ -75,6 +79,12 @@ signatures made with cosign v3) or explicitly served unverified with
 DATABASE_URL selects the Postgres catalog; unset, the catalog is in memory.
 GITHUB_TOKEN is the token for a github provider, unless its token-env names
 another variable.
+
+--discover scans git hosts for the repositories that already exist and
+records them in the catalog, every --discover-interval (or once). It reads
+with its own read-only token, FEANOR_DISCOVERY_TOKEN unless a connector's
+token-env names another variable. With Postgres one replica scans at a time;
+in memory, the first scan after each start rebuilds the catalog.
 
 A local provider writes callers' projects to this machine's disk, so with
 --transport http it needs a loopback --addr (the default), or
@@ -113,6 +123,8 @@ create_project returns a single-use link (under --public-url, served at
 	f.IntVar(&o.maxDeliveries, "max-deliveries", 1000, "how many client provider download links may exist before they expire, used or not, across all callers")
 	f.StringVar(&o.githubOrg, "github-org", "", "GitHub org to create repos in (empty: the token's user)")
 	f.StringVar(&o.githubAPI, "github-api", "https://api.github.com", "GitHub API base URL (set for GitHub Enterprise)")
+	f.StringArrayVar(&o.discover, "discover", nil, "git host to discover existing repositories in, as [name=]github,org=ORG[,org=...][,api=URL][,token-env=VAR][,forks=true][,private=false] (repeatable)")
+	f.StringVar(&o.discoverInterval, "discover-interval", "30m", "how often --discover scans: a duration (at least 1m), or once for one scan at startup")
 	return cmd
 }
 
@@ -191,6 +203,14 @@ func (o *serveOptions) validate() error {
 		}
 	}
 	o.allowed = allowed
+	if len(o.discover) > 0 {
+		if _, err := discoverSpecs(o.discover); err != nil {
+			return err
+		}
+		if _, err := parseDiscoverInterval(o.discoverInterval); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -233,19 +253,20 @@ func (o *serveOptions) run(ctx context.Context) error {
 
 	var store catalog.Store
 	var deliveries delivery.Store
+	var scans discovery.Store
 	if url := os.Getenv("DATABASE_URL"); url != "" {
 		pg, err := postgres.Open(ctx, url)
 		if err != nil {
 			return err
 		}
 		defer pg.Close()
-		store, deliveries = pg, pg
+		store, deliveries, scans = pg, pg, pg
 		log.Info("catalog: postgres")
 	} else {
-		store, deliveries = catalog.NewMemoryStore(), delivery.NewMemoryStore()
+		mem := catalog.NewMemoryStore()
+		store, deliveries, scans = mem, delivery.NewMemoryStore(), mem
 		log.Warn("catalog: in-memory (set DATABASE_URL to persist)")
 	}
-
 	specs, err := o.providerSpecs()
 	if err != nil {
 		return err
@@ -316,6 +337,25 @@ func (o *serveOptions) run(ctx context.Context) error {
 		Funcs:    templates.Funcs(),
 		Allowed:  o.allowed,
 		DraftTTL: o.draftTTL,
+	}
+
+	// Discovery starts once the catalog, providers and templates are set
+	// up, so a server whose setup fails doesn't scan, and stops before the
+	// store closes under it.
+	if len(o.discover) > 0 {
+		// validate has checked both.
+		dspecs, _ := discoverSpecs(o.discover)
+		interval, _ := parseDiscoverInterval(o.discoverInterval)
+		for _, d := range dspecs {
+			log.Info("discovery", "name", d.name, "orgs", d.orgs, "api", d.api, "interval", o.discoverInterval)
+		}
+		dctx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			discovery.Scanner{Store: scans, Connectors: connectors(dspecs), Log: log}.Run(dctx, interval)
+		}()
+		defer func() { stop(); <-done }()
 	}
 
 	// MVP: no authentication. Under stdio the caller is the local user.

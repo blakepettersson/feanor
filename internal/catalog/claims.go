@@ -44,10 +44,22 @@ const (
 
 // Claim attributes.
 const (
-	AttrName     = "name"     // a string
-	AttrOwner    = "owner"    // a string
-	AttrRepoURL  = "repo_url" // a string
-	AttrTemplate = "template" // a TemplateClaim
+	AttrName        = "name"        // a string
+	AttrOwner       = "owner"       // a string
+	AttrRepoURL     = "repo_url"    // a string
+	AttrTemplate    = "template"    // a TemplateClaim
+	AttrDescription = "description" // a string
+	AttrLanguage    = "language"    // a string: the repository's primary language
+	AttrTopics      = "topics"      // a []string
+	AttrArchived    = "archived"    // a bool
+)
+
+// Bounds on claim values, which come from repositories anyone with push
+// access writes. GitHub's own limits are lower (350-character descriptions,
+// 20 topics of 50 characters), so these only stop what no source should send.
+const (
+	maxClaimString = 4096
+	maxClaimTopics = 100
 )
 
 // sourceConfidence is each source's confidence: fixed by what the source
@@ -72,6 +84,17 @@ var precedence = map[string][]string{
 	AttrRepoURL:  {FromGitHubRepo, FromFeanor},
 	AttrOwner:    {FromUser, FromBackstage, FromGitHubCodeowners, FromFeanor, FromGitHubTeams},
 	AttrTemplate: {FromGitHubAnswers, FromFeanor},
+	// What the repository says about itself; a person can still overrule it.
+	AttrDescription: {FromUser, FromBackstage, FromGitHubRepo},
+	AttrLanguage:    {FromGitHubRepo},
+	AttrTopics:      {FromGitHubRepo},
+	AttrArchived:    {FromGitHubRepo},
+}
+
+// kinds is the Go type of each attribute's value.
+var kinds = map[string]string{
+	AttrName: "string", AttrOwner: "string", AttrRepoURL: "string", AttrDescription: "string", AttrLanguage: "string",
+	AttrTemplate: "TemplateClaim", AttrTopics: "[]string", AttrArchived: "bool",
 }
 
 // conflicted are the attributes whose disagreements Resolve reports: the
@@ -107,18 +130,28 @@ func NewClaim(source, attribute string, value any) (Claim, error) {
 	if !slices.Contains(precedence[attribute], source) {
 		return Claim{}, fmt.Errorf("source %q can't claim %q", source, attribute)
 	}
+	if got := fmt.Sprintf("%T", value); strings.TrimPrefix(got, "catalog.") != kinds[attribute] {
+		return Claim{}, fmt.Errorf("a %s claim is a %s, not a %s", attribute, kinds[attribute], got)
+	}
 	switch v := value.(type) {
 	case string:
-		if attribute == AttrTemplate {
-			return Claim{}, fmt.Errorf("a %s claim is a TemplateClaim, not a string", attribute)
-		}
 		if strings.TrimSpace(v) == "" {
 			return Claim{}, fmt.Errorf("%s claim from %s is empty", attribute, source)
 		}
-	case TemplateClaim:
-		if attribute != AttrTemplate {
-			return Claim{}, fmt.Errorf("a %s claim is a string, not a TemplateClaim", attribute)
+		if len(v) > maxClaimString {
+			return Claim{}, fmt.Errorf("%s claim from %s is %d bytes; the limit is %d", attribute, source, len(v), maxClaimString)
 		}
+	case []string:
+		if len(v) == 0 || len(v) > maxClaimTopics {
+			return Claim{}, fmt.Errorf("%s claim from %s has %d entries; want 1 to %d", attribute, source, len(v), maxClaimTopics)
+		}
+		for _, e := range v {
+			if strings.TrimSpace(e) == "" || len(e) > maxClaimString {
+				return Claim{}, fmt.Errorf("%s claim from %s has an empty or oversized entry", attribute, source)
+			}
+		}
+	case bool:
+	case TemplateClaim:
 		if v.Name == "" {
 			return Claim{}, fmt.Errorf("template claim from %s has no name", source)
 		}
@@ -128,8 +161,6 @@ func NewClaim(source, attribute string, value any) (Claim, error) {
 			v.Inputs = map[string]any{}
 		}
 		value = v
-	default:
-		return Claim{}, fmt.Errorf("%s claim from %s: unsupported value %T", attribute, source, value)
 	}
 	b, err := json.Marshal(value)
 	if err != nil {
@@ -335,9 +366,35 @@ func (r Resolution) Apply(p Project) Project {
 			*field = s
 		}
 	}
+	// Description and language are claimed in full or not at all, so no
+	// claim means none, not "keep the old one".
+	for attr, field := range map[string]*string{AttrDescription: &p.Description, AttrLanguage: &p.Language} {
+		var s string
+		if c, ok := r.Chosen[attr]; ok && json.Unmarshal(c.Value, &s) == nil {
+			*field = s
+		} else if !ok {
+			*field = ""
+		}
+	}
+	var topics []string
+	if c, ok := r.Chosen[AttrTopics]; ok && json.Unmarshal(c.Value, &topics) == nil {
+		p.Topics = topics
+	} else if !ok {
+		p.Topics = nil
+	}
 	var t TemplateClaim
 	if c, ok := r.Chosen[AttrTemplate]; ok && json.Unmarshal(c.Value, &t) == nil && t.Name != "" {
 		p.TemplateName, p.TemplateVersion, p.TemplateDigest, p.Inputs = t.Name, t.Version, t.Digest, t.Inputs
+	}
+	// Archived is a state; a draft or a gone project keeps its own.
+	var archived bool
+	if c, ok := r.Chosen[AttrArchived]; ok && json.Unmarshal(c.Value, &archived) == nil {
+		switch {
+		case archived && p.State == "":
+			p.State = StateArchived
+		case !archived && p.State == StateArchived:
+			p.State = ""
+		}
 	}
 	return p
 }

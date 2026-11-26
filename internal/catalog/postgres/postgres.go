@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -82,7 +84,7 @@ func jsonObject(m map[string]any) ([]byte, error) {
 	return json.Marshal(m)
 }
 
-const cols = `id, name, owner, repo_url, template_name, template_version, template_digest, inputs, source, created_by, created_at, state, draft_expires_at`
+const cols = `id, name, owner, repo_url, template_name, template_version, template_digest, inputs, source, created_by, created_at, state, draft_expires_at, namespace, external_id, description, language, topics`
 
 // visible hides expired drafts from every read; PutProject deletes them.
 const visible = `(draft_expires_at IS NULL OR draft_expires_at > now())`
@@ -101,18 +103,61 @@ func (s *Store) PutProject(ctx context.Context, p catalog.Project) error {
 		}
 		// Every claim, even an expired draft's: this write keeps the draft,
 		// so its claims' observed times and other sources carry over.
-		current, err := claims(ctx, tx, p.ID, true)
+		current, err := claims(ctx, tx, []string{p.ID}, true)
 		if err != nil {
 			return err
 		}
-		next, resolved, err := catalog.PutProjectClaims(current, p, time.Now())
+		var extra []catalog.Claim // claims deleted with a holder, written again as p's
+		// A project discovery recorded under this name may be p's own
+		// repository (catalog.Absorb): p takes it over instead of clashing.
+		rows, err := tx.Query(ctx, `SELECT `+cols+` FROM projects WHERE lower(name) = lower($1) AND id <> $2 AND source = $3 FOR UPDATE`,
+			p.Name, p.ID, catalog.SourceDiscovered)
 		if err != nil {
 			return err
 		}
-		if err := upsertProject(ctx, tx, resolved); err != nil {
+		holders, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (catalog.Project, error) { return scan(r) })
+		if err != nil {
 			return err
 		}
-		return replaceClaims(ctx, tx, p.ID, catalog.FromFeanor, next)
+		holderIDs := make([]string, 0, len(holders))
+		for _, h := range holders {
+			holderIDs = append(holderIDs, h.ID)
+		}
+		hc, err := claims(ctx, tx, holderIDs, true)
+		if err != nil {
+			return err
+		}
+		// At most one: names are unique.
+		for _, h := range holders {
+			absorbed, theirs, ok := catalog.Absorb(p, h, hc[h.ID])
+			if !ok {
+				continue
+			}
+			if _, err := tx.Exec(ctx, `DELETE FROM projects WHERE id = $1`, h.ID); err != nil {
+				return err
+			}
+			p, extra = absorbed, theirs
+		}
+		next, resolved, err := catalog.PutProjectClaims(current[p.ID], p, time.Now())
+		if err != nil {
+			return err
+		}
+		next, resolved = catalog.AddClaims(resolved, next, extra)
+		if err := upsertProjects(ctx, tx, []catalog.Project{resolved}); err != nil {
+			return err
+		}
+		sources := []string{catalog.FromFeanor}
+		for _, c := range extra {
+			if !slices.Contains(sources, c.Source) {
+				sources = append(sources, c.Source)
+			}
+		}
+		for _, src := range sources {
+			if err := replaceClaims(ctx, tx, src, map[string][]catalog.Claim{p.ID: next}); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" { // unique_violation (name)
@@ -121,71 +166,92 @@ func (s *Store) PutProject(ctx context.Context, p catalog.Project) error {
 	return err
 }
 
-func upsertProject(ctx context.Context, tx pgx.Tx, p catalog.Project) error {
-	inputs, err := jsonObject(p.Inputs)
-	if err != nil {
-		return err
+// upsertProjects writes ps in one round trip.
+func upsertProjects(ctx context.Context, tx pgx.Tx, ps []catalog.Project) error {
+	b := &pgx.Batch{}
+	for _, p := range ps {
+		inputs, err := jsonObject(p.Inputs)
+		if err != nil {
+			return err
+		}
+		topics := p.Topics
+		if topics == nil {
+			topics = []string{}
+		}
+		var externalID *string // NULL, so the unique index skips projects without one
+		if p.ExternalID != "" {
+			externalID = &p.ExternalID
+		}
+		b.Queue(`
+			INSERT INTO projects (`+cols+`)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+			ON CONFLICT (id) DO UPDATE SET
+				name = EXCLUDED.name, owner = EXCLUDED.owner, repo_url = EXCLUDED.repo_url,
+				template_name = EXCLUDED.template_name, template_version = EXCLUDED.template_version,
+				template_digest = EXCLUDED.template_digest, inputs = EXCLUDED.inputs, source = EXCLUDED.source,
+				state = EXCLUDED.state, draft_expires_at = EXCLUDED.draft_expires_at,
+				namespace = EXCLUDED.namespace, external_id = EXCLUDED.external_id, description = EXCLUDED.description,
+				language = EXCLUDED.language, topics = EXCLUDED.topics`,
+			p.ID, p.Name, p.Owner, p.RepoURL, p.TemplateName, p.TemplateVersion, p.TemplateDigest,
+			inputs, p.Source, p.CreatedBy, p.CreatedAt, p.State, p.DraftExpiresAt,
+			p.Namespace, externalID, p.Description, p.Language, topics)
 	}
-	_, err = tx.Exec(ctx, `
-		INSERT INTO projects (`+cols+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-		ON CONFLICT (id) DO UPDATE SET
-			name = EXCLUDED.name, owner = EXCLUDED.owner, repo_url = EXCLUDED.repo_url,
-			template_name = EXCLUDED.template_name, template_version = EXCLUDED.template_version,
-			template_digest = EXCLUDED.template_digest, inputs = EXCLUDED.inputs, source = EXCLUDED.source,
-			state = EXCLUDED.state, draft_expires_at = EXCLUDED.draft_expires_at`,
-		p.ID, p.Name, p.Owner, p.RepoURL, p.TemplateName, p.TemplateVersion, p.TemplateDigest,
-		inputs, p.Source, p.CreatedBy, p.CreatedAt, p.State, p.DraftExpiresAt)
-	return err
+	return tx.SendBatch(ctx, b).Close()
 }
 
-// replaceClaims writes source's claims among all (a project's claims after
-// catalog.ReplaceClaims) in place of what it claimed before: one delete and
-// one insert, however many claims.
-func replaceClaims(ctx context.Context, tx pgx.Tx, projectID, source string, all []catalog.Claim) error {
-	if _, err := tx.Exec(ctx, `DELETE FROM claims WHERE project_id = $1 AND source = $2`, projectID, source); err != nil {
+// replaceClaims writes source's claims among each project's (its claims
+// after catalog.ReplaceClaims) in place of what source claimed before: one
+// delete and one insert, however many projects and claims.
+func replaceClaims(ctx context.Context, tx pgx.Tx, source string, byProject map[string][]catalog.Claim) error {
+	ids := slices.Collect(maps.Keys(byProject))
+	if _, err := tx.Exec(ctx, `DELETE FROM claims WHERE project_id = ANY($1) AND source = $2`, ids, source); err != nil {
 		return err
 	}
-	var attrs, values, confidences []string
+	var projects, attrs, values, confidences []string
 	var observed, confirmed []time.Time
-	for _, c := range all {
-		if c.Source != source {
-			continue
+	for id, all := range byProject {
+		for _, c := range all {
+			if c.Source != source {
+				continue
+			}
+			projects, attrs, values, confidences = append(projects, id), append(attrs, c.Attribute), append(values, string(c.Value)), append(confidences, c.Confidence)
+			observed, confirmed = append(observed, c.ObservedAt), append(confirmed, c.ConfirmedAt)
 		}
-		attrs, values, confidences = append(attrs, c.Attribute), append(values, string(c.Value)), append(confidences, c.Confidence)
-		observed, confirmed = append(observed, c.ObservedAt), append(confirmed, c.ConfirmedAt)
 	}
 	_, err := tx.Exec(ctx, `
 		INSERT INTO claims (project_id, attribute, source, value, confidence, observed_at, confirmed_at)
-		SELECT $1, a, $2, v::jsonb, c, o, f
-		FROM unnest($3::text[], $4::text[], $5::text[], $6::timestamptz[], $7::timestamptz[]) AS u(a, v, c, o, f)`,
-		projectID, source, attrs, values, confidences, observed, confirmed)
+		SELECT p, a, $1, v::jsonb, c, o, f
+		FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::timestamptz[], $7::timestamptz[]) AS u(p, a, v, c, o, f)`,
+		source, projects, attrs, values, confidences, observed, confirmed)
 	return err
 }
 
-// claims reads a project's claims, hidden with the project when it is an
-// expired draft unless withExpired (visible's column is the project's:
-// claims has none).
-func claims(ctx context.Context, tx pgx.Tx, projectID string, withExpired bool) ([]catalog.Claim, error) {
+// claims reads the claims of projects ids, by project; a project's are
+// hidden with it when it is an expired draft unless withExpired (visible's
+// column is the project's: claims has none).
+func claims(ctx context.Context, tx pgx.Tx, ids []string, withExpired bool) (map[string][]catalog.Claim, error) {
 	rows, err := tx.Query(ctx, `
-		SELECT c.attribute, c.source, c.value, c.confidence, c.observed_at, c.confirmed_at
+		SELECT c.project_id, c.attribute, c.source, c.value, c.confidence, c.observed_at, c.confirmed_at
 		FROM claims c JOIN projects p ON p.id = c.project_id
-		WHERE c.project_id = $1 AND ($2 OR `+visible+`)
-`, projectID, withExpired)
+		WHERE c.project_id = ANY($1) AND ($2 OR `+visible+`)`, ids, withExpired)
 	if err != nil {
 		return nil, err
 	}
-	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (catalog.Claim, error) {
-		var c catalog.Claim
-		var value []byte
-		err := r.Scan(&c.Attribute, &c.Source, &value, &c.Confidence, &c.ObservedAt, &c.ConfirmedAt)
-		c.Value = value
-		return c, err
+	out := map[string][]catalog.Claim{}
+	var c catalog.Claim
+	var id string
+	var value []byte
+	_, err = pgx.ForEachRow(rows, []any{&id, &c.Attribute, &c.Source, &value, &c.Confidence, &c.ObservedAt, &c.ConfirmedAt}, func() error {
+		c.Value = slices.Clone(value)
+		out[id] = append(out[id], c)
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	catalog.SortClaims(out)
+	for _, cs := range out {
+		catalog.SortClaims(cs)
+	}
 	return out, nil
 }
 
@@ -193,9 +259,13 @@ func (s *Store) Claims(ctx context.Context, projectID string) ([]catalog.Claim, 
 	var out []catalog.Claim
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		var err error
-		out, err = claims(ctx, tx, projectID, false)
+		byProject, err := claims(ctx, tx, []string{projectID}, false)
+		out = byProject[projectID]
 		return err
 	})
+	if out == nil && err == nil {
+		out = []catalog.Claim{}
+	}
 	return out, err
 }
 
@@ -229,6 +299,9 @@ func (s *Store) ListProjects(ctx context.Context, f catalog.Filter) ([]catalog.P
 	}
 	if f.TemplateVersion != "" {
 		add("template_version = $%d", f.TemplateVersion)
+	}
+	if !f.IncludeGone {
+		add("state <> $%d", catalog.StateGone)
 	}
 	q := `SELECT ` + cols + ` FROM projects WHERE ` + strings.Join(where, " AND ")
 	args = append(args, f.EffectiveLimit())
@@ -264,10 +337,18 @@ func (s *Store) AppendAudit(ctx context.Context, e catalog.AuditEvent) error {
 func scan(row pgx.Row) (catalog.Project, error) {
 	var p catalog.Project
 	var inputs []byte
+	var externalID *string
 	err := row.Scan(&p.ID, &p.Name, &p.Owner, &p.RepoURL, &p.TemplateName, &p.TemplateVersion,
-		&p.TemplateDigest, &inputs, &p.Source, &p.CreatedBy, &p.CreatedAt, &p.State, &p.DraftExpiresAt)
+		&p.TemplateDigest, &inputs, &p.Source, &p.CreatedBy, &p.CreatedAt, &p.State, &p.DraftExpiresAt,
+		&p.Namespace, &externalID, &p.Description, &p.Language, &p.Topics)
 	if err != nil {
 		return p, err
+	}
+	if externalID != nil {
+		p.ExternalID = *externalID
+	}
+	if len(p.Topics) == 0 {
+		p.Topics = nil
 	}
 	if len(inputs) > 0 {
 		if err := json.Unmarshal(inputs, &p.Inputs); err != nil {

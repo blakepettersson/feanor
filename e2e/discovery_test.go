@@ -1,0 +1,340 @@
+package e2e
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/blakepettersson/feanor/internal/catalog"
+	"github.com/blakepettersson/feanor/internal/catalog/postgres"
+)
+
+// fakeGitHub answers discovery's GraphQL repository query from orgs, two
+// repositories a page; failPage makes that page of that org fail.
+type fakeGitHub struct {
+	mu       sync.Mutex
+	orgs     map[string][]map[string]any
+	failOrg  string
+	failPage int
+}
+
+func ghRepo(id, org, name string) map[string]any {
+	return map[string]any{
+		"id": id, "name": name, "url": "https://github.com/" + org + "/" + name, "description": name + " service",
+		"isArchived": false, "isFork": false, "visibility": "PUBLIC", "primaryLanguage": map[string]any{"name": "Go"},
+		"repositoryTopics": map[string]any{"nodes": []any{}},
+	}
+}
+
+func (f *fakeGitHub) set(org, id string, change func(r map[string]any) bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.orgs[org] = slices.DeleteFunc(f.orgs[org], func(r map[string]any) bool { return r["id"] == id && !change(r) })
+}
+
+func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var req struct {
+		Variables struct {
+			Org   string  `json:"org"`
+			After *string `json:"after"`
+		} `json:"variables"`
+	}
+	b, _ := io.ReadAll(r.Body)
+	if r.URL.Path != "/graphql" || r.Header.Get("Authorization") != "Bearer discovery-token" || json.Unmarshal(b, &req) != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	start := 0
+	if req.Variables.After != nil {
+		_, _ = fmt.Sscan(*req.Variables.After, &start)
+	}
+	if req.Variables.Org == f.failOrg && start/2+1 == f.failPage {
+		_, _ = io.WriteString(w, `{"errors":[{"type":"INTERNAL","message":"something went wrong"}]}`)
+		return
+	}
+	repos := f.orgs[req.Variables.Org]
+	end := min(start+2, len(repos))
+	_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+		"rateLimit": map[string]any{"cost": 1, "remaining": 4999},
+		"organization": map[string]any{"repositories": map[string]any{
+			"pageInfo": map[string]any{"hasNextPage": end < len(repos), "endCursor": fmt.Sprint(end)},
+			"nodes":    repos[start:end],
+		}},
+	}})
+}
+
+// discover runs `feanor discover` against the fake GitHub at api.
+func discover(t *testing.T, dbURL, api string) (string, error) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), feanorBin, "discover", "github,org=acme,org=acme-labs,api="+api)
+	cmd.Env = append(os.Environ(), "DATABASE_URL="+dbURL, "FEANOR_DISCOVERY_TOKEN=discovery-token")
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	return string(out), err
+}
+
+// byName lists the catalog, gone projects too, by name.
+func byName(t *testing.T, s *postgres.Store) map[string]catalog.Project {
+	t.Helper()
+	ps, err := s.ListProjects(context.Background(), catalog.Filter{IncludeGone: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]catalog.Project{}
+	for _, p := range ps {
+		out[p.Name] = p
+	}
+	return out
+}
+
+// Scans of two orgs through the binary: a project Feanor created is matched
+// to its repository, a name taken in another org is skipped until freed, a
+// rename keeps the project, an archive shows, and a deleted repository is
+// gone only after two complete scans, an incomplete one between them not
+// counting.
+func TestDiscoverGitHub(t *testing.T) {
+	ctx := context.Background()
+	dbURL := newDB(t)
+	s := openStore(t, dbURL)
+	if err := s.PutProject(ctx, project("prj_mine", "billing", "payments", "go-service", "1.0.0", time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	fork := ghRepo("R_5", "acme", "billing-fork")
+	fork["isFork"] = true
+	f := &fakeGitHub{orgs: map[string][]map[string]any{
+		"acme":      {ghRepo("R_2", "acme", "api"), ghRepo("R_1", "acme", "billing"), fork, ghRepo("R_3", "acme", "old-svc"), ghRepo("R_4", "acme", "secret")},
+		"acme-labs": {ghRepo("R_10", "acme-labs", "api"), ghRepo("R_11", "acme-labs", "tools")},
+	}}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+
+	out, err := discover(t, dbURL, srv.URL)
+	if err != nil {
+		t.Fatalf("first scan: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "github/acme: 4 listed, 0 skipped, 0 gone, cost 3, complete") ||
+		!strings.Contains(out, "github/acme-labs: 2 listed, 1 skipped, 0 gone, cost 1, complete") {
+		t.Errorf("first scan output:\n%s", out)
+	}
+	got := byName(t, s)
+	if p := got["billing"]; p.ID != "prj_mine" || p.Source != catalog.SourceFeanor || p.ExternalID != strings.TrimPrefix(srv.URL, "http://")+":R_1" ||
+		p.Namespace != "acme" || p.Description != "billing service" || p.Owner != "payments" {
+		t.Errorf("Feanor's billing after discovery = %+v", p)
+	}
+	if p := got["api"]; p.Namespace != "acme" || p.Source != catalog.SourceDiscovered || p.Language != "Go" {
+		t.Errorf("api = %+v", p)
+	}
+	if _, ok := got["billing-fork"]; ok || len(got) != 5 {
+		t.Errorf("projects = %v", slices.Sorted(maps.Keys(got)))
+	}
+	cs, _ := s.Claims(ctx, "prj_mine")
+	if summary(cs) != "archived/github.repo description/github.repo language/github.repo name/github.repo name/feanor owner/feanor repo_url/github.repo repo_url/feanor template/feanor" {
+		t.Errorf("billing's claims = %s", summary(cs))
+	}
+
+	// Renamed, archived and deleted on GitHub.
+	apiID := got["api"].ID
+	f.set("acme", "R_2", func(r map[string]any) bool {
+		r["name"], r["url"] = "api-gateway", "https://github.com/acme/api-gateway"
+		return true
+	})
+	f.set("acme", "R_3", func(r map[string]any) bool { r["isArchived"] = true; return true })
+	f.set("acme", "R_4", func(map[string]any) bool { return false })
+	// tools is renamed to a name another project has: skipped from now
+	// on, but still there, so never marked gone.
+	f.set("acme-labs", "R_11", func(r map[string]any) bool {
+		r["name"], r["url"] = "billing", "https://github.com/acme-labs/billing"
+		return true
+	})
+	if out, err := discover(t, dbURL, srv.URL); err != nil {
+		t.Fatalf("second scan: %v\n%s", err, out)
+	}
+	got = byName(t, s)
+	if p := got["api-gateway"]; p.ID != apiID || p.RepoURL != "https://github.com/acme/api-gateway" {
+		t.Errorf("renamed api = %+v", p)
+	}
+	// The rename freed "api", so acme-labs' is recorded now.
+	if p := got["api"]; p.Namespace != "acme-labs" {
+		t.Errorf("api after the rename = %+v", p)
+	}
+	if got["old-svc"].State != catalog.StateArchived || got["secret"].State != "" {
+		t.Errorf("old-svc %q, secret %q", got["old-svc"].State, got["secret"].State)
+	}
+
+	// A scan that ends early marks nothing, and says so.
+	f.failOrg, f.failPage = "acme", 2
+	out, err = discover(t, dbURL, srv.URL)
+	if err == nil || !strings.Contains(out, "github/acme: 2 listed, 0 skipped, 0 gone, cost 1, incomplete") {
+		t.Errorf("partial scan: %v\n%s", err, out)
+	}
+	if byName(t, s)["secret"].State != "" {
+		t.Error("secret marked gone on an incomplete scan")
+	}
+
+	f.failOrg = ""
+	if out, err := discover(t, dbURL, srv.URL); err != nil || !strings.Contains(out, "github/acme: 3 listed, 0 skipped, 1 gone") {
+		t.Errorf("fourth scan: %v\n%s", err, out)
+	}
+	if p := byName(t, s)["secret"]; p.State != catalog.StateGone {
+		t.Errorf("secret after two complete scans without it = %+v", p)
+	}
+	if list, _ := s.ListProjects(ctx, catalog.Filter{Name: "secret"}); len(list) != 0 {
+		t.Errorf("a gone project is listed by default: %+v", list)
+	}
+	if list, _ := s.ListProjects(ctx, catalog.Filter{Name: "billing"}); len(list) != 1 || list[0].State != "" {
+		t.Errorf("billing = %+v", list)
+	}
+	if p := byName(t, s)["tools"]; p.State != "" || p.Namespace != "acme-labs" {
+		t.Errorf("tools, renamed to a taken name = %+v", p)
+	}
+}
+
+// A scan that records a repository between Feanor creating it and
+// registering it: the registration absorbs the discovered project.
+func TestPostgresAbsorbsOwnRepository(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t, newDB(t))
+	name, err := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrName, "payments")
+	if err != nil {
+		t.Fatal(err)
+	}
+	url, _ := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrRepoURL, "https://github.com/acme/payments")
+	desc, _ := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrDescription, "Payments")
+	if _, err := s.Observe(ctx, catalog.FromGitHubRepo, []catalog.Observation{{ExternalID: "github.com:R_1", Namespace: "acme", Claims: []catalog.Claim{desc, name, url}}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	created := project("prj_mine", "payments", "team-pay", "go-service", "1.0.0", 0)
+	created.RepoURL = "https://github.com/acme/payments"
+	if err := s.PutProject(ctx, created); err != nil {
+		t.Fatalf("registering the repository discovery saw first: %v", err)
+	}
+	all, _ := s.ListProjects(ctx, catalog.Filter{IncludeGone: true})
+	if len(all) != 1 || all[0].ID != "prj_mine" || all[0].ExternalID != "github.com:R_1" || all[0].Namespace != "acme" || all[0].Description != "Payments" {
+		t.Errorf("projects = %+v", all)
+	}
+	if cs, _ := s.Claims(ctx, "prj_mine"); summary(cs) != "description/github.repo name/github.repo name/feanor owner/feanor repo_url/github.repo repo_url/feanor template/feanor" {
+		t.Errorf("claims = %s", summary(cs))
+	}
+	other := project("prj_other", "payments", "x", "go-service", "1.0.0", 0)
+	other.RepoURL = "https://github.com/acme-labs/payments"
+	if err := s.PutProject(ctx, other); !errors.Is(err, catalog.ErrConflict) {
+		t.Errorf("a different repository's name: %v", err)
+	}
+}
+
+// Without a database, serve scans into its in-memory catalog.
+func TestServeDiscoversInMemory(t *testing.T) {
+	f := &fakeGitHub{orgs: map[string][]map[string]any{"acme": {ghRepo("R_1", "acme", "ledger")}, "acme-labs": {}}}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	t.Setenv("FEANOR_DISCOVERY_TOKEN", "discovery-token")
+	cs := startStdioWith(t, "", t.TempDir(), "--templates", filepath.Join(repoRoot, "templates"),
+		"--discover", "github,org=acme,org=acme-labs,api="+srv.URL, "--discover-interval", "once")
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		got := call[struct {
+			Projects []projectOut `json:"projects"`
+		}](t, cs, "list_projects", nil).Projects
+		if len(got) == 1 && got[0].Name == "ledger" && got[0].RepoURL == "https://github.com/acme/ledger" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("list_projects = %+v, want the discovered ledger", got)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// One replica scans at a time: the lease is a Postgres advisory lock,
+// freed when its holder releases it.
+func TestPostgresScanLease(t *testing.T) {
+	ctx := context.Background()
+	dbURL := newDB(t)
+	a, b := openStore(t, dbURL), openStore(t, dbURL)
+	release, err := a.TryScanLease(ctx)
+	if err != nil || release == nil {
+		t.Fatalf("first lease: %v", err)
+	}
+	if again, err := b.TryScanLease(ctx); err != nil || again != nil {
+		t.Fatalf("second replica got the lease while it was held: %v", err)
+	}
+	release()
+	again, err := b.TryScanLease(ctx)
+	if err != nil || again == nil {
+		t.Fatalf("no lease after release: %v", err)
+	}
+	again()
+}
+
+// LastScans reads the latest scan of a namespace, complete or cut short,
+// and the latest complete one, apart; the same as MemoryStore.
+func TestPostgresLastScans(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Now().UTC().Truncate(time.Microsecond) // Postgres' precision
+	stores := map[string]interface {
+		FinishScan(context.Context, catalog.Scan) (int, error)
+		LastScans(context.Context, string, string) (catalog.ScanTimes, error)
+	}{"postgres": openStore(t, newDB(t)), "memory": catalog.NewMemoryStore()}
+	for name, s := range stores {
+		if last, err := s.LastScans(ctx, "github", "acme"); err != nil || !last.Attempted.IsZero() || !last.Completed.IsZero() {
+			t.Errorf("%s: before any scan: %+v, %v", name, last, err)
+		}
+		for _, sc := range []catalog.Scan{
+			{Connector: "github", Namespace: "acme", StartedAt: t0, FinishedAt: t0.Add(time.Minute), Complete: true},
+			{Connector: "github", Namespace: "acme", StartedAt: t0.Add(2 * time.Minute), FinishedAt: t0.Add(3 * time.Minute)},
+			{Connector: "github", Namespace: "other", StartedAt: t0.Add(4 * time.Minute), FinishedAt: t0.Add(5 * time.Minute), Complete: true},
+		} {
+			if _, err := s.FinishScan(ctx, sc); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		}
+		last, err := s.LastScans(ctx, "github", "acme")
+		if err != nil || !last.Completed.Equal(t0) || !last.Attempted.Equal(t0.Add(2*time.Minute)) {
+			t.Errorf("%s: LastScans = %+v, %v; want completed %v, attempted %v", name, last, err, t0, t0.Add(2*time.Minute))
+		}
+	}
+}
+
+// An expired draft still holds its name in the unique index: a repository
+// with that name is recorded, the draft dropped, instead of the page failing.
+func TestObserveOverExpiredDraft(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t, newDB(t))
+	expired := time.Now().Add(-time.Hour)
+	draft := project("prj_draft", "ledger", "payments", "go-service", "1.0.0", time.Hour)
+	draft.State, draft.DraftExpiresAt = catalog.StateClient, &expired
+	if err := s.PutProject(ctx, draft); err != nil {
+		t.Fatal(err)
+	}
+	var claims []catalog.Claim
+	for attr, v := range map[string]any{catalog.AttrName: "ledger", catalog.AttrRepoURL: "https://github.com/acme/ledger", catalog.AttrArchived: false} {
+		c, err := catalog.NewClaim(catalog.FromGitHubRepo, attr, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claims = append(claims, c)
+	}
+	page := []catalog.Observation{{ExternalID: "github.com:R_1", Namespace: "acme", Claims: claims}}
+	skipped, err := s.Observe(ctx, catalog.FromGitHubRepo, page, time.Now())
+	if err != nil || len(skipped) != 0 {
+		t.Fatalf("Observe = %+v, %v", skipped, err)
+	}
+	if p := byName(t, s)["ledger"]; p.ExternalID != "github.com:R_1" || p.ID == "prj_draft" {
+		t.Errorf("ledger = %+v", p)
+	}
+}

@@ -9,6 +9,9 @@ type: Opaque
 stringData:
   # Bot or GitHub App token allowed to create repos in the org.
   GITHUB_TOKEN: "replace-me"
+  # Read-only token for discovery: fine-grained, owned by the org, Metadata
+  # read on all repositories. Never the token above.
+  FEANOR_DISCOVERY_TOKEN: "replace-me"
   # e.g. the app secret from a CloudNativePG Cluster named feanor-db.
   DATABASE_URL: "postgres://feanor:replace-me@feanor-db-rw:5432/feanor"
 ---
@@ -71,7 +74,8 @@ spec:
           args: ["serve", "--transport", "http", "--addr", ":8080",
                  "--packages", "/etc/feanor/packages/packages.yaml",
                  "--trust-policy", "/etc/feanor/trust/trust.yaml",
-                 "--provider", "github", "--github-org", "your-org"]
+                 "--provider", "github", "--github-org", "your-org",
+                 "--discover", "github,org=your-org"]
           # Whole directories, never subPath: a subPath mount is a copy the
           # kubelet doesn't update, so a changed packages file would never
           # reach the server.
