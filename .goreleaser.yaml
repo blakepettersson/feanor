@@ -45,8 +45,8 @@ signs:
 
 release:
   prerelease: auto # a tag with a suffix (v0.4.0-rc.1) makes a pre-release
-  # The bundled templates' Package resources, pinned to the digests the
-  # release workflow pushed and signed just before, and the workflow's
+  # The packages file listing the bundled templates, pinned to the digests
+  # the release workflow pushed and signed just before, and the workflow's
   # signature of that file (neither is made by a snapshot).
   extra_files:
     - glob: ./build/packages.yaml

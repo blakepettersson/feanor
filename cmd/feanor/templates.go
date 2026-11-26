@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -249,7 +252,7 @@ It exits non-zero when either check fails.`,
 }
 
 func newTemplatesPushCmd() *cobra.Command {
-	var packageOut string
+	var packagesFile string
 	var tagOnly, force bool
 	cmd := &cobra.Command{
 		Use:   "push DIR REF",
@@ -266,29 +269,32 @@ build, push refuses. Bump version in feanor.yaml, or push a new version to its
 own tag (or pass --force). Pushing the same template again is fine, and other
 tags, such as dev, move as usual.
 
-With --package-out FILE, it also writes the Package resource that installs
-the template, pinned to the digest it pushed (--package-tag-only leaves the
-digest out, so the server follows the tag). Commit it to the repository your
-GitOps tool applies; the namespace is left for that repository to set.
+With --packages FILE, it also sets the template's entry in that packages file
+(as "feanor serve --packages" reads), pinned to the digest it pushed
+(--tag-only leaves the digest out, so the server follows the tag): the
+template's existing entry is replaced, or one is added, and a missing file is
+created. Commit it to the repository your deployment reads it from.
 
 Registry credentials come from the Docker config ("docker login" or
 "oras login"). Registries on localhost are reached over plain HTTP.
 
-The package is not signed; sign it with cosign separately, before the
-Package is applied to a server with a trust policy.`,
+The package is not signed; sign it with cosign separately, before a server
+with a trust policy is given it.`,
 		Example: `  feanor templates push templates/go-service ghcr.io/acme/feanor-templates/go-service
-  feanor templates push templates/go-service ghcr.io/acme/feanor-templates/go-service --package-out deploy/packages/go-service.yaml
+  feanor templates push templates/go-service ghcr.io/acme/feanor-templates/go-service --packages deploy/packages.yaml
   feanor templates push templates/go-service localhost:5000/templates/go-service:0.1`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if tagOnly && packageOut == "" {
-				return fmt.Errorf("--package-tag-only needs --package-out")
+			if tagOnly && packagesFile == "" {
+				return fmt.Errorf("--tag-only needs --packages")
 			}
-			// Before pushing, so a bad path doesn't leave a pushed package
-			// and no Package.
-			if packageOut != "" {
-				if info, err := os.Stat(packageOut); err == nil && info.IsDir() {
-					return fmt.Errorf("--package-out %s is a directory; name the file to write, e.g. %s", packageOut, filepath.Join(packageOut, "PACKAGE.yaml"))
+			// Before pushing, so a file that can't be updated doesn't leave a
+			// pushed package missing from it.
+			var listed []byte
+			if packagesFile != "" {
+				var err error
+				if listed, err = readPackagesFile(packagesFile); err != nil {
+					return err
 				}
 			}
 			t, err := templates.LoadDir(args[0])
@@ -298,15 +304,12 @@ Package is applied to a server with a trust policy.`,
 			if err := templates.Check(t, templates.Funcs()); err != nil {
 				return fmt.Errorf("%s does not validate:\n%w", args[0], err)
 			}
-			if packageOut != "" {
-				if err := checkPackageName(t.Manifest.Name); err != nil {
-					return err
-				}
-				// A missing directory is made, since GitOps repositories often
-				// start a new one per template; only once the template is
-				// known good, so a failed check leaves no empty directory.
-				if err := os.MkdirAll(filepath.Dir(packageOut), 0o755); err != nil { //nolint:gosec // G301: a directory in a GitOps repository, readable like the rest of it
-					return fmt.Errorf("--package-out %s: %w", packageOut, err)
+			if packagesFile != "" {
+				// A missing directory is made, as for a new deployment
+				// repository; only once the template is known good, so a
+				// failed check leaves no empty directory.
+				if err := os.MkdirAll(filepath.Dir(packagesFile), 0o755); err != nil { //nolint:gosec // G301: a directory in a deployment repository, readable like the rest of it
+					return fmt.Errorf("--packages %s: %w", packagesFile, err)
 				}
 			}
 			open, err := oci.Remote()
@@ -319,26 +322,48 @@ Package is applied to a server with a trust policy.`,
 			}
 			out := cmd.OutOrStdout()
 			_, _ = fmt.Fprintf(out, "pushed %s  %s\n%s\n", t.Ref(), t.Digest, pushed.Ref)
-			if packageOut == "" {
+			if packagesFile == "" {
 				return nil
 			}
 			ref := pushed.Ref
 			if tagOnly {
 				ref = pushed.Repository + ":" + pushed.Tag
 			}
-			b, err := packageYAML(t.Manifest.Name, ref)
+			b, err := oci.SetPackage(listed, ref)
 			if err != nil {
-				return fmt.Errorf("pushed, but writing the Package failed: %w", err)
+				return fmt.Errorf("pushed, but updating %s failed: %w", packagesFile, err)
 			}
-			if err := os.WriteFile(packageOut, b, 0o644); err != nil { //nolint:gosec // G306: a manifest for a GitOps repository, meant to be read
-				return fmt.Errorf("pushed, but writing the Package failed: %w", err)
+			if err := os.WriteFile(packagesFile, b, 0o644); err != nil { //nolint:gosec // G306: a config file for a deployment repository, meant to be read
+				return fmt.Errorf("pushed, but updating %s failed: %w", packagesFile, err)
 			}
-			_, _ = fmt.Fprintf(out, "wrote %s\n", packageOut)
+			_, _ = fmt.Fprintf(out, "wrote %s\n", packagesFile)
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&packageOut, "package-out", "", "also write the Package resource that installs the template to FILE, pinned to the pushed digest")
-	cmd.Flags().BoolVar(&tagOnly, "package-tag-only", false, "with --package-out, reference the tag alone, so the server follows it")
+	cmd.Flags().StringVar(&packagesFile, "packages", "", "also set the template's entry in this packages file (created if missing), pinned to the pushed digest")
+	cmd.Flags().BoolVar(&tagOnly, "tag-only", false, "with --packages, reference the tag alone, so the server follows it")
 	cmd.Flags().BoolVar(&force, "force", false, "move the version tag even if it already names a different build")
 	return cmd
+}
+
+// readPackagesFile reads the packages file push is to update: empty if it
+// doesn't exist yet, refused if it is a directory or doesn't parse, since
+// push would otherwise fail only after pushing.
+func readPackagesFile(path string) ([]byte, error) {
+	b, err := os.ReadFile(path) //nolint:gosec // G304: the path is the caller's own --packages flag
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, nil
+	case err != nil:
+		if info, statErr := os.Stat(path); statErr == nil && info.IsDir() {
+			return nil, fmt.Errorf("--packages %s is a directory; name the file to update, e.g. %s", path, filepath.Join(path, "packages.yaml"))
+		}
+		return nil, fmt.Errorf("--packages %s: %w", path, err)
+	}
+	if len(bytes.TrimSpace(b)) > 0 {
+		if _, err := oci.ParsePackages(b); err != nil {
+			return nil, fmt.Errorf("--packages %s: %w", path, err)
+		}
+	}
+	return b, nil
 }

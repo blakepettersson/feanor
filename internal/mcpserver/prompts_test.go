@@ -26,7 +26,7 @@ func TestTemplatisePromptText(t *testing.T) {
 		"--literal TEXT",
 		"`renamed`",
 		"feanor templates render OUT --compare SRC",
-		"--package-out",
+		"--packages PATH/packages.yaml",
 		"never a reason for `--force`",
 	} {
 		if !strings.Contains(text, want) {

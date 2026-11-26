@@ -59,7 +59,7 @@ const (
 )
 
 // Policy says who may sign template packages. It comes from the server's
-// own configuration, never from a package or a Package resource, so whoever
+// own configuration, never from a package or a packages file, so whoever
 // can publish a package can't also choose who may sign it.
 type Policy struct {
 	// Signers are keyless (Fulcio) identities; a signature from any of them

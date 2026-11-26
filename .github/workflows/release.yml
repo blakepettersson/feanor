@@ -1,7 +1,7 @@
 # Publishes a release when a version tag is pushed:
 # - the bundled templates as OCI packages on GHCR, each signed keyless with
-#   this workflow's OIDC identity, and packages.yaml, their Package
-#   resources pinned to those digests (deploy/k8s trusts this signer);
+#   this workflow's OIDC identity, and packages.yaml, the packages file
+#   listing them pinned to those digests (deploy/k8s trusts this signer);
 # - with goreleaser (.goreleaser.yaml), the feanor binaries for each
 #   platform and checksums.txt, signed the same way, so an install can
 #   check both what it downloaded and who built it.
@@ -60,9 +60,9 @@ jobs:
         # files changed without a version bump is refused, and the release
         # stops before goreleaser publishes anything (templates earlier in
         # the loop are already pushed and signed; a later tag pushes them
-        # again unchanged). Each package is signed, and its Package resource,
-        # pinned to that digest, goes into packages.yaml, itself signed so an
-        # install can check it before applying it.
+        # again unchanged). Each package is signed, and its entry, pinned to that
+        # digest, goes into packages.yaml, itself signed so an install can
+        # check it before serving it.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -89,12 +89,13 @@ jobs:
             return 0
           }
           mkdir -p build/packages
+          rm -f build/packages.yaml
           for dir in templates/*/; do
             name="$(basename "$dir")"
             force=()
             if missing "$name"; then force=(--force); fi
             ./bin/feanor templates push "$dir" "ghcr.io/$owner/feanor-templates/$name" "${force[@]}" \
-              --package-out "build/packages/$name.yaml" | tee "build/packages/$name.out"
+              --packages build/packages.yaml | tee "build/packages/$name.out"
             # push prints the pinned reference on its second line.
             ref="$(sed -n 2p "build/packages/$name.out")"
             # An unchanged template is the same digest as last release: sign it
@@ -104,7 +105,6 @@ jobs:
               cosign sign --yes "$ref"
             fi
           done
-          for f in build/packages/*.yaml; do echo "---"; cat "$f"; done > build/packages.yaml
           cosign sign-blob --yes --bundle build/packages.yaml.sigstore.json build/packages.yaml
       # goreleaser at the version tools/go.mod pins (make release-snapshot runs
       # that same version with go tool), but as its prebuilt binary: compiling

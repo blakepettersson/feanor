@@ -54,9 +54,9 @@ run:
 run-http:
 	go run ./cmd/feanor serve --transport http
 
-# Local harness, all local processes: an in-memory OCI registry, the Package
-# CRD and one Package per bundled template in your local cluster, and feanor
-# as a local binary serving MCP at http://127.0.0.1:8090/mcp. See the Tiltfile.
+# Local harness, all local processes: an in-memory OCI registry holding the
+# bundled templates, a packages file listing them, and feanor as a local
+# binary serving MCP at http://127.0.0.1:8090/mcp. See the Tiltfile.
 dev:
 	tilt up
 

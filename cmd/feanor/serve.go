@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -22,7 +20,6 @@ import (
 	"github.com/blakepettersson/feanor/internal/catalog"
 	"github.com/blakepettersson/feanor/internal/catalog/postgres"
 	"github.com/blakepettersson/feanor/internal/delivery"
-	"github.com/blakepettersson/feanor/internal/kube"
 	"github.com/blakepettersson/feanor/internal/mcpserver"
 	"github.com/blakepettersson/feanor/internal/principal"
 	"github.com/blakepettersson/feanor/internal/scaffold"
@@ -37,8 +34,7 @@ type serveOptions struct {
 	// templatesSet is whether --templates was given, since it has a default.
 	templatesSet    bool
 	templateRefs    []string
-	watchPackages   bool
-	packagesNS      string
+	packagesFile    string
 	trustPolicy     string
 	allowUnsigned   bool
 	resolveInterval time.Duration
@@ -66,8 +62,8 @@ func newServeCmd() *cobra.Command {
 		Short: "Run the MCP server",
 		Long: `Run the MCP server over stdio (for a local MCP client) or Streamable HTTP at /mcp.
 
-Templates come from OCI template packages, named by --template-ref or by
-Package resources (--watch-packages, in the server's own namespace), or, for
+Templates come from OCI template packages, listed in a packages file
+(--packages, followed as it changes) or named by --template-ref, or, for
 local development, from a directory (--templates): a local, unsigned dev mode,
 allowed only over stdio or on a loopback --addr (or with
 --allow-local-on-network, for a server only you can reach). Registry
@@ -100,12 +96,11 @@ create_project returns a single-use link (under --public-url, served at
 	f.StringVar(&o.transport, "transport", "stdio", "stdio or http")
 	f.StringVar(&o.addr, "addr", "127.0.0.1:8080", "listen address for --transport http (use :8080 to listen on all interfaces, e.g. in a container; a template directory or local providers then need --allow-local-on-network)")
 	f.StringVar(&o.templatesDir, "templates", "./templates", "directory of templates (one per subdirectory): a local, unsigned dev mode, for stdio or a loopback --addr; a server others reach serves packages")
+	f.StringVar(&o.packagesFile, "packages", "", "packages file listing the OCI template packages to serve instead of --templates (packages: [{ref: ...}]); re-read when it changes")
 	f.StringArrayVar(&o.templateRefs, "template-ref", nil, "OCI template package to serve instead of --templates, e.g. ghcr.io/acme/templates/go-service:1.0 (repeat for more; pin with @sha256:…)")
-	f.BoolVar(&o.watchPackages, "watch-packages", false, "serve the template packages named by Package resources (in-cluster, or via kubeconfig), instead of --templates, and report each one's status")
-	f.StringVar(&o.packagesNS, "packages-namespace", "", "namespace to read Package resources from (default: the pod's own, or the kubeconfig context's)")
-	f.StringVar(&o.trustPolicy, "trust-policy", "", "YAML file of signers whose Sigstore signatures template packages (--template-ref or --watch-packages) must carry")
-	f.BoolVar(&o.allowUnsigned, "allow-unsigned", false, "serve template packages (--template-ref or --watch-packages) without checking signatures (instead of --trust-policy)")
-	f.DurationVar(&o.resolveInterval, "template-resolve-interval", oci.DefaultResolveInterval, "how often template package tags (--template-ref or Package refs) are re-resolved")
+	f.StringVar(&o.trustPolicy, "trust-policy", "", "YAML file of signers whose Sigstore signatures template packages (--packages or --template-ref) must carry")
+	f.BoolVar(&o.allowUnsigned, "allow-unsigned", false, "serve template packages (--packages or --template-ref) without checking signatures (instead of --trust-policy)")
+	f.DurationVar(&o.resolveInterval, "template-resolve-interval", oci.DefaultResolveInterval, "how often template package tags (--packages or --template-ref) are re-resolved")
 	f.StringSliceVar(&o.allowed, "allow", nil, "template allow-list, comma-separated or repeated (empty allows all)")
 	f.StringArrayVar(&o.providers, "provider", []string{"local"}, "where projects can be created, as [name=]kind[,key=value...]: local, or github (settings org, api, token-env). Repeat for more; the first is the default. E.g. --provider local --provider work=github,org=acme")
 	f.StringVar(&o.outDir, "out", "./out", "default directory for local providers (projects go to <out>/<name>)")
@@ -124,23 +119,20 @@ create_project returns a single-use link (under --public-url, served at
 // validate checks flags before anything connects, so a typo fails fast.
 func (o *serveOptions) validate() error {
 	sources := 0
-	for _, set := range []bool{o.templatesSet, len(o.templateRefs) > 0, o.watchPackages} {
+	for _, set := range []bool{o.templatesSet, len(o.templateRefs) > 0, o.packagesFile != ""} {
 		if set {
 			sources++
 		}
 	}
 	if sources > 1 {
-		return errors.New("choose one template source: --templates, --template-ref or --watch-packages, not more")
+		return errors.New("choose one template source: --templates, --packages or --template-ref, not more")
 	}
-	packages := len(o.templateRefs) > 0 || o.watchPackages
+	packages := len(o.templateRefs) > 0 || o.packagesFile != ""
 	if !packages && (o.trustPolicy != "" || o.allowUnsigned) {
-		return errors.New("--trust-policy and --allow-unsigned apply only to --template-ref or --watch-packages")
+		return errors.New("--trust-policy and --allow-unsigned apply only to --packages or --template-ref")
 	}
 	if packages && (o.trustPolicy == "") == !o.allowUnsigned {
 		return errors.New("template packages need one of --trust-policy (verify Sigstore signatures) or --allow-unsigned (serve packages unverified)")
-	}
-	if o.packagesNS != "" && !o.watchPackages {
-		return errors.New("--packages-namespace applies only to --watch-packages")
 	}
 	if packages && o.resolveInterval <= 0 {
 		return fmt.Errorf("--template-resolve-interval %s must be positive", o.resolveInterval)
@@ -177,7 +169,7 @@ func (o *serveOptions) validate() error {
 			dir = "the default, " + dir
 		}
 		return fmt.Errorf("--addr %s listens beyond loopback, and a template directory (%s) is a local, unsigned dev mode: "+
-			"serve template packages instead (--template-ref or --watch-packages, with a registry, even a local one), listen on 127.0.0.1, "+
+			"serve template packages instead (--packages or --template-ref, with a registry, even a local one), listen on 127.0.0.1, "+
 			"or pass --allow-local-on-network if only you can reach this server", o.addr, dir)
 	}
 	// A local provider writes to this machine's disk, which is wrong for a
@@ -234,15 +226,7 @@ func (o *serveOptions) validateClient(hasClient bool) error {
 	return nil
 }
 
-func (o *serveOptions) run(ctx context.Context) (err error) {
-	// A background part that can't continue (the Package watch) stops the
-	// server with its reason, so the process exits and gets restarted
-	// instead of serving no templates.
-	ctx, stop := context.WithCancelCause(ctx)
-	defer func() {
-		err = withCause(err, context.Cause(ctx))
-		stop(nil)
-	}()
+func (o *serveOptions) run(ctx context.Context) error {
 	// stdout belongs to the MCP protocol under stdio, so log to stderr.
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	slog.SetDefault(log)
@@ -276,19 +260,20 @@ func (o *serveOptions) run(ctx context.Context) (err error) {
 	}
 
 	var src templates.Source = templates.DirSource{Root: o.templatesDir}
-	if len(o.templateRefs) > 0 || o.watchPackages {
+	if len(o.templateRefs) > 0 || o.packagesFile != "" {
 		opts := oci.Options{Refs: o.templateRefs, AllowUnsigned: o.allowUnsigned, ResolveInterval: o.resolveInterval}
-		var pkgs *kube.Packages
-		if o.watchPackages {
-			conn, err := kube.Connect(o.packagesNS)
-			if err != nil {
+		// Read before anything starts, so a missing or broken file fails
+		// startup; once running, a bad edit keeps the last good set.
+		var listed []string
+		var listedBytes []byte
+		if o.packagesFile != "" {
+			var err error
+			if listed, listedBytes, err = oci.ReadPackages(o.packagesFile); err != nil {
 				return err
 			}
-			if err := kube.Check(ctx, conn); err != nil {
-				return err
+			if len(listed) == 0 {
+				log.Warn("packages file lists no packages; no templates are served until it does", "path", o.packagesFile)
 			}
-			pkgs = kube.NewPackages(conn)
-			opts.OnPublish = pkgs.Publish
 		}
 		if o.trustPolicy != "" {
 			p, err := oci.LoadPolicy(o.trustPolicy)
@@ -306,27 +291,16 @@ func (o *serveOptions) run(ctx context.Context) (err error) {
 		if err != nil {
 			return err
 		}
-		var identity string
-		if pkgs != nil {
-			// Before any goroutine starts, so failing here leaves none behind.
-			if identity, err = leaseIdentity(); err != nil {
+		if o.packagesFile != "" {
+			// ParsePackages has checked every ref, so this can't fail.
+			if err := s.SetRefs(listed); err != nil {
 				return err
 			}
+			log.Info("templates: packages file", "path", o.packagesFile, "packages", len(listed))
+			go oci.FollowPackages(ctx, o.packagesFile, listedBytes, oci.DefaultPackagesPoll, s.SetRefs)
 		}
 		// Registry calls happen here, in the background, until shutdown.
 		go s.Run(ctx)
-		if pkgs != nil {
-			go func() {
-				if err := pkgs.Watch(ctx, s.SetRefs); err != nil {
-					stop(fmt.Errorf("watching Package resources: %w", err))
-				}
-			}()
-			go func() {
-				if err := pkgs.WriteStatus(ctx, identity); err != nil {
-					stop(fmt.Errorf("writing Package status: %w", err))
-				}
-			}()
-		}
 		src = s
 	} else {
 		log.Info("templates: directory", "dir", o.templatesDir)
@@ -383,16 +357,6 @@ func (o *serveOptions) run(ctx context.Context) (err error) {
 		}
 	}
 	return serveHTTP(ctx, log, server, o.addr, downloads)
-}
-
-// withCause reports why the server stopped: cause, when a background part
-// stopped it, in place of a nil error or the bare context.Canceled the stdio
-// server returns. A plain cancellation (a signal) leaves err as it is.
-func withCause(err, cause error) error {
-	if cause != nil && !errors.Is(cause, context.Canceled) && (err == nil || errors.Is(err, context.Canceled)) {
-		return cause
-	}
-	return err
 }
 
 // listensOnLoopback reports whether a listen address only accepts
@@ -461,21 +425,4 @@ func serveHTTP(ctx context.Context, log *slog.Logger, server *mcp.Server, addr s
 	// ListenAndServe returns as soon as Shutdown starts; wait for in-flight
 	// requests before the caller closes the catalog.
 	return <-shutdownDone
-}
-
-// leaseIdentity names this replica in the status Lease: the pod name (the
-// hostname in-cluster) plus a random suffix, so a restarted pod with the same
-// name doesn't inherit the old process's leadership.
-func leaseIdentity() (string, error) {
-	host, err := os.Hostname()
-	if err != nil {
-		return "", err
-	}
-	// 32 random bits: only needs to differ between restarts of one pod.
-	const suffixBytes = 4
-	b := make([]byte, suffixBytes)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return host + "_" + hex.EncodeToString(b), nil
 }

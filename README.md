@@ -61,7 +61,7 @@ With it, Feanor applies any pending schema migrations on start ([goose](https://
 
 | Prompt | Purpose |
 | --- | --- |
-| `templatise` | Walks the agent through making a template from an existing project with the `feanor` CLI on the user's machine: installing the CLI at the server's version (from the release, checked against its signed checksums) if needed, choosing inputs (`--replace`, or `--input` for one with no value in the project), `templates init`, leaving files out with `--exclude`, fixing leaks with `--spelling` / `--keep` / `--literal`, finishing the manifest, `render --compare`, and publishing with `push --package-out`. Arguments: `source` (a directory or git URL) and `name`, both optional. Agents get the same text from the `templatise_instructions` tool |
+| `templatise` | Walks the agent through making a template from an existing project with the `feanor` CLI on the user's machine: installing the CLI at the server's version (from the release, checked against its signed checksums) if needed, choosing inputs (`--replace`, or `--input` for one with no value in the project), `templates init`, leaving files out with `--exclude`, fixing leaks with `--spelling` / `--keep` / `--literal`, finishing the manifest, `render --compare`, and publishing with `push --packages`. Arguments: `source` (a directory or git URL) and `name`, both optional. Agents get the same text from the `templatise_instructions` tool |
 
 ## Writing a template
 
@@ -97,13 +97,12 @@ feanor version
 | --- | --- | --- |
 | `--transport` | `stdio` | `stdio` or `http` (Streamable HTTP at `/mcp`) |
 | `--addr` | `127.0.0.1:8080` | listen address for `http`; `:8080` listens on all interfaces (as in the container image), which a template directory and `local` providers allow only with `--allow-local-on-network` |
-| `--templates` | `./templates` | template directory: a local, unsigned dev mode, allowed over `stdio` or on a loopback `--addr` (or with `--allow-local-on-network`); a server others reach serves packages (`--template-ref`, `--watch-packages`) |
+| `--templates` | `./templates` | template directory: a local, unsigned dev mode, allowed over `stdio` or on a loopback `--addr` (or with `--allow-local-on-network`); a server others reach serves packages (`--packages`, `--template-ref`) |
+| `--packages` | | packages file listing the OCI template packages to serve instead of `--templates` (`packages: [{ref: …}]`; see `docs/templates.md`), re-read every 10s: changes take effect while running, and a broken edit is logged while the last good set keeps serving |
 | `--template-ref` | | OCI template package to serve instead of `--templates` (repeatable), e.g. `ghcr.io/acme/templates/go-service:1.0`; pin with `@sha256:…` |
-| `--watch-packages` | `false` | serve the template packages named by `Package` resources (`deploy/k8s/crd-package.yaml`) in the server's own namespace, instead of `--templates`, and report each one's status; in-cluster or via kubeconfig |
-| `--packages-namespace` | | namespace to read `Package` resources from; default: the pod's own, or the kubeconfig context's |
-| `--trust-policy` | | YAML file of signers whose Sigstore signatures (cosign v3) every template package (`--template-ref` or `--watch-packages`) must carry; see `docs/templates.md` |
-| `--allow-unsigned` | `false` | serve template packages without checking signatures; with `--template-ref` or `--watch-packages`, exactly one of this and `--trust-policy` is required |
-| `--template-resolve-interval` | `5m` | how often template package tags (`--template-ref` or `Package` refs) are re-resolved to digests |
+| `--trust-policy` | | YAML file of signers whose Sigstore signatures (cosign v3) every template package (`--packages` or `--template-ref`) must carry; see `docs/templates.md` |
+| `--allow-unsigned` | `false` | serve template packages without checking signatures; with `--packages` or `--template-ref`, exactly one of this and `--trust-policy` is required |
+| `--template-resolve-interval` | `5m` | how often template package tags (`--packages` or `--template-ref`) are re-resolved to digests |
 | `--allow` | | template allow-list, comma-separated or repeated |
 | `--provider` | `local` | where projects can be created, as `[name=]kind[,key=value...]`; repeat for several, the first is the default. `local`: a git repository with one commit under `--out` or a directory the caller picks under a `--local-root` (plain files, with a warning, if git isn't installed or fails). `github`: settings `org`, `api` and `token-env` (the variable holding its token; default `GITHUB_TOKEN`), defaulting to `--github-org` and `--github-api`. `client`: the project goes to the caller's own machine through a single-use link and a command they run (needs `--transport http` and `--public-url`). E.g. `--provider local --provider work=github,org=acme` |
 | `--out` | `./out` | default directory for `local` providers (projects go to `<out>/<name>`); always allowed |
@@ -117,7 +116,7 @@ feanor version
 | `--github-org` | | org for `github`; empty uses the token's user |
 | `--github-api` | `https://api.github.com` | set for GitHub Enterprise; must be `https` (`http` only for localhost) |
 
-Environment: `DATABASE_URL` (Postgres catalog; unset keeps it in memory), `GITHUB_TOKEN` (for `--provider github`) and `DOCKER_CONFIG` (where registry credentials for `--template-ref` are read; default `~/.docker`).
+Environment: `DATABASE_URL` (Postgres catalog; unset keeps it in memory), `GITHUB_TOKEN` (for `--provider github`) and `DOCKER_CONFIG` (where registry credentials for `--packages` and `--template-ref` are read; default `~/.docker`).
 
 ## Development
 
@@ -137,11 +136,11 @@ Pushing a version tag on `main` (`git tag v0.4.0 && git push origin v0.4.0`) run
 
 1. `make test`.
 2. The bundled templates are pushed to `ghcr.io/blakepettersson/feanor-templates/<name>`, each under its own `version`, and signed keyless with [cosign](https://docs.sigstore.dev/) by the release workflow, unless that workflow signed the same digest before. A template whose files changed without a version bump is refused, which stops the release before the GitHub release is made (templates pushed earlier in that run stay pushed and signed; a later tag pushes them again unchanged).
-3. [goreleaser](https://goreleaser.com) (`.goreleaser.yaml`) builds the binaries, writes `checksums.txt` and signs it the same way, and publishes a GitHub release with them and `packages.yaml`: the templates' `Package` resources, pinned to the digests just signed, with its own signature bundle.
+3. [goreleaser](https://goreleaser.com) (`.goreleaser.yaml`) builds the binaries, writes `checksums.txt` and signs it the same way, and publishes a GitHub release with them and `packages.yaml`: a packages file listing the templates, pinned to the digests just signed, with its own signature bundle.
 
 A tag with a suffix (`v0.4.0-rc.1`) makes a pre-release; the template versions it publishes are released like any other, so a later fix needs another version bump. GHCR makes a new package private: after a template's first release, make it public once in its package settings, so servers can pull it without credentials. Protect `v*` tags with a repository ruleset too: the trust policy `deploy/k8s` ships accepts whatever `release.yml` signs on any `v*` tag, so whoever can push one can sign packages servers trust.
 
-To install the bundled templates in a cluster, verified against the trust policy `deploy/k8s` ships (only this repository's release workflow may sign them), from a checkout of the same tag (its `deploy/k8s` holds the trust policy and CRD that release expects), edit `deploy/k8s/feanor.yaml` first (image, `DATABASE_URL`, `--github-org`), and apply `packages.yaml` in the same namespace, since the server reads Packages only from its own. Verifying needs egress to the public Sigstore TUF repository:
+To install the bundled templates in a cluster, verified against the trust policy `deploy/k8s` ships (only this repository's release workflow may sign them), from a checkout of the same tag (its `deploy/k8s` holds the trust policy that release expects), edit `deploy/k8s/feanor.yaml` first (image, `DATABASE_URL`, `--github-org`), and load `packages.yaml` into the `feanor-packages` ConfigMap. Verifying needs egress to the public Sigstore TUF repository:
 
 ```sh
 v=v0.4.0; base=https://github.com/blakepettersson/feanor/releases/download/$v
@@ -149,8 +148,8 @@ curl -fsSL -O "$base/packages.yaml" -O "$base/packages.yaml.sigstore.json"
 cosign verify-blob packages.yaml --bundle packages.yaml.sigstore.json \
   --certificate-identity-regexp '^https://github\.com/blakepettersson/feanor/\.github/workflows/release\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
-kubectl apply -f deploy/k8s/crd-package.yaml -f deploy/k8s/feanor.yaml
-kubectl apply -f packages.yaml
+kubectl apply -f deploy/k8s/feanor.yaml
+kubectl create configmap feanor-packages --from-file=packages.yaml --dry-run=client -o yaml | kubectl apply -f -
 ```
 
 To install the binary and check it:
@@ -170,17 +169,16 @@ chmod +x "feanor_${v}_${os}_${arch}" && mv "feanor_${v}_${os}_${arch}" ~/bin/fea
 
 `make dev` (`tilt up`, needs [Tilt](https://tilt.dev)) runs Feanor the way it runs in a cluster, but as local processes and without Docker:
 
-- **Your local cluster** (the current kube context, which must be local: k3d, kind, OrbStack, Docker Desktop, minikube, or any context whose API server is on loopback, such as plain k3s; `FEANOR_DEV_CONTEXT=<name>` picks another) gets the `Package` CRD, a `feanor-dev` namespace and one `Package` per bundled template.
-- **An in-memory OCI registry** on `localhost:5001` holds the bundled templates as packages tagged `dev`, and any you push yourself (`feanor templates push DIR localhost:5001/feanor/NAME:dev`, plus a `Package` pointing at it).
-- **Feanor** runs as a local binary with `--watch-packages` and `--allow-unsigned`, serving MCP at `http://127.0.0.1:8090/mcp` with the client provider (download links, as a server on another machine gives). The catalog is in memory unless `DATABASE_URL` is set.
+- **An in-memory OCI registry** on `localhost:5001` holds the bundled templates as packages tagged `dev`, and any you push yourself (`feanor templates push DIR localhost:5001/feanor/NAME:dev --packages .dev/packages.yaml`, which lists it too).
+- **Feanor** runs as a local binary with `--packages .dev/packages.yaml` and `--allow-unsigned`, serving MCP at `http://127.0.0.1:8090/mcp` with the client provider (download links, as a server on another machine gives). The catalog is in memory unless `DATABASE_URL` is set.
 
 Editing Go code rebuilds and restarts Feanor; editing a template re-pushes it, and Feanor serves the new build within seconds. Point an MCP client at it with `claude mcp add --transport http feanor-dev http://127.0.0.1:8090/mcp`. `FEANOR_DEV_ADDR` and `FEANOR_DEV_REGISTRY_PORT` move the ports. Other switches:
 
 | Variable | Effect |
 | --- | --- |
 | `FEANOR_DEV_PROVIDER=local` | write projects to `.dev/out` instead of handing back a download link |
-| `FEANOR_DEV_PACKAGES=release` | point the bundled templates' `Package`s at a release's `packages.yaml` (`FEANOR_DEV_RELEASE=v0.1.2`, default the latest; downloaded with `gh`): the published packages on GHCR, pulled anonymously as a cluster does |
+| `FEANOR_DEV_PACKAGES=release` | serve a release's `packages.yaml` (`FEANOR_DEV_RELEASE=v0.1.2`, default the latest; downloaded with `gh`): the published packages on GHCR, pulled anonymously as a cluster does |
 | `FEANOR_DEV_VERIFY=1` | with `release`: check `packages.yaml` with cosign and serve with `deploy/k8s`'s trust policy, so Feanor verifies every package's signature, as in-cluster (unsigned ones, your own included, are refused) |
- `make dev-down` stops it; the CRD and the `feanor-dev` namespace stay in the cluster until you delete them.
+ `make dev-down` stops it.
 
 Schema changes go in a new file in `internal/catalog/postgres/migrations/` (`00002_<name>.sql`, starting with `-- +goose Up`). Migrations are forward-only: no Down sections, and never edit one that has been applied.

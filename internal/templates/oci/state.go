@@ -17,18 +17,19 @@ import (
 // values. oci.go is the shell that holds the locks, talks to registries,
 // logs, and applies them.
 
-// revoked is which template names lost their installation (no longer
-// configured, or configured under a new ID), given the installation IDs as
-// of the last refresh, and the IDs now. A reference that doesn't parse
-// still names its template: a typo in a Package's ref hides its builds
-// until fixed, rather than revoking them.
-func revoked(installed map[string]string, refs []reference) (gone []string, now map[string]string) {
-	now = map[string]string{} // template name -> installation ID
+// revoked is which template names are no longer configured, given the
+// names configured as of the last refresh, and the names now. A reference
+// that doesn't parse has no name, so it doesn't hold one: its template is
+// revoked like a removed one.
+func revoked(installed map[string]bool, refs []reference) (gone []string, now map[string]bool) {
+	now = map[string]bool{}
 	for _, r := range refs {
-		now[r.name] = r.id
+		if r.parseErr == nil {
+			now[r.name] = true
+		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(installed)) {
-		if id, ok := now[name]; !ok || id != installed[name] {
+		if !now[name] {
 			gone = append(gone, name)
 		}
 	}
@@ -89,61 +90,58 @@ func nextWake(refs []reference, current map[string]*entry) time.Time {
 
 // published is what List and Get see after a publish.
 type published struct {
-	view     []*templates.Template // the builds served, sorted, each once
-	errs     []error               // why a reference has no build
-	statuses []RefStatus           // every reference's state, for OnPublish
-	served   map[string]bool       // template names refs name
-	// previous is the build each installation served, for the next publish.
-	previous map[string]installedBuild
+	view   []*templates.Template // the builds served, sorted, each once
+	errs   []error               // why a reference has no build
+	served map[string]bool       // template names refs name
+	// previous is the build each template name served, for the next publish.
+	previous map[string]*templates.Template
 }
 
 // view decides what refs serve, given what each one's entry holds and the
-// build each installation served before (which it doesn't change).
+// build each template served before (which it doesn't change).
 //
-// A reference whose new ref hasn't loaded yet keeps serving its
-// installation's previous build, marked Pending, so a promotion doesn't hide
-// the template while it loads. A new ref that failed is reported as failed,
-// and its previous build is forgotten, so moving the ref again can't bring
-// it back. References to the same files are listed once.
-func view(refs []reference, current map[string]*entry, previous map[string]installedBuild) published {
+// A template whose new ref hasn't loaded yet keeps serving its previous
+// build, so a promotion doesn't hide the template while it loads. A new ref
+// that failed is reported as failed, and its previous build is forgotten, so
+// moving the ref again can't bring it back. References to the same files are
+// listed once.
+func view(refs []reference, current map[string]*entry, previous map[string]*templates.Template) published {
 	p := published{
-		statuses: make([]RefStatus, 0, len(refs)),
 		served:   map[string]bool{},
 		previous: maps.Clone(previous),
 	}
 	if p.previous == nil { // maps.Clone keeps nil, and view writes to it
-		p.previous = map[string]installedBuild{}
+		p.previous = map[string]*templates.Template{}
 	}
 	for _, r := range refs {
 		if r.parseErr != nil {
 			p.errs = append(p.errs, r.parseErr)
-			p.statuses = append(p.statuses, RefStatus{Ref: r.in, Err: r.parseErr})
 			continue
 		}
 		p.served[r.name] = true
-		st := RefStatus{Ref: r.in}
+		var tpl *templates.Template
+		var err error
 		if e := current[r.key()]; e != nil {
-			st.Template, st.Err = e.tpl, e.err
+			tpl, err = e.tpl, e.err
 		}
 		switch prev, ok := p.previous[r.name]; {
-		case st.Template != nil:
-			p.previous[r.name] = installedBuild{id: r.id, tpl: st.Template}
-		case st.Err != nil:
+		case tpl != nil:
+			p.previous[r.name] = tpl
+		case err != nil:
 			delete(p.previous, r.name)
-		case ok && prev.id == r.id:
-			st.Template, st.Pending = prev.tpl, true
+		case ok:
+			tpl = prev
 		}
-		p.statuses = append(p.statuses, st)
 		switch {
-		case st.Template == nil && st.Err == nil:
+		case tpl == nil && err == nil:
 			p.errs = append(p.errs, fmt.Errorf("%s: still loading; try again shortly", r.raw))
-		case st.Template == nil:
-			p.errs = append(p.errs, st.Err)
-		case !slices.ContainsFunc(p.view, func(t *templates.Template) bool { return t.Digest == st.Template.Digest }):
+		case tpl == nil:
+			p.errs = append(p.errs, err)
+		case !slices.ContainsFunc(p.view, func(t *templates.Template) bool { return t.Digest == tpl.Digest }):
 			// A tag and its pinned digest, one ref repeated, or two manifests
 			// packing the same files (each push stamps its own creation time,
 			// so its own digest) all serve one build.
-			p.view = append(p.view, st.Template)
+			p.view = append(p.view, tpl)
 		}
 	}
 	templates.Sort(p.view)

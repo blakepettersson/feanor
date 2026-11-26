@@ -1,22 +1,21 @@
 // Command feanor runs the Feanor MCP server.
 //
 //	feanor serve                                     # stdio, for a local MCP client (Claude Code, Cursor, ...)
-//	feanor serve --transport http --addr :8080 --watch-packages --trust-policy trust.yaml --provider github  # in-cluster, Streamable HTTP at /mcp
+//	feanor serve --transport http --addr :8080 --packages packages.yaml --trust-policy trust.yaml --provider github  # in-cluster, Streamable HTTP at /mcp
 //	feanor serve --transport http                    # on this machine only (127.0.0.1:8080); a template directory and local providers need loopback
 //	feanor serve --provider local --local-root ~/code --provider work=github,org=acme  # callers choose where
-//	feanor serve --transport http --addr :8080 --watch-packages --trust-policy trust.yaml --provider client --public-url https://feanor.corp.example  # projects go to callers' machines
+//	feanor serve --transport http --addr :8080 --packages packages.yaml --trust-policy trust.yaml --provider client --public-url https://feanor.corp.example  # projects go to callers' machines
 //	feanor serve --template-ref ghcr.io/acme/templates/go-service:1.0 --trust-policy trust.yaml  # templates from OCI, verified
 //	feanor serve --template-ref ghcr.io/acme/templates/go-service:1.0 --allow-unsigned           # ... or unverified
-//	feanor serve --watch-packages --trust-policy trust.yaml   # templates from Package resources (in-cluster)
-//	feanor templates push templates/go-service ghcr.io/acme/templates/go-service       # publish one
+//	feanor serve --packages packages.yaml --trust-policy trust.yaml   # templates listed in a packages file, followed as it changes
+//	feanor templates push templates/go-service ghcr.io/acme/templates/go-service --packages packages.yaml  # publish one, and list it
 //	feanor version
 //
 // Environment:
 //
 //	DATABASE_URL   Postgres connection string. Unset: in-memory catalog (lost on restart).
 //	GITHUB_TOKEN   Token for --provider github.
-//	KUBECONFIG     Kubeconfig for --watch-packages outside a cluster (in-cluster: the service account).
-//	DOCKER_CONFIG  Directory of the Docker config holding registry credentials for --template-ref
+//	DOCKER_CONFIG  Directory of the Docker config holding registry credentials for --packages, --template-ref
 //	               and templates push (default ~/.docker).
 package main
 
