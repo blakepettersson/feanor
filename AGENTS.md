@@ -48,7 +48,7 @@ make secret-rules           # refresh internal/templatise/gitleaks.json from a g
 make release-snapshot       # goreleaser (tools/go.mod, .goreleaser.yaml) into dist/ without publishing or signing; refuses an existing dist/. A v* tag releases (.github/workflows/release.yml): the bundled templates as signed packages plus packages.yaml, then the binaries
 make run                    # stdio server with local provider and in-memory catalog
 make run-http               # Streamable HTTP on :8080/mcp
-make dev                    # Tilt harness: Package CRD + Packages in your local cluster, in-memory registry, feanor at :8090/mcp (Tiltfile)
+make dev                    # Tilt harness: Package CRD + Packages in your local cluster, in-memory registry, feanor at :8090/mcp (Tiltfile; FEANOR_DEV_PACKAGES=release [FEANOR_DEV_VERIFY=1] serves the released, signed packages)
 make build && claude mcp add --transport stdio feanor -- "$PWD/bin/feanor" serve --templates "$PWD/templates" --out "$PWD/out"
 ```
 

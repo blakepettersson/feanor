@@ -171,9 +171,16 @@ chmod +x "feanor_${v}_${os}_${arch}" && mv "feanor_${v}_${os}_${arch}" ~/bin/fea
 `make dev` (`tilt up`, needs [Tilt](https://tilt.dev)) runs Feanor the way it runs in a cluster, but as local processes and without Docker:
 
 - **Your local cluster** (the current kube context, which must be local: k3d, kind, OrbStack, Docker Desktop, minikube, or any context whose API server is on loopback, such as plain k3s; `FEANOR_DEV_CONTEXT=<name>` picks another) gets the `Package` CRD, a `feanor-dev` namespace and one `Package` per bundled template.
-- **An in-memory OCI registry** on `localhost:5001` holds the bundled templates as packages tagged `dev`.
-- **Feanor** runs as a local binary with `--watch-packages`, serving MCP at `http://127.0.0.1:8090/mcp` and writing projects to `.dev/out`. The catalog is in memory unless `DATABASE_URL` is set.
+- **An in-memory OCI registry** on `localhost:5001` holds the bundled templates as packages tagged `dev`, and any you push yourself (`feanor templates push DIR localhost:5001/feanor/NAME:dev`, plus a `Package` pointing at it).
+- **Feanor** runs as a local binary with `--watch-packages` and `--allow-unsigned`, serving MCP at `http://127.0.0.1:8090/mcp` with the client provider (download links, as a server on another machine gives). The catalog is in memory unless `DATABASE_URL` is set.
 
-Editing Go code rebuilds and restarts Feanor; editing a template re-pushes it, and Feanor serves the new build within seconds. Point an MCP client at it with `claude mcp add --transport http feanor-dev http://127.0.0.1:8090/mcp`. `FEANOR_DEV_ADDR` and `FEANOR_DEV_REGISTRY_PORT` move the ports. `make dev-down` stops it; the CRD and the `feanor-dev` namespace stay in the cluster until you delete them.
+Editing Go code rebuilds and restarts Feanor; editing a template re-pushes it, and Feanor serves the new build within seconds. Point an MCP client at it with `claude mcp add --transport http feanor-dev http://127.0.0.1:8090/mcp`. `FEANOR_DEV_ADDR` and `FEANOR_DEV_REGISTRY_PORT` move the ports. Other switches:
+
+| Variable | Effect |
+| --- | --- |
+| `FEANOR_DEV_PROVIDER=local` | write projects to `.dev/out` instead of handing back a download link |
+| `FEANOR_DEV_PACKAGES=release` | point the bundled templates' `Package`s at a release's `packages.yaml` (`FEANOR_DEV_RELEASE=v0.1.2`, default the latest; downloaded with `gh`): the published packages on GHCR, pulled anonymously as a cluster does |
+| `FEANOR_DEV_VERIFY=1` | with `release`: check `packages.yaml` with cosign and serve with `deploy/k8s`'s trust policy, so Feanor verifies every package's signature, as in-cluster (unsigned ones, your own included, are refused) |
+ `make dev-down` stops it; the CRD and the `feanor-dev` namespace stay in the cluster until you delete them.
 
 Schema changes go in a new file in `internal/catalog/postgres/migrations/` (`00002_<name>.sql`, starting with `-- +goose Up`). Migrations are forward-only: no Down sections, and never edit one that has been applied.
