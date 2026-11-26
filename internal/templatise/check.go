@@ -26,6 +26,9 @@ type Options struct {
 	// declared with --input, which replace nothing, so every occurrence of
 	// the value in the source, a "3" or a word, would count as a leak.
 	Fixed []string
+	// Literals are texts the source keeps as they are (`--literal`): a
+	// value inside one is no leak.
+	Literals []string
 }
 
 // Report is the outcome of both checks.
@@ -48,6 +51,7 @@ type Prepared struct {
 	rendered, sampled *templates.Rendered
 	values            []Value
 	keeps             []Keep
+	literals          []string
 }
 
 // Prepare renders t with the source's own values and with the leak check's
@@ -65,7 +69,7 @@ func Prepare(t *templates.Template, opts Options) (*Prepared, error) {
 	if err != nil {
 		return nil, fmt.Errorf("render with the leak check's sample values: %w (pass --sample NAME=VALUE with values that fit)", err)
 	}
-	return &Prepared{rendered: rendered, sampled: sampled, values: s.Values, keeps: opts.Keeps}, nil
+	return &Prepared{rendered: rendered, sampled: sampled, values: s.Values, keeps: opts.Keeps, literals: sortLiterals(opts.Literals)}, nil
 }
 
 // Check runs the round trip and the leak check against src. It is pure: src
@@ -75,7 +79,7 @@ func (p *Prepared) Check(src *Source) Report {
 		Git:       src.Git,
 		Skipped:   src.Skipped,
 		RoundTrip: Compare(src, p.rendered.Files),
-		LeakCheck: Leaks(p.sampled.Files, p.values, p.keeps),
+		LeakCheck: Leaks(p.sampled.Files, p.values, p.keeps, p.literals),
 		Values:    p.values,
 	}
 }

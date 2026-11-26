@@ -139,7 +139,7 @@ Exits non-zero if any template fails, so it can run in CI.`,
 }
 
 func newTemplatesRenderCmd() *cobra.Command {
-	var sets, samples, keeps, excludes []string
+	var sets, samples, keeps, excludes, literals []string
 	var outDir, compare string
 	var asJSON bool
 	cmd := &cobra.Command{
@@ -169,8 +169,8 @@ It exits non-zero when either check fails.`,
   feanor templates render ./billing-service --set name=billing-api --set owner=payments --compare ~/src/billing-api`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if compare == "" && (len(samples) > 0 || len(keeps) > 0 || len(excludes) > 0 || asJSON) {
-				return fmt.Errorf("--sample, --keep, --exclude and --json need --compare")
+			if compare == "" && (len(samples) > 0 || len(keeps) > 0 || len(excludes) > 0 || len(literals) > 0 || asJSON) {
+				return fmt.Errorf("--sample, --keep, --exclude, --literal and --json need --compare")
 			}
 			if compare != "" && outDir != "" {
 				return fmt.Errorf("--compare checks the template and writes nothing; drop --out")
@@ -188,7 +188,7 @@ It exits non-zero when either check fails.`,
 				return err
 			}
 			if compare != "" {
-				return runCompare(cmd, compareArgs{t: t, dir: args[0], inputs: inputs, src: compare, samples: samples, keeps: keeps, excludes: excludes, json: asJSON})
+				return runCompare(cmd, compareArgs{t: t, dir: args[0], inputs: inputs, src: compare, samples: samples, keeps: keeps, excludes: excludes, literals: literals, json: asJSON})
 			}
 			r, err := templates.Render(t, inputs, templates.Funcs())
 			if err != nil {
@@ -243,6 +243,7 @@ It exits non-zero when either check fails.`,
 	cmd.Flags().StringArrayVar(&samples, "sample", nil, "with --compare, the value the leak check renders an input with, as key=value (repeatable)")
 	cmd.Flags().StringArrayVar(&keeps, "keep", nil, "with --compare, a value left in a file on purpose, as VALUE:PATH (a glob on SRC paths; repeatable)")
 	cmd.Flags().StringArrayVar(&excludes, "exclude", nil, "with --compare, a SRC path left out of the comparison, as a glob matching it or a directory above it (repeatable)")
+	cmd.Flags().StringArrayVar(&literals, "literal", nil, "with --compare, text SRC keeps as it is, whose values the leak check doesn't count (repeatable)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "with --compare, print the report as JSON")
 	return cmd
 }

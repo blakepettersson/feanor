@@ -18,7 +18,7 @@ import (
 
 func newTemplatesInitCmd() *cobra.Command {
 	var name, title, description string
-	var replaces, spellings, inputs, samples, keeps, allowFiles, excludes []string
+	var replaces, spellings, inputs, literals, samples, keeps, allowFiles, excludes []string
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "init SRC OUT",
@@ -28,6 +28,9 @@ turns every literal VALUE, in file contents and paths, into the input INPUT
 ({{ .INPUT }}); one must be for the input name, the repository's name.
 Each --input NAME=VALUE declares an input with no value in SRC to replace
 (an owner only the catalog uses), which the checks render with VALUE.
+Each --literal TEXT is copied as it is wherever it appears, so a value in
+it stays (a CRD group such as kargo.akuity.io beside --replace akuity=org)
+and the leak check doesn't count it.
 Files with a replacement become .tmpl files, with any {{ already in them
 escaped; the rest are copied as they are, and so are lockfiles, whose hashes
 a replacement would break. feanor.yaml declares the inputs, with TODO
@@ -52,7 +55,7 @@ so "render OUT --compare SRC" repeats the checks without them.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			src, out := args[0], args[1]
-			opts := templatise.InitOptions{Name: name, Title: title, Description: description, AllowFiles: allowFiles}
+			opts := templatise.InitOptions{Name: name, Title: title, Description: description, AllowFiles: allowFiles, Literals: literals}
 			for _, s := range spellings {
 				r, err := templatise.ParseSpelling(s)
 				if err != nil {
@@ -146,6 +149,7 @@ so "render OUT --compare SRC" repeats the checks without them.`,
 	f.StringArrayVar(&replaces, "replace", nil, "a value in SRC to turn into an input, as VALUE=INPUT or VALUE=INPUT:int (repeatable; split at the last =); its snake_case, CamelCase, camelCase and UPPER_SNAKE spellings are replaced too")
 	f.StringArrayVar(&spellings, "spelling", nil, "another spelling of an input's value, as VALUE=INPUT:FORM, FORM one of plain, snake, camel, lower-camel, upper-snake, go-initialisms (repeatable)")
 	f.StringArrayVar(&inputs, "input", nil, "an input SRC has no value to replace for (an owner only the catalog uses, a feature flag), as NAME=VALUE, NAME:int=VALUE or NAME:bool=VALUE; VALUE is what the checks render it with (repeatable)")
+	f.StringArrayVar(&literals, "literal", nil, "text in SRC to copy as it is, with any value in it, such as kargo.akuity.io beside --replace akuity=github_org; the leak check doesn't count values inside it (repeatable; render --compare too)")
 	f.StringArrayVar(&samples, "sample", nil, "the value the leak check renders an input with, as key=value (repeatable)")
 	f.StringArrayVar(&keeps, "keep", nil, "a value left in a file on purpose, as VALUE:PATH (a glob on SRC paths; repeatable)")
 	f.StringArrayVar(&excludes, "exclude", nil, "a SRC path to leave out of the template, as a glob matching it or a directory above it, such as docs/*.png or scripts (repeatable; render --compare leaves it out too)")
@@ -226,7 +230,7 @@ func hasAncestor(p string, target os.FileInfo) bool {
 
 // sidecarFor records what init was told, for reruns and render --compare.
 func sidecarFor(src string, plan templatise.InitPlan, opts templatise.Options, excludes []string) templatise.Sidecar {
-	sc := templatise.Sidecar{Source: src, Given: map[string]string{}, Samples: opts.Samples, Keeps: opts.Keeps, Excludes: excludes, Fixed: plan.Fixed}
+	sc := templatise.Sidecar{Source: src, Given: map[string]string{}, Samples: opts.Samples, Keeps: opts.Keeps, Excludes: excludes, Fixed: plan.Fixed, Literals: plan.LiteralTexts()}
 	for k, v := range plan.Given {
 		sc.Given[k] = fmt.Sprint(v)
 	}
@@ -238,14 +242,15 @@ func sidecarFor(src string, plan templatise.InitPlan, opts templatise.Options, e
 
 // initReport is `templates init --json`'s output.
 type initReport struct {
-	Template  string              `json:"template"`
-	Sidecar   string              `json:"sidecar"`
-	Copied    int                 `json:"copied"`
-	Rewritten []string            `json:"rewritten"`
-	Hits      []templatise.Hit    `json:"replacements"`
-	PathsOnly []string            `json:"paths_only"` // values replaced in paths but no file's contents
-	Renamed   []templatise.Rename `json:"renamed"`    // every path a replacement changed
-	Lockfiles []string            `json:"lockfiles"`
+	Template  string                  `json:"template"`
+	Sidecar   string                  `json:"sidecar"`
+	Copied    int                     `json:"copied"`
+	Rewritten []string                `json:"rewritten"`
+	Hits      []templatise.Hit        `json:"replacements"`
+	PathsOnly []string                `json:"paths_only"` // values replaced in paths but no file's contents
+	Renamed   []templatise.Rename     `json:"renamed"`    // every path a replacement changed
+	Literals  []templatise.LiteralUse `json:"literals"`   // each --literal, with the times it was kept
+	Lockfiles []string                `json:"lockfiles"`
 	// Suggested are --replace flags from SRC's .feanor/answers.json for
 	// inputs no --replace declared; nil when Feanor didn't make SRC.
 	Suggested *templatise.Suggestions `json:"suggested,omitempty"`
@@ -263,7 +268,7 @@ func newInitReport(out, sidecar string, plan templatise.InitPlan, check compareR
 	v := initReport{
 		Template: out, Sidecar: sidecar, Check: check,
 		Copied:    len(plan.Files) - 1 - len(plan.Rewritten), // less feanor.yaml
-		Rewritten: orEmpty(plan.Rewritten), Hits: orEmpty(plan.Hits), Renamed: orEmpty(plan.Renamed), Lockfiles: orEmpty(plan.Lockfiles), Warnings: orEmpty(plan.Warnings),
+		Rewritten: orEmpty(plan.Rewritten), Hits: orEmpty(plan.Hits), Renamed: orEmpty(plan.Renamed), Literals: orEmpty(plan.Literals), Lockfiles: orEmpty(plan.Lockfiles), Warnings: orEmpty(plan.Warnings),
 		totals: map[string]int{}, inputs: map[string]string{},
 		PathsOnly: []string{}, pathsOnly: plan.PathsOnly, AllowedSecrets: orEmpty(plan.AllowedSecrets),
 	}
@@ -301,6 +306,9 @@ func formatInit(v initReport) string {
 	}
 	if n := v.Counts["renamed"]; n > maxListed {
 		p("  … and %d more renamed\n", n-maxListed)
+	}
+	for _, l := range v.Literals {
+		p("kept %q as it is  %d times\n", l.Text, l.Count)
 	}
 	if sg := v.Suggested; sg != nil {
 		p("made from %s; its answers suggest%s\n", sg.Template, suggestionText(*sg))

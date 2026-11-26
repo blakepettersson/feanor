@@ -3,6 +3,7 @@ package templatise
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -65,18 +66,18 @@ func TestRewriteRoundTrips(t *testing.T) {
 		"}}{{}}billing}}",                // closing braces need nothing
 		"\"quoted\" `back` \\ billing\n", // nothing else is special
 	} {
-		out := rewrite(text, sorted)
+		out := rewrite(text, sorted, nil)
 		got := renderString(t, out, given)
 		if got != text {
 			t.Errorf("rewrite(%q) = %q, which renders %q", text, out, got)
 		}
 	}
 	// Longest first: billing-api isn't billing plus "-api".
-	if out := rewrite("billing-api", sorted); out != "{{ .name }}" {
+	if out := rewrite("billing-api", sorted, nil); out != "{{ .name }}" {
 		t.Errorf("longest first: %q", out)
 	}
 	// Digits inside a hex run are left; on their own they're replaced.
-	if out := rewrite("@a8081f :8081", sorted); out != "@a8081f :{{ .port }}" {
+	if out := rewrite("@a8081f :8081", sorted, nil); out != "@a8081f :{{ .port }}" {
 		t.Errorf("hex run: %q", out)
 	}
 }
@@ -86,10 +87,10 @@ func TestRewriteRoundTrips(t *testing.T) {
 func TestCountAgreesWithRewrite(t *testing.T) {
 	reps := []Replacement{{Value: "{name}", Input: "name"}}
 	for text, want := range map[string]int{"{{name}": 0, "x{name}": 1, "{name}{name}": 2} {
-		if got := count([]byte(text), reps)["{name}"]; got != want {
+		if got := count([]byte(text), reps, nil).values["{name}"]; got != want {
 			t.Errorf("count(%q) = %d, want %d", text, got, want)
 		}
-		if got := strings.Count(rewrite(text, reps), "{{ .name }}"); got != want {
+		if got := strings.Count(rewrite(text, reps, nil), "{{ .name }}"); got != want {
 			t.Errorf("rewrite(%q) replaced %d, want %d", text, got, want)
 		}
 	}
@@ -515,5 +516,132 @@ func TestPlanInitInputs(t *testing.T) {
 	o.Replacements = append(slices.Clone(o.Replacements), Replacement{Value: "guestbook-team", Input: "owner", Type: templates.TypeString})
 	if _, err := PlanInit(src, o); err == nil || !strings.Contains(err.Error(), "declared twice") {
 		t.Errorf("an --input a --replace declares: %v", err)
+	}
+}
+
+// A literal is copied as it is, values and all, in contents and paths, and
+// the leak check doesn't count the values inside it: kargo-simple's CRD
+// group keeps "akuity" while its GitHub org becomes an input.
+func TestPlanInitLiterals(t *testing.T) {
+	src := &Source{Files: map[string]File{
+		"kargo/stage.yaml":         {Content: []byte("apiVersion: kargo.akuity.io/v1alpha1\nrepoURL: https://github.com/akuity/kargo-simple\nimage: ghcr.io/akuity/guestbook\n")},
+		"kargo/kargo.akuity.io.md": {Content: []byte("# docs\n")},
+		"braces.txt":               {Content: []byte("x {{akuity}} y, akuity\n")},
+	}}
+	opts := InitOptions{Name: "kargo-simple",
+		Replacements: []Replacement{
+			{Value: "kargo-simple", Input: "name", Type: templates.TypeString},
+			{Value: "akuity", Input: "github_org", Type: templates.TypeString},
+		},
+		Literals: []string{"kargo.akuity.io", "{{akuity}}"},
+	}
+	plan, err := PlanInit(src, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{}
+	for _, f := range plan.Files {
+		files[f.Path] = string(f.Content)
+	}
+	if got, want := files["files/kargo/stage.yaml.tmpl"], "apiVersion: kargo.akuity.io/v1alpha1\nrepoURL: https://github.com/{{ .github_org }}/{{ .name }}\nimage: ghcr.io/{{ .github_org }}/guestbook\n"; got != want {
+		t.Errorf("stage.yaml:\n%s\nwant\n%s", got, want)
+	}
+	// A path keeps the literal too; a "{{" in a literal is still escaped.
+	if _, ok := files["files/kargo/kargo.akuity.io.md"]; !ok {
+		t.Errorf("the literal in a path was replaced: %v", slices.Collect(maps.Keys(files)))
+	}
+	if got, want := files["files/braces.txt.tmpl"], "x {{ \"{{\" }}akuity}} y, {{ .github_org }}\n"; got != want {
+		t.Errorf("braces.txt = %q, want %q", got, want)
+	}
+	if want := []LiteralUse{{Text: "kargo.akuity.io", Count: 2}, {Text: "{{akuity}}", Count: 1}}; !slices.Equal(plan.Literals, want) {
+		t.Errorf("literals = %+v, want %+v", plan.Literals, want)
+	}
+	if n := plan.Hits; len(n) != 3 {
+		t.Errorf("hits = %+v: akuity in stage.yaml (2) and braces.txt (1), kargo-simple once", n)
+	}
+	if rep, err := CheckPlan(plan, src, nil, nil); err != nil || !rep.OK() {
+		t.Errorf("checks: %+v, %v", rep, err)
+	}
+	if len(plan.Warnings) != 0 {
+		t.Errorf("warnings = %q", plan.Warnings)
+	}
+	// A literal kept nowhere, or holding no value, is a warning.
+	opts.Literals = []string{"absent.akuity.io", "guestbook"}
+	plan, err = PlanInit(src, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Warnings) != 2 || !strings.Contains(plan.Warnings[0], "kept nowhere") || !strings.Contains(plan.Warnings[1], "protects nothing") {
+		t.Errorf("warnings = %q", plan.Warnings)
+	}
+	// A literal in a directory counts once, not per file under it, and in a
+	// binary file, which the leak check also reads; one given twice is
+	// listed once; an --input's value inside a literal is no reason to
+	// warn, even in a literal whose "{{" rewrite escapes.
+	dirs := &Source{Files: map[string]File{
+		"kargo.akuity.io/a.txt": {Content: []byte("akuity\n")},
+		"kargo.akuity.io/b.txt": {Content: []byte("kargo-simple\n")},
+		"c.txt":                 {Content: []byte("see kargo.akuity.io, {{kargo.akuity}} and akuity\n")},
+		"d.bin":                 {Content: []byte("\x00kargo.akuity.io\n")},
+	}}
+	opts.Literals = []string{"kargo.akuity.io", "kargo.akuity.io", "{{kargo.akuity}}"}
+	opts.Inputs = []Replacement{{Value: "kargo.akuity", Input: "group", Type: templates.TypeString}}
+	plan, err = PlanInit(dirs, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []LiteralUse{{Text: "kargo.akuity.io", Count: 3}, {Text: "{{kargo.akuity}}", Count: 1}}; !slices.Equal(plan.Literals, want) {
+		t.Errorf("literals = %+v, want %+v", plan.Literals, want)
+	}
+	if len(plan.Warnings) != 0 {
+		t.Errorf("warnings = %q", plan.Warnings)
+	}
+	// A literal holding only an --input's value protects it, from that
+	// warning, so it isn't one that protects nothing.
+	opts.Literals = []string{"owner: payments-team"}
+	opts.Inputs = []Replacement{{Value: "payments-team", Input: "owner", Type: templates.TypeString}}
+	plan, err = PlanInit(&Source{Files: map[string]File{"e.txt": {Content: []byte("owner: payments-team\n")}}}, opts)
+	if err != nil || slices.ContainsFunc(plan.Warnings, func(w string) bool { return strings.Contains(w, "--literal") || strings.Contains(w, "--input") }) {
+		t.Errorf("an --input's value in a literal: %q, %v", plan.Warnings, err)
+	}
+	// Only the literal is blanked: the same value after it, in a file
+	// rewritten for akuity, is still left in the template.
+	plan, err = PlanInit(&Source{Files: map[string]File{"f.txt": {Content: []byte("owner: payments-team, then payments-team at akuity\n")}}}, opts)
+	if err != nil || !slices.ContainsFunc(plan.Warnings, func(w string) bool {
+		return strings.Contains(w, "--input owner=payments-team") && strings.Contains(w, "first f.txt")
+	}) {
+		t.Errorf("an --input's value beside a literal: %q, %v", plan.Warnings, err)
+	}
+	opts.Inputs = nil
+	for _, bad := range []string{"", "a\nb", strings.Repeat("x", maxLiteral+1)} {
+		opts.Literals = []string{bad}
+		if _, err := PlanInit(src, opts); err == nil || !strings.Contains(err.Error(), "--literal") {
+			t.Errorf("literal %.20q: %v", bad, err)
+		}
+	}
+}
+
+// count agrees with rewrite on literals: what count says is kept, rewrite
+// leaves alone, and the longest literal at a spot wins.
+func TestCountAgreesWithRewriteLiterals(t *testing.T) {
+	reps := []Replacement{{Value: "akuity", Input: "org"}}
+	lits := sortLiterals([]string{"akuity.io", "kargo.akuity.io"})
+	for text, want := range map[string]struct{ values, kept int }{
+		"kargo.akuity.io akuity": {1, 1},
+		"akuity.io, akuity.io":   {0, 2},
+		"xakuity.io":             {0, 1},
+		"akuity":                 {1, 0},
+	} {
+		c := count([]byte(text), reps, lits)
+		kept := 0
+		for _, n := range c.literals {
+			kept += n
+		}
+		if c.values["akuity"] != want.values || kept != want.kept {
+			t.Errorf("count(%q) = %v, want %d values, %d kept", text, c, want.values, want.kept)
+		}
+		if got := strings.Count(rewrite(text, reps, lits), "{{ .org }}"); got != want.values {
+			t.Errorf("rewrite(%q) replaced %d, want %d", text, got, want.values)
+		}
 	}
 }

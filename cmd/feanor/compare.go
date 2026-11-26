@@ -29,6 +29,7 @@ type compareArgs struct {
 	samples  []string
 	keeps    []string
 	excludes []string
+	literals []string
 	json     bool
 }
 
@@ -48,6 +49,10 @@ func runCompare(cmd *cobra.Command, a compareArgs) error {
 	if err := templatise.CheckExcludes(a.excludes); err != nil {
 		return err
 	}
+	if err := templatise.CheckLiterals(a.literals); err != nil {
+		return err
+	}
+	opts.Literals = a.literals
 	exclude := a.excludes
 	if b, err := os.ReadFile(templatise.SidecarPath(a.dir)); err == nil {
 		var sc templatise.Sidecar
@@ -55,6 +60,9 @@ func runCompare(cmd *cobra.Command, a compareArgs) error {
 			return fmt.Errorf("%s: %w", templatise.SidecarPath(a.dir), err)
 		}
 		if err := templatise.CheckExcludes(sc.Excludes); err != nil {
+			return fmt.Errorf("%s: %w", templatise.SidecarPath(a.dir), err)
+		}
+		if err := templatise.CheckLiterals(sc.Literals); err != nil {
 			return fmt.Errorf("%s: %w", templatise.SidecarPath(a.dir), err)
 		}
 		opts = withSidecar(opts, sc)
@@ -124,6 +132,7 @@ func withSidecar(opts templatise.Options, sc templatise.Sidecar) templatise.Opti
 	opts.Samples = samples
 	opts.Keeps = append(slices.Clone(sc.Keeps), opts.Keeps...)
 	opts.Fixed = sc.Fixed
+	opts.Literals = append(slices.Clone(sc.Literals), opts.Literals...)
 	return opts
 }
 

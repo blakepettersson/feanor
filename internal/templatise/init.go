@@ -3,6 +3,7 @@ package templatise
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -130,6 +131,9 @@ type InitOptions struct {
 	// Inputs declare inputs that replace nothing (--input): Value is what
 	// the checks render them with.
 	Inputs []Replacement
+	// Literals are texts copied as they are (--literal): a value inside one
+	// is neither replaced nor, in the leak check, a leak.
+	Literals []string
 	// AllowFiles are source paths let through despite likely secrets.
 	AllowFiles []string
 }
@@ -140,6 +144,41 @@ type OutFile struct {
 	Path       string
 	Content    []byte
 	Executable bool
+}
+
+// LiteralTexts are the plan's --literal texts, as Options.Literals wants.
+func (p InitPlan) LiteralTexts() []string {
+	var lits []string
+	for _, l := range p.Literals {
+		lits = append(lits, l.Text)
+	}
+	return lits
+}
+
+// LiteralUse is a --literal and the times init kept it.
+type LiteralUse struct {
+	Text  string `json:"text"`
+	Count int    `json:"count"`
+}
+
+// maxLiteral bounds a --literal: it names a spot in the source, such as a
+// CRD group or a URL, not a block of it.
+const maxLiteral = 1024
+
+// CheckLiterals refuses a --literal that is empty, too long, or spans
+// lines: literals are matched within a line, as leaks are.
+func CheckLiterals(lits []string) error {
+	for _, l := range lits {
+		switch {
+		case l == "":
+			return errors.New("--literal: the text is empty")
+		case len(l) > maxLiteral:
+			return fmt.Errorf("--literal %.40q…: at most %d bytes", l, maxLiteral)
+		case strings.ContainsAny(l, "\r\n"):
+			return fmt.Errorf("--literal %q: one line of text, as it is in a file or path", l)
+		}
+	}
+	return nil
 }
 
 // Rename is a source path a replacement changed: To is its path under
@@ -181,6 +220,10 @@ type InitPlan struct {
 	AllowedSecrets []Secret
 	// Given are the source's values by input, as --set would give them.
 	Given map[string]any
+	// Literals are the --literal texts, with the times each was kept as it
+	// is in SRC's paths and files (lockfiles' contents aside: they are never
+	// rewritten or leak-checked).
+	Literals []LiteralUse
 	// Fixed are the inputs declared with --input, which the leak check
 	// doesn't look for (Options.Fixed).
 	Fixed []string
@@ -225,6 +268,12 @@ func PlanInit(src *Source, opts InitOptions) (InitPlan, error) {
 		fixed = append(fixed, in.Input)
 	}
 	reps, given := rs.reps, rs.given
+	if err := CheckLiterals(opts.Literals); err != nil {
+		return InitPlan{}, err
+	}
+	lits := sortLiterals(opts.Literals)
+	kept := map[string]int{}        // literal to times kept, in paths and contents
+	keptInPath := map[string]bool{} // path prefixes ending in a kept literal
 	warnings := rs.warnings
 	inputOf := map[string]string{} // spelling to input
 	for _, r := range reps {
@@ -256,10 +305,14 @@ func PlanInit(src *Source, opts InitOptions) (InitPlan, error) {
 		}
 	}
 	left := map[string][]string{} // --input name to SRC paths
-	noteLeft := func(srcPath, outPath string, content []byte) {
+	// content is what the template holds; a value inside a --literal stays
+	// on purpose, so literals are blanked where rewrite kept them, before
+	// any "{{" in them is escaped.
+	noteLeft := func(srcPath string, content []byte) {
+		maskedPath, maskedContent := []byte(rewriteMasked(srcPath, reps, lits)), content
 		for _, in := range unvaried {
 			if slices.ContainsFunc(variants[in.Input], func(v string) bool {
-				return strings.Contains(outPath, v) || bytes.Contains(content, []byte(v))
+				return bytes.Contains(maskedPath, []byte(v)) || bytes.Contains(maskedContent, []byte(v))
 			}) {
 				left[in.Input] = append(left[in.Input], srcPath)
 			}
@@ -267,11 +320,20 @@ func PlanInit(src *Source, opts InitOptions) (InitPlan, error) {
 	}
 	for _, srcPath := range slices.Sorted(maps.Keys(src.Files)) {
 		f := src.Files[srcPath]
-		outPath := templatePath(srcPath, reps)
+		outPath := templatePath(srcPath, reps, lits)
 		// A value replaced only in paths was still used, so it is no reason
 		// to warn. Path matches stay out of total: a directory's name would
 		// count once per file under it, and Hits (the report) are content.
-		pathHits := count([]byte(srcPath), reps)
+		pathCounts := count([]byte(srcPath), reps, lits)
+		pathHits := pathCounts.values
+		// A literal in a directory's name counts once, not once per file
+		// under it: an occurrence is known by the path up to its end.
+		for _, sp := range pathCounts.literalSpans {
+			if at := srcPath[:sp.end]; !keptInPath[at] {
+				keptInPath[at] = true
+				kept[srcPath[sp.start:sp.end]]++
+			}
+		}
 		for v := range pathHits {
 			inPath[inputOf[v]], spellingInPath[v] = true, true
 		}
@@ -281,26 +343,35 @@ func PlanInit(src *Source, opts InitOptions) (InitPlan, error) {
 		}
 		switch {
 		case isLockfile(srcPath):
-			if hits := count(f.Content, reps); len(hits) > 0 {
+			if hits := count(f.Content, reps, lits).values; len(hits) > 0 {
 				p.Lockfiles = append(p.Lockfiles, srcPath)
 			}
 			p.Files = append(p.Files, OutFile{Path: verbatimPath(outPath), Content: f.Content, Executable: f.Executable})
 			continue
 		case binary(f.Content):
-			noteLeft(srcPath, outPath, f.Content)
+			// Copied as it is, so the leak check still finds values here,
+			// except inside a literal.
+			for l, n := range count(f.Content, nil, lits).literals {
+				kept[l] += n
+			}
+			noteLeft(srcPath, mask(f.Content, lits))
 			p.Files = append(p.Files, OutFile{Path: verbatimPath(outPath), Content: f.Content, Executable: f.Executable})
 			continue
 		}
-		hits := count(f.Content, reps)
+		contentCounts := count(f.Content, reps, lits)
+		hits := contentCounts.values
+		for l, n := range contentCounts.literals {
+			kept[l] += n
+		}
 		// A file is rendered only if its name ends in .tmpl, so one that
 		// already does must be rendered too, or the loader would strip it.
 		if len(hits) == 0 && !strings.HasSuffix(srcPath, templates.TemplateSuffix) {
-			noteLeft(srcPath, outPath, f.Content)
+			noteLeft(srcPath, mask(f.Content, lits))
 			p.Files = append(p.Files, OutFile{Path: outPath, Content: f.Content, Executable: f.Executable})
 			continue
 		}
-		rewritten := []byte(rewrite(string(f.Content), reps))
-		noteLeft(srcPath, outPath, rewritten)
+		rewritten := []byte(rewrite(string(f.Content), reps, lits))
+		noteLeft(srcPath, []byte(rewriteMasked(string(f.Content), reps, lits)))
 		p.Files = append(p.Files, OutFile{Path: outPath + templates.TemplateSuffix, Content: rewritten, Executable: f.Executable})
 		p.Rewritten = append(p.Rewritten, srcPath)
 		for _, r := range reps {
@@ -327,6 +398,25 @@ func PlanInit(src *Source, opts InitOptions) (InitPlan, error) {
 	for _, in := range unvaried {
 		if where := left[in.Input]; len(where) > 0 {
 			p.Warnings = append(p.Warnings, fmt.Sprintf("--input %s=%s: %q, in some spelling, is left in %d SRC file(s) (first %s); if those are uses of %s, make it --replace %s=%s", in.Input, in.Value, in.Value, len(where), where[0], in.Input, in.Value, in.Input))
+		}
+	}
+	// An --input's value inside a literal is protected too, from the
+	// warning that it is left in the template.
+	holdsInput := func(l string) bool {
+		return slices.ContainsFunc(unvaried, func(in Replacement) bool {
+			return slices.ContainsFunc(variants[in.Input], func(v string) bool { return strings.Contains(l, v) })
+		})
+	}
+	for _, l := range opts.Literals {
+		if slices.ContainsFunc(p.Literals, func(u LiteralUse) bool { return u.Text == l }) {
+			continue // given twice
+		}
+		p.Literals = append(p.Literals, LiteralUse{Text: l, Count: kept[l]})
+		switch {
+		case kept[l] == 0:
+			p.Warnings = append(p.Warnings, fmt.Sprintf("--literal %q is kept nowhere: it isn't in SRC's paths or files (lockfiles' contents aside), or a longer literal or a value starting before it covers it", l))
+		case len(count([]byte(l), reps, nil).values) == 0 && !holdsInput(l):
+			p.Warnings = append(p.Warnings, fmt.Sprintf("--literal %q holds no value init replaces, so it protects nothing", l))
 		}
 	}
 	for _, sp := range opts.Spellings {
@@ -518,17 +608,40 @@ const (
 // every "{{" already there, plus any "{" right before an action, escaped.
 // Values match as literal bytes, longest first; a value with a digit doesn't
 // match inside a longer run of hex digits (a SHA pin or digest), as in the
-// leak check.
-func rewrite(text string, reps []Replacement) string {
+// leak check. Text matching a literal (--literal, longest first) is copied
+// as it is, values in it and all, though a "{{" in it is still escaped.
+func rewrite(text string, reps []Replacement, lits []string) string {
+	return rewriteWith(text, reps, lits, false)
+}
+
+// rewriteMasked is rewrite with every byte of a kept literal written as a
+// NUL, as mask blanks them, so a value inside one isn't found in the
+// result even when the literal holds a "{{" rewrite would escape.
+func rewriteMasked(text string, reps []Replacement, lits []string) string {
+	return rewriteWith(text, reps, lits, true)
+}
+
+func rewriteWith(text string, reps []Replacement, lits []string, blank bool) string {
 	var b []byte
 	rawBrace := false // the last byte written is a "{" from text
+	protected := 0    // text before this index is in a literal
 	for i := 0; i < len(text); {
+		if i >= protected {
+			if n := literalAt(text, i, lits); n > 0 {
+				protected = i + n
+			}
+		}
 		if strings.HasPrefix(text[i:], "{{") {
-			b, rawBrace = append(b, escapeOpen...), false
+			if blank && i < protected {
+				b = append(b, 0, 0)
+			} else {
+				b = append(b, escapeOpen...)
+			}
+			rawBrace = false
 			i += 2
 			continue
 		}
-		if r, ok := matchAt(text, i, reps); ok {
+		if r, ok := matchAt(text, i, reps); ok && i >= protected {
 			if rawBrace {
 				b = append(b[:len(b)-1], escapeBrace...)
 			}
@@ -536,7 +649,11 @@ func rewrite(text string, reps []Replacement) string {
 			i += len(r.Value)
 			continue
 		}
-		b, rawBrace = append(b, text[i]), text[i] == '{'
+		c := text[i]
+		if blank && i < protected {
+			c = 0
+		}
+		b, rawBrace = append(b, c), text[i] == '{'
 		i++
 	}
 	return string(b)
@@ -552,31 +669,69 @@ func matchAt(text string, i int, reps []Replacement) (Replacement, bool) {
 	return Replacement{}, false
 }
 
-// count is how many times each value would be replaced in b. It scans as
-// rewrite does, so a "{{" already in the text is skipped, not matched.
-func count(b []byte, reps []Replacement) map[string]int {
-	hits := map[string]int{}
+// literalAt is the length of the longest literal starting at text[i], or
+// 0. lits is sorted longest first (sortLiterals).
+func literalAt(text string, i int, lits []string) int {
+	for _, l := range lits {
+		if strings.HasPrefix(text[i:], l) {
+			return len(l)
+		}
+	}
+	return 0
+}
+
+// sortLiterals orders literals longest first, so the longest one matching
+// at a position wins, as with values.
+func sortLiterals(lits []string) []string {
+	lits = slices.Clone(lits)
+	slices.SortStableFunc(lits, func(a, b string) int { return len(b) - len(a) })
+	return lits
+}
+
+// counts are what rewrite would do to a text: how many times each value is
+// replaced, and how many times each literal is kept.
+type counts struct {
+	values, literals map[string]int
+	// literalSpans are where each kept literal is in the text.
+	literalSpans []span
+}
+
+// span is text[start:end].
+type span struct{ start, end int }
+
+// count is what rewrite would do to b. It scans as rewrite does, so a "{{"
+// already in the text is skipped, not matched, and a literal is kept whole.
+func count(b []byte, reps []Replacement, lits []string) counts {
+	c := counts{values: map[string]int{}, literals: map[string]int{}}
 	text := string(b)
+	protected := 0
 	for i := 0; i < len(text); {
+		if i >= protected {
+			if n := literalAt(text, i, lits); n > 0 {
+				c.literals[text[i:i+n]]++
+				protected = i + n
+				c.literalSpans = append(c.literalSpans, span{i, protected})
+			}
+		}
 		if strings.HasPrefix(text[i:], "{{") {
 			i += 2
 			continue
 		}
-		if r, ok := matchAt(text, i, reps); ok {
-			hits[r.Value]++
+		if r, ok := matchAt(text, i, reps); ok && i >= protected {
+			c.values[r.Value]++
 			i += len(r.Value)
 			continue
 		}
 		i++
 	}
-	return hits
+	return c
 }
 
 // templatePath is a source path as a template path under files/: values
 // become actions and "{{" is escaped, since the renderer renders any path
 // that contains "{{", .tmpl or not.
-func templatePath(p string, reps []Replacement) string {
-	return templates.FilesDir + "/" + rewrite(p, reps)
+func templatePath(p string, reps []Replacement, lits []string) string {
+	return templates.FilesDir + "/" + rewrite(p, reps, lits)
 }
 
 // manifestFor writes feanor.yaml for the inputs, with warnings for what it
@@ -649,7 +804,7 @@ func CheckPlan(p InitPlan, src *Source, samples map[string]string, keeps []Keep)
 	if err != nil {
 		return Report{}, fmt.Errorf("the template doesn't load: %w", err)
 	}
-	pr, err := Prepare(t, Options{Given: p.Given, Samples: samples, Keeps: keeps, Fixed: p.Fixed})
+	pr, err := Prepare(t, Options{Given: p.Given, Samples: samples, Keeps: keeps, Fixed: p.Fixed, Literals: p.LiteralTexts()})
 	if err != nil {
 		return Report{}, err
 	}
@@ -670,6 +825,9 @@ type Sidecar struct {
 	// Fixed are the inputs declared with --input, which compare's leak
 	// check doesn't look for either.
 	Fixed []string `json:"fixed,omitempty"`
+	// Literals are the --literal texts, which compare's leak check doesn't
+	// count as leaks either.
+	Literals []string `json:"literals,omitempty"`
 }
 
 // SidecarPath is where the sidecar of the template directory dir goes. The
