@@ -29,6 +29,9 @@ func nameTaken(name string, existing []catalog.Project) error {
 		return fmt.Errorf("%w: %s (a draft on a caller's machine, holding the name until %s unless claimed with link_repo)",
 			ErrNameTaken, name, e.DraftExpiresAt.UTC().Format(time.RFC3339))
 	}
+	if e := existing[0]; e.State == catalog.StateGone {
+		return fmt.Errorf("%w: %s (%s, which discovery no longer finds; its catalog record keeps the name)", ErrNameTaken, name, e.RepoURL)
+	}
 	return fmt.Errorf("%w: %s (%s)", ErrNameTaken, name, existing[0].RepoURL)
 }
 

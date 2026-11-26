@@ -43,6 +43,16 @@ Without `DATABASE_URL` the catalog is in memory and is lost on restart.
 
 With it, Feanor applies any pending schema migrations on start ([goose](https://github.com/pressly/goose), embedded in the binary). Several replicas can start at once: a Postgres advisory lock lets one migrate while the others wait.
 
+### Discover existing repositories
+
+```sh
+export FEANOR_DISCOVERY_TOKEN=...   # read-only: fine-grained, owned by the org, Metadata read on all repositories
+feanor serve --discover github,org=acme,org=acme-labs   # scans now, then every 30m (--discover-interval)
+feanor discover github,org=acme                         # or one scan into DATABASE_URL's catalog, then exit
+```
+
+Discovery lists every repository in the orgs and records what GitHub says about each (name, URL, description, language, topics, archived) as claims, beside what Feanor itself recorded, so `list_projects` and `get_context_for` know the repositories that already exist. A repository Feanor created is matched to its project, a rename keeps the project, and one missing from two complete scans in a row is marked gone and hidden, never deleted. Forks are left out unless `forks=true`; private repositories are included unless `private=false`, and every caller sees what the token sees, so keep the endpoint internal. With Postgres one replica scans at a time; in memory, the first scan after each start rebuilds the catalog.
+
 ## Tools
 
 | Tool | Purpose |
@@ -82,6 +92,7 @@ feanor templates render templates/go-service --set name=demo --set owner=platfor
 
 ```sh
 feanor serve [flags]                     # run the MCP server
+feanor discover CONNECTOR...             # scan git hosts once into the Postgres catalog (DATABASE_URL), e.g. github,org=acme
 feanor templates validate [DIR...]       # check templates (see docs/templates.md)
 feanor templates render DIR --set k=v    # render one with inputs
 feanor templates render DIR --set k=v --compare SRC  # check it reproduces SRC, the project it came from
@@ -115,8 +126,10 @@ feanor version
 | `--local-root` | | a further directory callers may ask a `local` provider to create projects under (repeatable; needs a `local` provider); nothing outside these and `--out` is written |
 | `--github-org` | | org for `github`; empty uses the token's user |
 | `--github-api` | `https://api.github.com` | set for GitHub Enterprise; must be `https` (`http` only for localhost) |
+| `--discover` | | git host to discover existing repositories in (repeatable): `[name=]github,org=ORG[,org=...]`, with settings `api` (GitHub Enterprise's REST URL, `https`), `token-env` (default `FEANOR_DISCOVERY_TOKEN`), `forks` (default `false`) and `private` (default `true`) |
+| `--discover-interval` | `30m` | how often `--discover` scans (at least `1m`), or `once` for one scan at startup; a scan that outlasts it stops, and the next one starts with the orgs scanned least recently |
 
-Environment: `DATABASE_URL` (Postgres catalog; unset keeps it in memory), `GITHUB_TOKEN` (for `--provider github`) and `DOCKER_CONFIG` (where registry credentials for `--packages` and `--template-ref` are read; default `~/.docker`).
+Environment: `DATABASE_URL` (Postgres catalog; unset keeps it in memory), `GITHUB_TOKEN` (for `--provider github`), `FEANOR_DISCOVERY_TOKEN` (read-only, for `--discover` and `feanor discover`) and `DOCKER_CONFIG` (where registry credentials for `--packages` and `--template-ref` are read; default `~/.docker`).
 
 ## Development
 

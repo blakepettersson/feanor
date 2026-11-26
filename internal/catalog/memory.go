@@ -17,6 +17,10 @@ type MemoryStore struct {
 	projects map[string]Project
 	claims   map[string][]Claim // by project ID
 	audit    []AuditEvent
+	scans    []Scan                  // the latest complete scan of each namespace
+	attempts map[[2]string]time.Time // the latest scan of each (connector, namespace)
+	// scanning is held by whoever has the scan lease.
+	scanning sync.Mutex
 }
 
 func (s *MemoryStore) now() time.Time {
@@ -27,7 +31,7 @@ func (s *MemoryStore) now() time.Time {
 }
 
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{projects: map[string]Project{}, claims: map[string][]Claim{}}
+	return &MemoryStore{projects: map[string]Project{}, claims: map[string][]Claim{}, attempts: map[[2]string]time.Time{}}
 }
 
 func (s *MemoryStore) PutProject(_ context.Context, p Project) error {
@@ -40,14 +44,29 @@ func (s *MemoryStore) PutProject(_ context.Context, p Project) error {
 			delete(s.claims, id)
 		}
 	}
+	var extra []Claim
+	absorbedID := "" // removed only once p is written, so a failed put keeps it
+	for id, holder := range s.projects {
+		if id == p.ID || !strings.EqualFold(holder.Name, p.Name) {
+			continue
+		}
+		if absorbed, theirs, ok := Absorb(p, holder, s.claims[id]); ok {
+			p, extra, absorbedID = absorbed, theirs, id
+		}
+	}
 	claims, p, err := PutProjectClaims(s.claims[p.ID], p, now)
 	if err != nil {
 		return err
 	}
+	claims, p = AddClaims(p, claims, extra)
 	for id, existing := range s.projects {
-		if strings.EqualFold(existing.Name, p.Name) && id != p.ID {
+		if strings.EqualFold(existing.Name, p.Name) && id != p.ID && id != absorbedID {
 			return ErrConflict
 		}
+	}
+	if absorbedID != "" {
+		delete(s.projects, absorbedID)
+		delete(s.claims, absorbedID)
 	}
 	s.projects[p.ID], s.claims[p.ID] = p, claims
 	return nil

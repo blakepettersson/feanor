@@ -128,6 +128,15 @@ func TestPreviewThenCreate(t *testing.T) {
 	if _, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "billing", "owner": "x"}, PreviewOptions{}); !errors.Is(err, ErrNameTaken) {
 		t.Errorf("want ErrNameTaken, got %v", err)
 	}
+	// So is the name of a project discovery marked gone: it keeps its
+	// name in the catalog, so registering a new one would fail after the
+	// repository was made.
+	if err := store.PutProject(ctx, catalog.Project{ID: "prj_gone", Name: "ledger", Owner: "x", RepoURL: "https://github.com/acme/ledger", State: catalog.StateGone}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "x"}, PreviewOptions{}); !errors.Is(err, ErrNameTaken) || !strings.Contains(err.Error(), "no longer finds") {
+		t.Errorf("a gone project's name: %v", err)
+	}
 }
 
 func TestCreateRefusesChangedTemplate(t *testing.T) {

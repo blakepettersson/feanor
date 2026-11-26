@@ -199,7 +199,8 @@ func (s *Service) template(ctx context.Context, ref string) (*templates.Template
 }
 
 func (s *Service) checkName(ctx context.Context, name string) error {
-	existing, err := s.Catalog.ListProjects(ctx, catalog.Filter{Name: name, Limit: 1})
+	// Gone projects too: one still holds its name in the catalog.
+	existing, err := s.Catalog.ListProjects(ctx, catalog.Filter{Name: name, IncludeGone: true, Limit: 1})
 	if err != nil {
 		return err
 	}

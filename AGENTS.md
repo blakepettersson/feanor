@@ -21,6 +21,7 @@ internal/templatise/       templates made from, and checked against, an existing
 internal/scaffold/         the use case: ListTemplates, Preview, Create
 internal/catalog/          Project, Store interface, MemoryStore, audit events; claims (what each source says, with observed time and confidence) and the resolver that turns them into projects
 internal/catalog/postgres/ Postgres Store (pgx); goose migrations in migrations/, embedded and applied on start
+internal/discovery/        repositories that already exist: connectors (GitHub GraphQL, stdlib only) list a host's repositories as observations, and the scanner records them on a schedule under the store's scan lease
 internal/delivery/         the client provider: single-use download links (Store, MemoryStore; Postgres in catalog/postgres), the download handler, and the one-liner callers run
 internal/bundle/           reproducible tar.gz of a rendered project, validated for unpacking on a caller's machine (client provider)
 internal/gitprovider/      Provider interface; Local (writes to ./out) and GitHub (REST, stdlib only)
@@ -33,7 +34,7 @@ e2e/                       separate Go module: Docker-backed tests (testcontaine
 tools/                     separate Go module for dev tools run with `go tool -modfile=tools/go.mod` (goreleaser), so their dependencies stay out of feanor's go.mod
 ```
 
-Dependency direction: `mcpserver` → `scaffold` → `templates`, `catalog`, `gitprovider`, `principal`; `templatise` → `templates`, `bundle`; `delivery` → `gitprovider`, `bundle` (wired in by `cmd/feanor`, so `scaffold` never imports it), and `catalog/postgres` → `delivery` for its Store. Core packages must not import the MCP SDK.
+Dependency direction: `mcpserver` → `scaffold` → `templates`, `catalog`, `gitprovider`, `principal`; `templatise` → `templates`, `bundle`; `delivery` → `gitprovider`, `bundle` (wired in by `cmd/feanor`, so `scaffold` never imports it), and `catalog/postgres` → `delivery` for its Store; `discovery` → `catalog` (wired in by `cmd/feanor`). Core packages must not import the MCP SDK.
 
 ## Commands
 
@@ -165,7 +166,7 @@ When a task produced a diff, ask the user once, briefly, whether to run a code r
 
 1. **OCI template source** (design doc: "Template packages in the server"): done. `oci.Source` refreshes in the background, resolves tags to digests, verifies keyless Sigstore bundles with `--trust-policy` (`--allow-unsigned` stays a permanent mode), and records the package in the create audit event. Packages come from a packages file (`--packages`, followed as it changes) or `--template-ref`. Possibly later: reporting each package's state through MCP (`list_templates`); key-based signatures; the overlay `base` field; a signed CI run proving keyless verification end to end.
 2. **GitHub polish**: branch protection, team permissions from the `owner` input, a GitHub App token source.
-3. **Discovery**: a GitHub/GitLab connector that imports existing repos (read `.feanor/answers.json` when present), the claims model (source, observed_at, confidence), `search`, richer `get_context_for`.
+3. **Discovery**: claims and their resolution, and the GitHub connector's list pass (`--discover`, `feanor discover`; archived, gone, the scan lease): done. Next: reading `.feanor/answers.json` and `CODEOWNERS` for repositories whose head moved, and claiming drafts whose pushed repository matches; then `search`, `get_context_for` with paths and owners, and the new `list_projects` fields; then team owners and `catalog-info.yaml`. GitLab after.
 4. **Drift and upgrades**: `propose_upgrade` (re-render old and new versions with stored inputs, open the diff as a PR). Re-rendering the old version needs its exact package: store the package repository and manifest digest per project (a catalog column and/or `.feanor/answers.json`, keeping previews deterministic) so the build can be fetched again.
 5. **MCP Apps** UI resources (template picker form, project list) and the tasks extension for long creates.
 6. **Auth**: an OAuth-backed `principal.Resolver`; create repos with the caller's identity.

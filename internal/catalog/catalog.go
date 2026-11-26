@@ -22,6 +22,15 @@ import (
 // DraftExpiresAt unless claimed, freeing its name.
 const StateClient = "client"
 
+// StateArchived is a repository archived in its git host: read-only, kept in
+// the catalog.
+const StateArchived = "archived"
+
+// StateGone is a discovered repository missing from two complete scans in a
+// row: deleted, moved out of reach, or no longer in scope. It is never
+// deleted from the catalog, so its history stays; lists hide it unless asked.
+const StateGone = "gone"
+
 // Where a project record came from.
 const (
 	SourceFeanor     = "feanor"     // created through Feanor
@@ -46,8 +55,18 @@ type Project struct {
 	Source          string         `json:"source"`
 	CreatedBy       string         `json:"created_by"`
 	CreatedAt       time.Time      `json:"created_at"`
-	// State is StateClient for a draft, empty for a project with a repository.
+	// State is empty for a project with a live repository, or one of
+	// StateClient (a draft), StateArchived or StateGone.
 	State string `json:"state,omitempty"`
+	// Namespace is the org or group a discovered repository is in; empty
+	// for projects Feanor created and discovery hasn't seen.
+	Namespace string `json:"namespace,omitempty"`
+	// ExternalID is the repository's own ID in its git host
+	// ("github.com:R_kgDO..."), which survives renames and transfers.
+	ExternalID  string   `json:"external_id,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Language    string   `json:"language,omitempty"`
+	Topics      []string `json:"topics,omitempty"`
 	// DraftExpiresAt is when an unclaimed draft is dropped; nil otherwise.
 	DraftExpiresAt *time.Time `json:"draft_expires_at,omitempty"`
 }
@@ -65,7 +84,9 @@ type Filter struct {
 	Owner           string
 	TemplateName    string
 	TemplateVersion string
-	Limit           int
+	// IncludeGone also lists StateGone projects, which are hidden otherwise.
+	IncludeGone bool
+	Limit       int
 }
 
 const (
@@ -90,7 +111,8 @@ func (f Filter) Matches(p Project) bool {
 		(f.NameContains == "" || strings.Contains(strings.ToLower(p.Name), strings.ToLower(f.NameContains))) &&
 		(f.Owner == "" || p.Owner == f.Owner) &&
 		(f.TemplateName == "" || p.TemplateName == f.TemplateName) &&
-		(f.TemplateVersion == "" || p.TemplateVersion == f.TemplateVersion)
+		(f.TemplateVersion == "" || p.TemplateVersion == f.TemplateVersion) &&
+		(f.IncludeGone || p.State != StateGone)
 }
 
 // AuditEvent records who did what. Principal is unverified in the MVP.

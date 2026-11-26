@@ -9,12 +9,15 @@
 //	feanor serve --template-ref ghcr.io/acme/templates/go-service:1.0 --allow-unsigned           # ... or unverified
 //	feanor serve --packages packages.yaml --trust-policy trust.yaml   # templates listed in a packages file, followed as it changes
 //	feanor templates push templates/go-service ghcr.io/acme/templates/go-service --packages packages.yaml  # publish one, and list it
+//	feanor serve --discover github,org=acme --discover-interval 30m  # also list the repositories acme already has
+//	feanor discover github,org=acme,org=acme-labs   # one scan into DATABASE_URL's catalog, then exit
 //	feanor version
 //
 // Environment:
 //
 //	DATABASE_URL   Postgres connection string. Unset: in-memory catalog (lost on restart).
 //	GITHUB_TOKEN   Token for --provider github.
+//	FEANOR_DISCOVERY_TOKEN  Read-only token for --discover and feanor discover (a connector's token-env can name another).
 //	DOCKER_CONFIG  Directory of the Docker config holding registry credentials for --packages, --template-ref
 //	               and templates push (default ~/.docker).
 package main
@@ -96,7 +99,7 @@ func newRootCmd() *cobra.Command {
 		}
 		return err
 	})
-	root.AddCommand(newServeCmd(), newTemplatesCmd(), newVersionCmd())
+	root.AddCommand(newServeCmd(), newDiscoverCmd(), newTemplatesCmd(), newVersionCmd())
 	return root
 }
 

@@ -39,18 +39,25 @@ func TestMigrationFiles(t *testing.T) {
 	}
 }
 
-// Migration 5 spells out the owner's blank characters instead of using \s,
+// Migrations 5 and 6 spell out the owner's blank characters instead of using \s,
 // whose non-ASCII members depend on the database's locale. The list must be
 // exactly the runes Go's unicode.IsSpace (and so strings.TrimSpace, which
 // catalog.FeanorClaims uses) treats as blank.
 func TestClaimsMigrationBlankIsGoSpace(t *testing.T) {
-	b, err := fs.ReadFile(migrations, "migrations/00005_claims.sql")
+	for _, name := range []string{"migrations/00005_claims.sql", "migrations/00006_discovery.sql"} {
+		t.Run(name, func(t *testing.T) { checkBlankIsGoSpace(t, name) })
+	}
+}
+
+func checkBlankIsGoSpace(t *testing.T, name string) {
+	t.Helper()
+	b, err := fs.ReadFile(migrations, name)
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := regexp.MustCompile(`owner ~ '\[\^([^\]]*)\]'`).FindStringSubmatch(string(b))
 	if m == nil {
-		t.Fatal("no owner ~ '[^...]' bracket in migration 5")
+		t.Fatalf("no owner ~ '[^...]' bracket in %s", name)
 	}
 	listed := map[rune]bool{}
 	var runes []rune

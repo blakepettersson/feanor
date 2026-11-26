@@ -98,9 +98,7 @@ func (o *serveOptions) providerSpecs() ([]providerSpec, error) {
 				errs = append(errs, fmt.Errorf("provider %s needs %s set to a token that can create repositories", p.name, p.tokenEnv))
 			}
 			// The token goes in every request, so never over plain HTTP to a remote host.
-			u, err := url.Parse(p.api)
-			secure := err == nil && (u.Scheme == "https" || (u.Scheme == "http" && isLoopback(u.Hostname())))
-			if !secure || u.Host == "" {
+			if !secureAPI(p.api) {
 				errs = append(errs, fmt.Errorf("provider %s: API URL %q (its api setting, or --github-api) must be https (http only for localhost)", p.name, p.api))
 			}
 		}
@@ -127,4 +125,11 @@ func (o *serveOptions) buildProviders(specs []providerSpec, deliveries delivery.
 		}
 	}
 	return out, specs[0].name
+}
+
+// secureAPI reports whether a token may be sent to api: https, or plain
+// http only to this machine.
+func secureAPI(api string) bool {
+	u, err := url.Parse(api)
+	return err == nil && u.Host != "" && (u.Scheme == "https" || u.Scheme == "http" && isLoopback(u.Hostname()))
 }
