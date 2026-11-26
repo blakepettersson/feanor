@@ -13,6 +13,7 @@ package templatise
 
 import (
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 
@@ -138,6 +139,35 @@ func skipReason(e entry) string {
 	return ""
 }
 
+// CheckExcludes refuses an --exclude pattern path.Match can't use, before
+// anything is read. Source paths are clean and relative, so a pattern that
+// isn't ("scripts/", "./scripts", "/scripts"), or names SRC itself or what is
+// above it (".", "../x"), would match nothing, silently; "**" would too,
+// since path.Match's "*" never crosses a "/".
+func CheckExcludes(patterns []string) error {
+	for _, pat := range patterns {
+		_, err := path.Match(pat, "")
+		outside := pat == "." || pat == ".." || strings.HasPrefix(pat, "../")
+		if err != nil || pat == "" || outside || path.Clean(pat) != pat || path.IsAbs(pat) || strings.Contains(pat, "**") {
+			return fmt.Errorf("--exclude %q: bad path pattern (a glob on SRC paths relative to SRC, no trailing / or **, such as docs/*.png or scripts)", pat)
+		}
+	}
+	return nil
+}
+
+// excludedBy is the pattern that excludes p, or "": one matching p itself
+// or a directory above it, so "docs" excludes everything under docs/.
+func excludedBy(patterns []string, p string) string {
+	for _, pat := range patterns {
+		for dir := p; dir != "."; dir = path.Dir(dir) {
+			if ok, _ := path.Match(pat, dir); ok {
+				return pat
+			}
+		}
+	}
+	return ""
+}
+
 // planned is what plan decided: the entries to read, and the ones skipped.
 type planned struct {
 	read    []entry
@@ -145,12 +175,17 @@ type planned struct {
 }
 
 // plan decides which entries to read and which to skip, within the package
-// limits. The executable bit comes from git's index when there is one: that
-// is what a clone gets, whatever core.fileMode left on disk.
-func plan(entries []entry) (planned, error) {
+// limits; excluded entries are skipped before anything else, so they count
+// towards no limit. The executable bit comes from git's index when there is
+// one: that is what a clone gets, whatever core.fileMode left on disk.
+func plan(entries []entry, exclude []string) (planned, error) {
 	var p planned
 	var total int64
 	for _, e := range entries {
+		if pat := excludedBy(exclude, e.path); pat != "" {
+			p.skipped = append(p.skipped, Skip{Path: e.path, Reason: fmt.Sprintf("excluded (--exclude %s)", pat)})
+			continue
+		}
 		if reason := skipReason(e); reason != "" {
 			p.skipped = append(p.skipped, Skip{Path: e.path, Reason: reason})
 			continue

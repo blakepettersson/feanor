@@ -139,7 +139,7 @@ Exits non-zero if any template fails, so it can run in CI.`,
 }
 
 func newTemplatesRenderCmd() *cobra.Command {
-	var sets, samples, keeps []string
+	var sets, samples, keeps, excludes []string
 	var outDir, compare string
 	var asJSON bool
 	cmd := &cobra.Command{
@@ -155,7 +155,8 @@ instead of listing files. The --set values are the ones in SRC.
                contents and executable bits (.feanor/answers.json aside).
                In a git repository SRC means its tracked files; otherwise,
                or when none are tracked, every file except .git, node_modules, dist, .venv,
-               __pycache__ and .DS_Store.
+               __pycache__ and .DS_Store. Either way, less any --exclude
+               GLOB, and those init recorded beside DIR.
   leak check   rendering with other values (--sample, or a made-up value
                per string and int input) must leave none of them behind,
                in any spelling: as given, snake_case, CamelCase, camelCase
@@ -168,8 +169,8 @@ It exits non-zero when either check fails.`,
   feanor templates render ./billing-service --set name=billing-api --set owner=payments --compare ~/src/billing-api`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if compare == "" && (len(samples) > 0 || len(keeps) > 0 || asJSON) {
-				return fmt.Errorf("--sample, --keep and --json need --compare")
+			if compare == "" && (len(samples) > 0 || len(keeps) > 0 || len(excludes) > 0 || asJSON) {
+				return fmt.Errorf("--sample, --keep, --exclude and --json need --compare")
 			}
 			if compare != "" && outDir != "" {
 				return fmt.Errorf("--compare checks the template and writes nothing; drop --out")
@@ -187,7 +188,7 @@ It exits non-zero when either check fails.`,
 				return err
 			}
 			if compare != "" {
-				return runCompare(cmd, compareArgs{t: t, dir: args[0], inputs: inputs, src: compare, samples: samples, keeps: keeps, json: asJSON})
+				return runCompare(cmd, compareArgs{t: t, dir: args[0], inputs: inputs, src: compare, samples: samples, keeps: keeps, excludes: excludes, json: asJSON})
 			}
 			r, err := templates.Render(t, inputs, templates.Funcs())
 			if err != nil {
@@ -241,6 +242,7 @@ It exits non-zero when either check fails.`,
 	cmd.Flags().StringVar(&compare, "compare", "", "check the template against SRC, the project it was made from, whose values --set gives")
 	cmd.Flags().StringArrayVar(&samples, "sample", nil, "with --compare, the value the leak check renders an input with, as key=value (repeatable)")
 	cmd.Flags().StringArrayVar(&keeps, "keep", nil, "with --compare, a value left in a file on purpose, as VALUE:PATH (a glob on SRC paths; repeatable)")
+	cmd.Flags().StringArrayVar(&excludes, "exclude", nil, "with --compare, a SRC path left out of the comparison, as a glob matching it or a directory above it (repeatable)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "with --compare, print the report as JSON")
 	return cmd
 }
@@ -281,14 +283,9 @@ Package is applied to a server with a trust policy.`,
 			if tagOnly && packageOut == "" {
 				return fmt.Errorf("--package-tag-only needs --package-out")
 			}
-			// Before pushing, so a typo doesn't leave a pushed package and
-			// no Package.
+			// Before pushing, so a bad path doesn't leave a pushed package
+			// and no Package.
 			if packageOut != "" {
-				if info, err := os.Stat(filepath.Dir(packageOut)); err != nil {
-					return fmt.Errorf("--package-out %s: %w", packageOut, err)
-				} else if !info.IsDir() {
-					return fmt.Errorf("--package-out %s: %s is not a directory", packageOut, filepath.Dir(packageOut))
-				}
 				if info, err := os.Stat(packageOut); err == nil && info.IsDir() {
 					return fmt.Errorf("--package-out %s is a directory; name the file to write, e.g. %s", packageOut, filepath.Join(packageOut, "PACKAGE.yaml"))
 				}
@@ -303,6 +300,12 @@ Package is applied to a server with a trust policy.`,
 			if packageOut != "" {
 				if err := checkPackageName(t.Manifest.Name); err != nil {
 					return err
+				}
+				// A missing directory is made, since GitOps repositories often
+				// start a new one per template; only once the template is
+				// known good, so a failed check leaves no empty directory.
+				if err := os.MkdirAll(filepath.Dir(packageOut), 0o755); err != nil { //nolint:gosec // G301: a directory in a GitOps repository, readable like the rest of it
+					return fmt.Errorf("--package-out %s: %w", packageOut, err)
 				}
 			}
 			open, err := oci.Remote()

@@ -21,9 +21,13 @@ import (
 // Select reads the files of the source tree at dir. In a git work tree that
 // is the tracked files under dir, so ignored files and build output stay out;
 // elsewhere, or when nothing under dir is tracked, every file, minus the
-// built-in excludes. Symlinks, submodules, tracked files missing from the work
-// tree and Feanor's own metadata are skipped, with the reason.
-func Select(ctx context.Context, dir string) (*Source, error) {
+// built-in excludes. Paths matching an exclude pattern (CheckExcludes),
+// symlinks, submodules, tracked files missing from the work tree and Feanor's
+// own metadata are skipped, with the reason.
+func Select(ctx context.Context, dir string, exclude []string) (*Source, error) {
+	if err := CheckExcludes(exclude); err != nil {
+		return nil, err
+	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, err
@@ -36,7 +40,7 @@ func Select(ctx context.Context, dir string) (*Source, error) {
 	}
 	src := &Source{Git: len(entries) > 0, Files: map[string]File{}}
 	if !src.Git {
-		if entries, err = walk(root); err != nil {
+		if entries, err = walk(root, exclude); err != nil {
 			return nil, err
 		}
 	}
@@ -44,13 +48,14 @@ func Select(ctx context.Context, dir string) (*Source, error) {
 		entries[i].stat = lstat(root, entries[i].path)
 	}
 
-	p, err := plan(entries)
+	p, err := plan(entries, exclude)
 	if err != nil {
 		return nil, fmt.Errorf("%s %w", dir, err)
 	}
 	src.Skipped = p.skipped
-	// Answers only feed suggestions; one too big to be Feanor's is ignored.
-	if slices.ContainsFunc(entries, func(e entry) bool {
+	// Answers only feed suggestions; one too big to be Feanor's, or one the
+	// author excluded, is ignored.
+	if excludedBy(exclude, templates.AnswersPath) == "" && slices.ContainsFunc(entries, func(e entry) bool {
 		return e.path == templates.AnswersPath && e.stat.regular && e.stat.size <= maxAnswersBytes
 	}) {
 		if src.Answers, err = root.ReadFile(templates.AnswersPath); err != nil {
@@ -132,12 +137,18 @@ func tracked(ctx context.Context, dir string) ([]entry, error) {
 	return parseLsFiles(out)
 }
 
-func walk(root *os.Root) ([]entry, error) {
+// walk lists the files under root. An excluded directory is listed itself,
+// for plan to skip with its reason, but not entered: what is under it may be
+// large or unreadable, and none of it is wanted.
+func walk(root *os.Root, exclude []string) ([]entry, error) {
 	var entries []entry
 	err := fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
 		switch {
 		case err != nil:
 			return err
+		case p != "." && d.IsDir() && excludedBy(exclude, p) != "":
+			entries = append(entries, entry{path: p})
+			return fs.SkipDir
 		case p != "." && excludedName(d.Name()) && d.IsDir():
 			return fs.SkipDir
 		case p != "." && excludedName(d.Name()), d.IsDir():

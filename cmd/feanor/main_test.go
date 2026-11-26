@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -578,11 +577,32 @@ func TestTemplatesPushChecksBeforeContactingARegistry(t *testing.T) {
 			t.Errorf("%s: err = %v, want %q", tc.ref, err, tc.want)
 		}
 	}
-	// A --package-out into a directory that isn't there is refused first.
+	// A --package-out under a file can't be written, and is refused first.
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	_, err := run(t, "templates", "push", filepath.Join("..", "..", "templates", "go-service"), "127.0.0.1:9/acme/go-service",
-		"--package-out", filepath.Join(t.TempDir(), "missing", "go-service.yaml"))
-	if !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("--package-out into a missing directory: %v", err)
+		"--package-out", filepath.Join(file, "go-service.yaml"))
+	if err == nil || !strings.Contains(err.Error(), "--package-out") || strings.Contains(err.Error(), "127.0.0.1:9") {
+		t.Errorf("--package-out under a file: %v", err)
+	}
+	// A missing directory is made before the push (which then fails here,
+	// with no registry).
+	missing := filepath.Join(t.TempDir(), "deploy", "packages")
+	_, err = run(t, "templates", "push", filepath.Join("..", "..", "templates", "go-service"), "127.0.0.1:9/acme/go-service",
+		"--package-out", filepath.Join(missing, "go-service.yaml"))
+	if info, statErr := os.Stat(missing); statErr != nil || !info.IsDir() || err == nil || !strings.Contains(err.Error(), "127.0.0.1:9") {
+		t.Errorf("--package-out into a missing directory: %v (dir: %v)", err, statErr)
+	}
+	// A template that fails its checks makes no directory.
+	bad := filepath.Join(t.TempDir(), "made")
+	if _, err := run(t, "templates", "push", t.TempDir(), "127.0.0.1:9/acme/go-service",
+		"--package-out", filepath.Join(bad, "go-service.yaml")); err == nil {
+		t.Error("pushed an empty template")
+	}
+	if _, err := os.Stat(bad); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a failed push left %s: %v", bad, err)
 	}
 	// So is a --package-out that is itself a directory.
 	_, err = run(t, "templates", "push", filepath.Join("..", "..", "templates", "go-service"), "127.0.0.1:9/acme/go-service",
@@ -899,5 +919,77 @@ func TestFormatInitAllowedSecretsCapped(t *testing.T) {
 	out := formatInit(newInitReport("out", "out.init.json", plan, compareReport{}))
 	if !strings.Contains(out, "… and 3 more let through") || strings.Contains(out, fmt.Sprintf("f%d.ini", maxListed)) {
 		t.Errorf("report:\n%s", out)
+	}
+}
+
+// --exclude leaves files out of the template, and render --compare, from
+// the sidecar, leaves them out of the source too, so the round trip holds.
+func TestTemplatesInitExclude(t *testing.T) {
+	root := t.TempDir()
+	src, tpl := filepath.Join(root, "guestbook"), filepath.Join(root, "tpl")
+	for p, content := range map[string]string{
+		"README.md":                  "# guestbook\n",
+		"base/guestbook-deploy.yaml": "name: guestbook\n",
+		"personalize.sh":             "echo guestbook\n",
+		"docs/shot.png":              "\x89PNG",
+		"docs/guide.md":              "the guestbook guide\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(src, p)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(src, p), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := run(t, "templates", "init", src, tpl, "--name", "guestbook-tpl", "--replace", "guestbook=name",
+		"--exclude", "personalize.sh", "--exclude", "docs/*.png", "--json")
+	if err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	var rep struct {
+		Renamed []templatise.Rename `json:"renamed"`
+		Check   struct {
+			Skipped []templatise.Skip `json:"skipped"`
+		} `json:"check"`
+	}
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatal(err)
+	}
+	// The file whose contents were also rewritten is listed as renamed.
+	if want := []templatise.Rename{{From: "base/guestbook-deploy.yaml", To: "base/{{ .name }}-deploy.yaml"}}; !slices.Equal(rep.Renamed, want) {
+		t.Errorf("renamed = %v, want %v", rep.Renamed, want)
+	}
+	if len(rep.Check.Skipped) != 2 {
+		t.Errorf("skipped = %v, want the two excluded files", rep.Check.Skipped)
+	}
+	for _, p := range []string{"personalize.sh.tmpl", "personalize.sh", "docs/shot.png"} {
+		if _, err := os.Stat(filepath.Join(tpl, "files", p)); err == nil {
+			t.Errorf("%s is in the template", p)
+		}
+	}
+	// The files beside an excluded one, and under a directory a glob
+	// didn't name, are kept.
+	for _, p := range []string{"docs/guide.md.tmpl", "README.md.tmpl"} {
+		if _, err := os.Stat(filepath.Join(tpl, "files", p)); err != nil {
+			t.Errorf("%s is missing from the template: %v", p, err)
+		}
+	}
+	if out, err := run(t, "templates", "render", tpl, "--compare", src); err != nil || !strings.Contains(out, "round trip: ok") {
+		t.Errorf("render --compare from the sidecar: %v\n%s", err, out)
+	}
+	// Without the sidecar, the excluded files are missing from the
+	// template, unless --exclude says so again.
+	if err := os.Remove(templatise.SidecarPath(tpl)); err != nil {
+		t.Fatal(err)
+	}
+	set := []string{"--set", "name=guestbook"}
+	if out, _ := run(t, append([]string{"templates", "render", tpl, "--compare", src}, set...)...); !strings.Contains(out, "personalize.sh") || strings.Contains(out, "round trip: ok") {
+		t.Errorf("render --compare without the excludes didn't miss them:\n%s", out)
+	}
+	if out, err := run(t, append([]string{"templates", "render", tpl, "--compare", src, "--exclude", "personalize.sh", "--exclude", "docs/*.png"}, set...)...); err != nil {
+		t.Errorf("render --compare --exclude: %v\n%s", err, out)
+	}
+	if _, err := run(t, "templates", "init", src, filepath.Join(root, "bad"), "--name", "x", "--replace", "guestbook=name", "--exclude", "["); err == nil || !strings.Contains(err.Error(), "--exclude") {
+		t.Errorf("a bad pattern: %v", err)
 	}
 }

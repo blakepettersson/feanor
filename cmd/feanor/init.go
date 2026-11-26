@@ -18,7 +18,7 @@ import (
 
 func newTemplatesInitCmd() *cobra.Command {
 	var name, title, description string
-	var replaces, spellings, samples, keeps, allowFiles []string
+	var replaces, spellings, samples, keeps, allowFiles, excludes []string
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "init SRC OUT",
@@ -32,7 +32,8 @@ a replacement would break. feanor.yaml declares the inputs, with TODO
 descriptions to fill in.
 
 Which SRC files count is as for "render --compare": a git repository's
-tracked files, otherwise every file except the built-in excludes. Anything
+tracked files, otherwise every file except the built-in excludes, less any
+--exclude GLOB (matching a path or a directory above it). Anything
 in them is copied into every project made from the template, so init
 refuses likely secrets: gitleaks' rules on contents, and names such as .env,
 *.pem, id_rsa or terraform.tfstate. Remove them, or let a file through with
@@ -75,8 +76,12 @@ so "render OUT --compare SRC" repeats the checks without them.`,
 			if err := checkApart(abs, out); err != nil {
 				return err
 			}
-
-			source, err := templatise.Select(cmd.Context(), src)
+			// Patterns match slash-separated SRC paths, and the sidecar keeps
+			// them so, whatever the OS that wrote it.
+			for i, e := range excludes {
+				excludes[i] = filepath.ToSlash(e)
+			}
+			source, err := templatise.Select(cmd.Context(), src, excludes)
 			if err != nil {
 				return err
 			}
@@ -100,7 +105,7 @@ so "render OUT --compare SRC" repeats the checks without them.`,
 			// Resolved before the write: a rerun into the working directory
 			// replaces it, and on Linux the replaced directory has no path.
 			sidecar := templatise.SidecarPath(out)
-			if err := templatise.WritePlan(out, plan, sidecarFor(abs, plan, check)); err != nil {
+			if err := templatise.WritePlan(out, plan, sidecarFor(abs, plan, check, excludes)); err != nil {
 				return err
 			}
 
@@ -127,6 +132,7 @@ so "render OUT --compare SRC" repeats the checks without them.`,
 	f.StringArrayVar(&spellings, "spelling", nil, "another spelling of an input's value, as VALUE=INPUT:FORM, FORM one of plain, snake, camel, lower-camel, upper-snake, go-initialisms (repeatable)")
 	f.StringArrayVar(&samples, "sample", nil, "the value the leak check renders an input with, as key=value (repeatable)")
 	f.StringArrayVar(&keeps, "keep", nil, "a value left in a file on purpose, as VALUE:PATH (a glob on SRC paths; repeatable)")
+	f.StringArrayVar(&excludes, "exclude", nil, "a SRC path to leave out of the template, as a glob matching it or a directory above it, such as docs/*.png or scripts (repeatable; render --compare leaves it out too)")
 	f.StringArrayVar(&allowFiles, "allow-file", nil, "a SRC file to copy despite likely secrets in it, for one meant to be in every project or a false positive (repeatable)")
 	f.BoolVar(&asJSON, "json", false, "print the report as JSON")
 	_ = cmd.MarkFlagRequired("name")
@@ -203,8 +209,8 @@ func hasAncestor(p string, target os.FileInfo) bool {
 }
 
 // sidecarFor records what init was told, for reruns and render --compare.
-func sidecarFor(src string, plan templatise.InitPlan, opts templatise.Options) templatise.Sidecar {
-	sc := templatise.Sidecar{Source: src, Given: map[string]string{}, Samples: opts.Samples, Keeps: opts.Keeps}
+func sidecarFor(src string, plan templatise.InitPlan, opts templatise.Options, excludes []string) templatise.Sidecar {
+	sc := templatise.Sidecar{Source: src, Given: map[string]string{}, Samples: opts.Samples, Keeps: opts.Keeps, Excludes: excludes}
 	for k, v := range plan.Given {
 		sc.Given[k] = fmt.Sprint(v)
 	}
@@ -216,13 +222,14 @@ func sidecarFor(src string, plan templatise.InitPlan, opts templatise.Options) t
 
 // initReport is `templates init --json`'s output.
 type initReport struct {
-	Template  string           `json:"template"`
-	Sidecar   string           `json:"sidecar"`
-	Copied    int              `json:"copied"`
-	Rewritten []string         `json:"rewritten"`
-	Hits      []templatise.Hit `json:"replacements"`
-	PathsOnly []string         `json:"paths_only"` // values replaced in paths but no file's contents
-	Lockfiles []string         `json:"lockfiles"`
+	Template  string              `json:"template"`
+	Sidecar   string              `json:"sidecar"`
+	Copied    int                 `json:"copied"`
+	Rewritten []string            `json:"rewritten"`
+	Hits      []templatise.Hit    `json:"replacements"`
+	PathsOnly []string            `json:"paths_only"` // values replaced in paths but no file's contents
+	Renamed   []templatise.Rename `json:"renamed"`    // every path a replacement changed
+	Lockfiles []string            `json:"lockfiles"`
 	// Suggested are --replace flags from SRC's .feanor/answers.json for
 	// inputs no --replace declared; nil when Feanor didn't make SRC.
 	Suggested *templatise.Suggestions `json:"suggested,omitempty"`
@@ -240,7 +247,7 @@ func newInitReport(out, sidecar string, plan templatise.InitPlan, check compareR
 	v := initReport{
 		Template: out, Sidecar: sidecar, Check: check,
 		Copied:    len(plan.Files) - 1 - len(plan.Rewritten), // less feanor.yaml
-		Rewritten: orEmpty(plan.Rewritten), Hits: orEmpty(plan.Hits), Lockfiles: orEmpty(plan.Lockfiles), Warnings: orEmpty(plan.Warnings),
+		Rewritten: orEmpty(plan.Rewritten), Hits: orEmpty(plan.Hits), Renamed: orEmpty(plan.Renamed), Lockfiles: orEmpty(plan.Lockfiles), Warnings: orEmpty(plan.Warnings),
 		totals: map[string]int{}, inputs: map[string]string{},
 		PathsOnly: []string{}, pathsOnly: plan.PathsOnly, AllowedSecrets: orEmpty(plan.AllowedSecrets),
 	}
@@ -251,8 +258,8 @@ func newInitReport(out, sidecar string, plan templatise.InitPlan, check compareR
 		v.totals[h.Value] += h.Count
 		v.inputs[h.Value] = h.Form.Action(h.Input)
 	}
-	v.Counts = map[string]int{"rewritten": len(v.Rewritten), "replacements": len(v.Hits), "allowed_secrets": len(v.AllowedSecrets)}
-	v.Rewritten, v.Hits, v.AllowedSecrets = capped(v.Rewritten), capped(v.Hits), capped(v.AllowedSecrets)
+	v.Counts = map[string]int{"rewritten": len(v.Rewritten), "replacements": len(v.Hits), "renamed": len(v.Renamed), "allowed_secrets": len(v.AllowedSecrets)}
+	v.Rewritten, v.Hits, v.Renamed, v.AllowedSecrets = capped(v.Rewritten), capped(v.Hits), capped(v.Renamed), capped(v.AllowedSecrets)
 	return v
 }
 
@@ -272,6 +279,12 @@ func formatInit(v initReport) string {
 	}
 	for _, r := range v.pathsOnly {
 		p("  %q -> {{ .%s }}  in paths only\n", r.Value, r.Input)
+	}
+	for _, r := range v.Renamed {
+		p("renamed %s -> %s\n", r.From, r.To)
+	}
+	if n := v.Counts["renamed"]; n > maxListed {
+		p("  … and %d more renamed\n", n-maxListed)
 	}
 	if sg := v.Suggested; sg != nil {
 		p("made from %s; its answers suggest%s\n", sg.Template, suggestionText(*sg))
