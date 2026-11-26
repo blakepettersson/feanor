@@ -19,7 +19,7 @@ internal/templates/        manifest parsing (YAML), input validation, determinis
 internal/templates/oci/    OCI template packages: Source (background refresh, resolve, verify, pull, unpack with limits, cache by digest), Push, the packages file (parse, edit, follow)
 internal/templatise/       templates made from, and checked against, an existing project: source selection (git tracked files or a walk), init's rewrite plan, secret detection (gitleaks' rules, embedded as gitleaks.json), round trip, leak check
 internal/scaffold/         the use case: ListTemplates, Preview, Create
-internal/catalog/          Project, Store interface, MemoryStore, audit events
+internal/catalog/          Project, Store interface, MemoryStore, audit events; claims (what each source says, with observed time and confidence) and the resolver that turns them into projects
 internal/catalog/postgres/ Postgres Store (pgx); goose migrations in migrations/, embedded and applied on start
 internal/delivery/         the client provider: single-use download links (Store, MemoryStore; Postgres in catalog/postgres), the download handler, and the one-liner callers run
 internal/bundle/           reproducible tar.gz of a rendered project, validated for unpacking on a caller's machine (client provider)

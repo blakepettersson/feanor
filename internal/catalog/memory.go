@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"bytes"
 	"context"
 	"sort"
 	"strings"
@@ -14,6 +15,7 @@ type MemoryStore struct {
 	Now      func() time.Time
 	mu       sync.RWMutex
 	projects map[string]Project
+	claims   map[string][]Claim // by project ID
 	audit    []AuditEvent
 }
 
@@ -25,7 +27,7 @@ func (s *MemoryStore) now() time.Time {
 }
 
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{projects: map[string]Project{}}
+	return &MemoryStore{projects: map[string]Project{}, claims: map[string][]Claim{}}
 }
 
 func (s *MemoryStore) PutProject(_ context.Context, p Project) error {
@@ -35,13 +37,19 @@ func (s *MemoryStore) PutProject(_ context.Context, p Project) error {
 	for id, existing := range s.projects {
 		if existing.Expired(now) && id != p.ID {
 			delete(s.projects, id)
-			continue
+			delete(s.claims, id)
 		}
+	}
+	claims, p, err := PutProjectClaims(s.claims[p.ID], p, now)
+	if err != nil {
+		return err
+	}
+	for id, existing := range s.projects {
 		if strings.EqualFold(existing.Name, p.Name) && id != p.ID {
 			return ErrConflict
 		}
 	}
-	s.projects[p.ID] = p
+	s.projects[p.ID], s.claims[p.ID] = p, claims
 	return nil
 }
 
@@ -53,6 +61,21 @@ func (s *MemoryStore) GetProject(_ context.Context, id string) (Project, error) 
 		return Project{}, ErrNotFound
 	}
 	return p, nil
+}
+
+func (s *MemoryStore) Claims(_ context.Context, projectID string) ([]Claim, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if p, ok := s.projects[projectID]; !ok || p.Expired(s.now()) {
+		return []Claim{}, nil
+	}
+	// Values are byte slices: copy them too, so a caller can't edit the store.
+	out := make([]Claim, 0, len(s.claims[projectID]))
+	for _, c := range s.claims[projectID] {
+		c.Value = bytes.Clone(c.Value)
+		out = append(out, c)
+	}
+	return out, nil
 }
 
 func (s *MemoryStore) ListProjects(_ context.Context, f Filter) ([]Project, error) {

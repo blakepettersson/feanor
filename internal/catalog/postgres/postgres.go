@@ -88,33 +88,115 @@ const cols = `id, name, owner, repo_url, template_name, template_version, templa
 const visible = `(draft_expires_at IS NULL OR draft_expires_at > now())`
 
 func (s *Store) PutProject(ctx context.Context, p catalog.Project) error {
-	inputs, err := jsonObject(p.Inputs)
-	if err != nil {
-		return err
-	}
-	// Expired drafts go first, in the same transaction, so their names are
-	// free for this insert.
-	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		// Expired drafts go first, in the same transaction, so their names
+		// are free for this insert; their claims go with them.
 		if _, err := tx.Exec(ctx, `DELETE FROM projects WHERE draft_expires_at <= now() AND id <> $1`, p.ID); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `
-			INSERT INTO projects (`+cols+`)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-			ON CONFLICT (id) DO UPDATE SET
-				name = EXCLUDED.name, owner = EXCLUDED.owner, repo_url = EXCLUDED.repo_url,
-				template_name = EXCLUDED.template_name, template_version = EXCLUDED.template_version,
-				template_digest = EXCLUDED.template_digest, inputs = EXCLUDED.inputs, source = EXCLUDED.source,
-				state = EXCLUDED.state, draft_expires_at = EXCLUDED.draft_expires_at`,
-			p.ID, p.Name, p.Owner, p.RepoURL, p.TemplateName, p.TemplateVersion, p.TemplateDigest,
-			inputs, p.Source, p.CreatedBy, p.CreatedAt, p.State, p.DraftExpiresAt)
-		return err
+		// Lock an existing project, so two writes of it don't resolve from
+		// the same claims and the later one drop the earlier's.
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM projects WHERE id = $1 FOR UPDATE`, p.ID); err != nil {
+			return err
+		}
+		// Every claim, even an expired draft's: this write keeps the draft,
+		// so its claims' observed times and other sources carry over.
+		current, err := claims(ctx, tx, p.ID, true)
+		if err != nil {
+			return err
+		}
+		next, resolved, err := catalog.PutProjectClaims(current, p, time.Now())
+		if err != nil {
+			return err
+		}
+		if err := upsertProject(ctx, tx, resolved); err != nil {
+			return err
+		}
+		return replaceClaims(ctx, tx, p.ID, catalog.FromFeanor, next)
 	})
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" { // unique_violation (name)
 		return catalog.ErrConflict
 	}
 	return err
+}
+
+func upsertProject(ctx context.Context, tx pgx.Tx, p catalog.Project) error {
+	inputs, err := jsonObject(p.Inputs)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO projects (`+cols+`)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		ON CONFLICT (id) DO UPDATE SET
+			name = EXCLUDED.name, owner = EXCLUDED.owner, repo_url = EXCLUDED.repo_url,
+			template_name = EXCLUDED.template_name, template_version = EXCLUDED.template_version,
+			template_digest = EXCLUDED.template_digest, inputs = EXCLUDED.inputs, source = EXCLUDED.source,
+			state = EXCLUDED.state, draft_expires_at = EXCLUDED.draft_expires_at`,
+		p.ID, p.Name, p.Owner, p.RepoURL, p.TemplateName, p.TemplateVersion, p.TemplateDigest,
+		inputs, p.Source, p.CreatedBy, p.CreatedAt, p.State, p.DraftExpiresAt)
+	return err
+}
+
+// replaceClaims writes source's claims among all (a project's claims after
+// catalog.ReplaceClaims) in place of what it claimed before: one delete and
+// one insert, however many claims.
+func replaceClaims(ctx context.Context, tx pgx.Tx, projectID, source string, all []catalog.Claim) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM claims WHERE project_id = $1 AND source = $2`, projectID, source); err != nil {
+		return err
+	}
+	var attrs, values, confidences []string
+	var observed, confirmed []time.Time
+	for _, c := range all {
+		if c.Source != source {
+			continue
+		}
+		attrs, values, confidences = append(attrs, c.Attribute), append(values, string(c.Value)), append(confidences, c.Confidence)
+		observed, confirmed = append(observed, c.ObservedAt), append(confirmed, c.ConfirmedAt)
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO claims (project_id, attribute, source, value, confidence, observed_at, confirmed_at)
+		SELECT $1, a, $2, v::jsonb, c, o, f
+		FROM unnest($3::text[], $4::text[], $5::text[], $6::timestamptz[], $7::timestamptz[]) AS u(a, v, c, o, f)`,
+		projectID, source, attrs, values, confidences, observed, confirmed)
+	return err
+}
+
+// claims reads a project's claims, hidden with the project when it is an
+// expired draft unless withExpired (visible's column is the project's:
+// claims has none).
+func claims(ctx context.Context, tx pgx.Tx, projectID string, withExpired bool) ([]catalog.Claim, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT c.attribute, c.source, c.value, c.confidence, c.observed_at, c.confirmed_at
+		FROM claims c JOIN projects p ON p.id = c.project_id
+		WHERE c.project_id = $1 AND ($2 OR `+visible+`)
+`, projectID, withExpired)
+	if err != nil {
+		return nil, err
+	}
+	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (catalog.Claim, error) {
+		var c catalog.Claim
+		var value []byte
+		err := r.Scan(&c.Attribute, &c.Source, &value, &c.Confidence, &c.ObservedAt, &c.ConfirmedAt)
+		c.Value = value
+		return c, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	catalog.SortClaims(out)
+	return out, nil
+}
+
+func (s *Store) Claims(ctx context.Context, projectID string) ([]catalog.Claim, error) {
+	var out []catalog.Claim
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var err error
+		out, err = claims(ctx, tx, projectID, false)
+		return err
+	})
+	return out, err
 }
 
 func (s *Store) GetProject(ctx context.Context, id string) (catalog.Project, error) {

@@ -1,9 +1,10 @@
 // Package catalog stores the projects Feanor knows about and an append-only
 // audit log.
 //
-// MVP: a thin catalog filled by projects created through Feanor. The Discovery
-// phase adds projects found in the git provider and the claims model from the
-// design doc (every attribute value carries source, observed_at and confidence).
+// Every fact about a project is a claim with its source, observed time and
+// confidence (claims.go); a project's fields are resolved from its claims.
+// Today the only source writing claims is Feanor itself; discovery adds the
+// git providers' repositories.
 package catalog
 
 import (
@@ -106,10 +107,15 @@ type AuditEvent struct {
 // quick local runs) and postgres.Store. Expired drafts are invisible to
 // every read, and PutProject removes them, so their names are free again.
 type Store interface {
-	// PutProject inserts or updates by ID. A different project with the same
-	// name returns ErrConflict, unless it is an expired draft.
+	// PutProject inserts or updates by ID, recording p's fields as Feanor's
+	// claims (PutProjectClaims): the project stored is p resolved from all of
+	// its claims. A different project with the same name returns
+	// ErrConflict, unless it is an expired draft.
 	PutProject(ctx context.Context, p Project) error
 	GetProject(ctx context.Context, id string) (Project, error)
+	// Claims returns a project's current claims, by attribute then
+	// precedence; none for a project that doesn't exist.
+	Claims(ctx context.Context, projectID string) ([]Claim, error)
 	// ListProjects returns matches, newest first.
 	ListProjects(ctx context.Context, f Filter) ([]Project, error)
 	AppendAudit(ctx context.Context, e AuditEvent) error
