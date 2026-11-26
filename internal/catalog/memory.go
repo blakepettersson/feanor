@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"bytes"
 	"context"
 	"sort"
 	"strings"
@@ -68,7 +69,13 @@ func (s *MemoryStore) Claims(_ context.Context, projectID string) ([]Claim, erro
 	if p, ok := s.projects[projectID]; !ok || p.Expired(s.now()) {
 		return []Claim{}, nil
 	}
-	return append([]Claim{}, s.claims[projectID]...), nil
+	// Values are byte slices: copy them too, so a caller can't edit the store.
+	out := make([]Claim, 0, len(s.claims[projectID]))
+	for _, c := range s.claims[projectID] {
+		c.Value = bytes.Clone(c.Value)
+		out = append(out, c)
+	}
+	return out, nil
 }
 
 func (s *MemoryStore) ListProjects(_ context.Context, f Filter) ([]Project, error) {

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math/big"
 	"reflect"
 	"slices"
 	"strings"
@@ -147,7 +149,9 @@ func FeanorClaims(p Project) ([]Claim, error) {
 		errs = append(errs, err)
 	}
 	add(AttrName, p.Name)
-	if p.Owner != "" {
+	// A blank owner is no claim: templates without an owner pattern let one
+	// through, and registering the project must not fail on it.
+	if strings.TrimSpace(p.Owner) != "" {
 		add(AttrOwner, p.Owner)
 	}
 	// A draft has no repository yet.
@@ -197,7 +201,7 @@ func ReplaceClaims(current []Claim, source string, next []Claim, now time.Time) 
 	return out, nil
 }
 
-// sortClaims orders claims by attribute, then precedence, so stores and
+// SortClaims orders claims by attribute, then precedence, so stores and
 // tests see one order.
 func SortClaims(cs []Claim) {
 	slices.SortFunc(cs, func(a, b Claim) int {
@@ -222,16 +226,65 @@ func rank(c Claim) int {
 }
 
 // sameValue compares two JSON values by meaning: Postgres returns jsonb
-// with its own key order and spacing.
+// with its own key order, spacing and number spelling (1e+21 comes back as
+// 1000000000000000000000). Numbers compare exactly, as rationals, since
+// float64 would make distinct large integers (inputs) equal.
 func sameValue(a, b json.RawMessage) bool {
 	if bytes.Equal(a, b) {
 		return true
 	}
-	var x, y any
-	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
+	x, errA := decodeExact(a)
+	y, errB := decodeExact(b)
+	if errA != nil || errB != nil {
 		return false
 	}
 	return reflect.DeepEqual(x, y)
+}
+
+// decodeExact decodes one JSON value with each number as its exact
+// rational in lowest terms, so equal numbers spelled differently match.
+func decodeExact(b []byte) (any, error) {
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	var v any
+	if err := d.Decode(&v); err != nil {
+		return nil, err
+	}
+	if _, err := d.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("trailing data after JSON value")
+	}
+	return exactNumbers(v)
+}
+
+// exactNumber is its own type so the number 1 never equals the string "1".
+type exactNumber string
+
+func exactNumbers(v any) (any, error) {
+	switch v := v.(type) {
+	case json.Number:
+		r, ok := new(big.Rat).SetString(string(v))
+		if !ok {
+			return nil, fmt.Errorf("number %s", v)
+		}
+		return exactNumber(r.RatString()), nil
+	case map[string]any:
+		for k, e := range v {
+			n, err := exactNumbers(e)
+			if err != nil {
+				return nil, err
+			}
+			v[k] = n
+		}
+	case []any:
+		for i, e := range v {
+			n, err := exactNumbers(e)
+			if err != nil {
+				return nil, err
+			}
+			v[i] = n
+		}
+	}
+	return v, nil
 }
 
 // Conflict is a claim that disagrees with the one Resolve chose.
@@ -297,9 +350,40 @@ func PutProjectClaims(current []Claim, p Project, now time.Time) ([]Claim, Proje
 	if err != nil {
 		return nil, Project{}, err
 	}
+	mine = withoutEchoes(current, mine)
 	claims, err := ReplaceClaims(current, FromFeanor, mine, now)
 	if err != nil {
 		return nil, Project{}, err
 	}
 	return claims, Resolve(claims).Apply(p), nil
+}
+
+// withoutEchoes drops from mine the values another source gave p. Callers
+// put a project they read, which is resolved: a field carrying the chosen
+// claim of another source wasn't changed by the caller, so Feanor's own
+// earlier claim stays as it was (or stays absent), rather than becoming a
+// copy that hides the disagreement and outlives the other source's claim.
+// The limit: a caller that deliberately sets a field to the value another
+// source already gives it is read as not changing it; a person's choice
+// belongs in a user claim, which outranks them all.
+func withoutEchoes(current, mine []Claim) []Claim {
+	chosen := Resolve(current).Chosen
+	prev := map[string]Claim{}
+	for _, c := range current {
+		if c.Source == FromFeanor {
+			prev[c.Attribute] = c
+		}
+	}
+	out := make([]Claim, 0, len(mine))
+	for _, c := range mine {
+		if w, ok := chosen[c.Attribute]; ok && w.Source != FromFeanor && sameValue(w.Value, c.Value) {
+			old, ok := prev[c.Attribute]
+			if !ok {
+				continue
+			}
+			c.Value = old.Value
+		}
+		out = append(out, c)
+	}
+	return out
 }

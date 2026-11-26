@@ -62,6 +62,34 @@ func TestMemoryStoreClaims(t *testing.T) {
 	if got, err := s.Claims(ctx, "missing"); err != nil || got == nil || len(got) != 0 {
 		t.Errorf("missing project: %v, %v", got, err)
 	}
+
+	// A caller editing what Claims returned doesn't edit the store.
+	got, _ = s.Claims(ctx, "prj_1")
+	got[0].Value[1] = 'X'
+	if again, _ := s.Claims(ctx, "prj_1"); string(again[0].Value) != `"ledger"` {
+		t.Errorf("stored claim edited through Claims: %s", again[0].Value)
+	}
+
+	// Linking a draft that expired while it was checked keeps its claims:
+	// observed times carry over, and other sources still count.
+	gone := t2.Add(-time.Minute)
+	old := Project{ID: "prj_4", Name: "audit", Owner: "payments", DraftExpiresAt: &gone}
+	now = t1
+	if err := s.PutProject(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	s.claims["prj_4"] = append(s.claims["prj_4"], at(claim(t, FromGitHubCodeowners, AttrOwner, "audit-team"), t1, t1))
+	now = t2
+	old.RepoURL, old.DraftExpiresAt = "https://github.com/acme/audit", nil
+	if err := s.PutProject(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := s.GetProject(ctx, "prj_4"); p.Owner != "audit-team" {
+		t.Errorf("relinked owner = %q, want CODEOWNERS' over Feanor's", p.Owner)
+	}
+	if got, _ := s.Claims(ctx, "prj_4"); len(got) == 0 || got[0].Attribute != AttrName || !got[0].ObservedAt.Equal(t1) {
+		t.Errorf("relinked claims = %+v, want name observed at %v", got, t1)
+	}
 }
 
 func attributes(cs []Claim) string {

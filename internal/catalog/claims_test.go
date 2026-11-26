@@ -99,6 +99,11 @@ func TestFeanorClaims(t *testing.T) {
 	if want := []string{AttrName, AttrTemplate}; !slices.Equal(attrs, want) {
 		t.Errorf("draft attributes = %v, want %v", attrs, want)
 	}
+	// A blank owner is skipped, not an error that fails registration.
+	got, err = FeanorClaims(Project{Name: "audit", Owner: "  "})
+	if err != nil || len(got) != 1 || got[0].Attribute != AttrName {
+		t.Errorf("blank owner: claims %+v, err %v", got, err)
+	}
 	if _, err := FeanorClaims(Project{}); err == nil {
 		t.Error("a project without a name made claims")
 	}
@@ -241,5 +246,73 @@ func TestApply(t *testing.T) {
 	want.Owner, want.TemplateVersion, want.TemplateDigest, want.Inputs = "ledger", "1.1.0", "sha256:cd", map[string]any{"port": float64(9090)}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+}
+
+// Putting back a project as read, with another source's owner resolved into
+// it, leaves Feanor's own owner claim alone; changing the field replaces it.
+func TestPutProjectClaimsIgnoresEchoes(t *testing.T) {
+	codeowners := at(claim(t, FromGitHubCodeowners, AttrOwner, "ledger-team"), t0, t0)
+	feanor := at(claim(t, FromFeanor, AttrOwner, "payments"), t0, t0)
+	name := at(claim(t, FromFeanor, AttrName, "ledger"), t0, t0)
+	current := []Claim{name, codeowners, feanor}
+	read := Resolve(current).Apply(Project{ID: "prj_1"})
+	if read.Owner != "ledger-team" {
+		t.Fatalf("read owner = %q", read.Owner)
+	}
+	read.RepoURL = "https://github.com/acme/ledger"
+	got, p, err := PutProjectClaims(current, read, t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Claim{name, codeowners, at(feanor, t0, t1), at(claim(t, FromFeanor, AttrRepoURL, read.RepoURL), t1, t1)}
+	want[0].ConfirmedAt = t1
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+	if p.Owner != "ledger-team" || len(Resolve(got).Conflicts) != 1 {
+		t.Errorf("owner %q, conflicts %+v", p.Owner, Resolve(got).Conflicts)
+	}
+
+	// No earlier Feanor claim: the echo isn't recorded as Feanor's.
+	got, _, err = PutProjectClaims([]Claim{name, codeowners}, read, t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := attributes(got); s != "name owner(github.codeowners) repo_url" {
+		t.Errorf("claims = %s", s)
+	}
+
+	// A changed owner is Feanor's new claim.
+	read.Owner = "platform"
+	got, p, _ = PutProjectClaims(current, read, t1)
+	if c := got[2]; c.Source != FromFeanor || string(c.Value) != `"platform"` || !c.ObservedAt.Equal(t1) || p.Owner != "ledger-team" {
+		t.Errorf("changed owner: %+v, resolved %q", c, p.Owner)
+	}
+}
+
+func TestSameValue(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{`{"a":1,"b":"x"}`, `{"b": "x", "a": 1}`, true},
+		{`{"port":8080}`, `{"port":8081}`, false},
+		// Distinct as integers, equal as float64.
+		{`{"id":9007199254740993}`, `{"id":9007199254740992}`, false},
+		{`"x"`, `not json`, false},
+		{`"x"`, `"x" "y"`, false},
+		// Postgres respells numbers; equal values still match.
+		{`{"n":1e+21}`, `{"n":1000000000000000000000}`, true},
+		{`[1.50, 2]`, `[1.5, 2.0]`, true},
+		{`1`, `"1"`, false},
+		{`{"n":1e-7}`, `{"n":0.0000001}`, true},
+		{`{"n":1e-7}`, `{"n":0.0000002}`, false},
+		// Go writes float64 -0 as -0; Postgres numeric has no negative zero.
+		{`-0`, `0`, true},
+	} {
+		if got := sameValue(json.RawMessage(tc.a), json.RawMessage(tc.b)); got != tc.want {
+			t.Errorf("sameValue(%s, %s) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
 	}
 }

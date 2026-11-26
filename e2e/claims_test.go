@@ -103,6 +103,23 @@ func TestPostgresClaims(t *testing.T) {
 	if got, err := s.Claims(ctx, "prj_old"); err != nil || len(got) != 0 {
 		t.Errorf("expired draft's claims = %s, %v", summary(got), err)
 	}
+
+	// Linking a draft that expired while link_repo checked it keeps its
+	// claims: observed times carry over, and other sources still count.
+	sqlExec(t, dbURL, `INSERT INTO claims VALUES ('prj_old', 'owner', 'github.codeowners', '"billing-team"', 'declared', now(), now())`)
+	oldObserved := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	sqlExec(t, dbURL, `UPDATE claims SET observed_at = $1 WHERE project_id = 'prj_old' AND source = 'feanor'`, oldObserved)
+	old.RepoURL, old.State, old.DraftExpiresAt = "https://github.com/acme/billing", "", nil
+	if err := s.PutProject(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.GetProject(ctx, "prj_old"); got.Owner != "billing-team" {
+		t.Errorf("relinked owner = %q, want CODEOWNERS' over Feanor's", got.Owner)
+	}
+	relinked, _ := s.Claims(ctx, "prj_old")
+	if len(relinked) == 0 || relinked[0].Attribute != catalog.AttrName || !relinked[0].ObservedAt.Equal(oldObserved) {
+		t.Errorf("relinked claims = %+v, want name observed at %v", relinked, oldObserved)
+	}
 	sqlExec(t, dbURL, `DELETE FROM projects WHERE draft_expires_at <= now()`)
 	if got, _ := s.Claims(ctx, "missing"); got == nil || len(got) != 0 {
 		t.Errorf("missing project's claims = %#v", got)
@@ -130,10 +147,11 @@ func TestPostgresMigratesProjectsToClaims(t *testing.T) {
 		INSERT INTO projects (id, name, owner, repo_url, template_name, template_version, template_digest, inputs, source, created_by, created_at, state, draft_expires_at) VALUES
 		('created', 'billing', 'payments', 'https://github.com/acme/billing', 'go-service', '1.0.0', 'sha256:ab', '{"port": 8080}', 'feanor', 'dev', '2026-10-01T09:00:00Z', '', NULL),
 		('draft',   'ledger',  'payments', '',                               'py-service', '0.4.0', 'sha256:cd', '{}',             'feanor', 'dev', '2026-10-02T09:00:00Z', 'client', now() + interval '1 day'),
-		('bare',    'legacy',  'a',        'x',                              '',           '',      '',          '{}',             'feanor', 'dev', '2026-10-03T09:00:00Z', '', NULL)`)
+		('bare',    'legacy',  'a',        'x',                              '',           '',      '',          '{}',             'feanor', 'dev', '2026-10-03T09:00:00Z', '', NULL),
+		('blank',   'quiet',   E'\t\u00a0\u2003', 'y',                         '',           '',      '',          '{}',             'feanor', 'dev', '2026-10-04T09:00:00Z', '', NULL)`)
 	before := map[string]catalog.Project{}
 	s := openStore(t, dbURL)
-	for _, id := range []string{"created", "draft", "bare"} {
+	for _, id := range []string{"created", "draft", "bare", "blank"} {
 		if before[id], err = s.GetProject(ctx, id); err != nil {
 			t.Fatal(err)
 		}
@@ -143,6 +161,8 @@ func TestPostgresMigratesProjectsToClaims(t *testing.T) {
 		"created": "name/feanor owner/feanor repo_url/feanor template/feanor",
 		"draft":   "name/feanor owner/feanor template/feanor",
 		"bare":    "name/feanor owner/feanor repo_url/feanor",
+		// Blank to Go's unicode.IsSpace, so no owner claim, whatever the locale.
+		"blank": "name/feanor repo_url/feanor",
 	} {
 		cs, err := s.Claims(ctx, id)
 		if err != nil {

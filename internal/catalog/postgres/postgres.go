@@ -99,7 +99,9 @@ func (s *Store) PutProject(ctx context.Context, p catalog.Project) error {
 		if _, err := tx.Exec(ctx, `SELECT 1 FROM projects WHERE id = $1 FOR UPDATE`, p.ID); err != nil {
 			return err
 		}
-		current, err := claims(ctx, tx, p.ID)
+		// Every claim, even an expired draft's: this write keeps the draft,
+		// so its claims' observed times and other sources carry over.
+		current, err := claims(ctx, tx, p.ID, true)
 		if err != nil {
 			return err
 		}
@@ -162,13 +164,14 @@ func replaceClaims(ctx context.Context, tx pgx.Tx, projectID, source string, all
 }
 
 // claims reads a project's claims, hidden with the project when it is an
-// expired draft (visible's column is the project's: claims has none).
-func claims(ctx context.Context, tx pgx.Tx, projectID string) ([]catalog.Claim, error) {
+// expired draft unless withExpired (visible's column is the project's:
+// claims has none).
+func claims(ctx context.Context, tx pgx.Tx, projectID string, withExpired bool) ([]catalog.Claim, error) {
 	rows, err := tx.Query(ctx, `
 		SELECT c.attribute, c.source, c.value, c.confidence, c.observed_at, c.confirmed_at
 		FROM claims c JOIN projects p ON p.id = c.project_id
-		WHERE c.project_id = $1 AND `+visible+`
-`, projectID)
+		WHERE c.project_id = $1 AND ($2 OR `+visible+`)
+`, projectID, withExpired)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +193,7 @@ func (s *Store) Claims(ctx context.Context, projectID string) ([]catalog.Claim, 
 	var out []catalog.Claim
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		var err error
-		out, err = claims(ctx, tx, projectID)
+		out, err = claims(ctx, tx, projectID, false)
 		return err
 	})
 	return out, err
