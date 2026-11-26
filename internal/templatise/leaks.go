@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -32,7 +33,8 @@ func ParseKeep(s string) (Keep, error) {
 	if i <= 0 || i == len(s)-1 {
 		return Keep{}, fmt.Errorf("--keep %q: want VALUE:PATH", s)
 	}
-	k := Keep{Value: s[:i], Path: s[i+1:]}
+	// Globs match slash-separated SRC paths, whatever the OS.
+	k := Keep{Value: s[:i], Path: filepath.ToSlash(s[i+1:])}
 	if _, err := path.Match(k.Path, ""); err != nil {
 		return Keep{}, fmt.Errorf("--keep %q: bad path pattern: %w", s, err)
 	}
@@ -68,7 +70,7 @@ var funcs = templates.Funcs()
 // inside a longer run of hex digits, is part of a digest or SHA pin, not a
 // use of the value, so it doesn't count. Letter-only values such as "feed"
 // still count inside words like "feedback".
-func Leaks(rendered []templates.File, values []Value, keeps []Keep) LeakCheck {
+func Leaks(rendered []templates.File, values []Value, keeps []Keep, literals []string) LeakCheck {
 	lc := LeakCheck{Leaks: []Leak{}}
 	back := backMapper(values)
 	for _, f := range rendered {
@@ -78,6 +80,11 @@ func Leaks(rendered []templates.File, values []Value, keeps []Keep) LeakCheck {
 		if f.Path == templates.AnswersPath || isLockfile(src) {
 			continue
 		}
+		// Masked once per file: the same length as the original, so lines
+		// and offsets line up.
+		maskedPath := mask([]byte(f.Path), literals)
+		lines := bytes.Split(f.Content, []byte("\n"))
+		maskedLines := bytes.Split(mask(f.Content, literals), []byte("\n"))
 		for _, v := range values {
 			for _, sp := range Spellings(v.Original) {
 				spelling := sp.Text
@@ -88,11 +95,11 @@ func Leaks(rendered []templates.File, values []Value, keeps []Keep) LeakCheck {
 					}
 					lc.Leaks = append(lc.Leaks, Leak{Path: src, Input: v.Input, Value: spelling, Form: sp.Form, Line: line})
 				}
-				if occurs([]byte(f.Path), spelling) {
+				if occurs([]byte(f.Path), maskedPath, spelling) {
 					report(0)
 				}
-				for i, line := range bytes.Split(f.Content, []byte("\n")) {
-					if occurs(line, spelling) {
+				for i, line := range lines {
+					if occurs(line, maskedLines[i], spelling) {
 						report(i + 1)
 					}
 				}
@@ -132,14 +139,39 @@ func kept(keeps []Keep, spelling, p string) bool {
 	return false
 }
 
-// occurs reports whether s appears in b other than, when s is hex with a
-// digit, inside a longer run of hex digits.
-func occurs(b []byte, s string) bool {
+// mask blanks out every literal in b (longest first, as rewrite keeps them),
+// so a value inside one isn't found. The blanks are NULs, never part of a
+// value, and keep the length, so line numbers and offsets hold.
+func mask(b []byte, literals []string) []byte {
+	if len(literals) == 0 {
+		return b
+	}
+	out := slices.Clone(b)
+	text := string(b)
+	for i := 0; i < len(text); {
+		if n := literalAt(text, i, literals); n > 0 {
+			for j := i; j < i+n; j++ {
+				out[j] = 0
+			}
+			i += n
+			continue
+		}
+		i++
+	}
+	return out
+}
+
+// occurs reports whether s appears in masked (b with its literals blanked,
+// the same length) other than, when s is hex with a digit, inside a longer
+// run of hex digits. Runs are judged on b itself: a literal beside a value
+// doesn't end the run rewrite saw, so it can't make a digit rewrite left in
+// a digest a leak.
+func occurs(b, masked []byte, s string) bool {
 	if s == "" {
 		return false
 	}
 	for off := 0; ; {
-		i := bytes.Index(b[off:], []byte(s))
+		i := bytes.Index(masked[off:], []byte(s))
 		if i < 0 {
 			return false
 		}

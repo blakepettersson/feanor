@@ -248,7 +248,7 @@ func TestLeaks(t *testing.T) {
 		{Path: "README.md", Content: []byte("no leaks\n")},
 		{Path: templates.AnswersPath, Content: []byte(`{"name":"billing-api"}`)},
 	}
-	got := Leaks(rendered, values, nil)
+	got := Leaks(rendered, values, nil, nil)
 	want := []Leak{
 		// Reported at the source path, sample values mapped back.
 		{Path: "billing-api/main.go", Input: "name", Value: "BillingApi", Form: FormCamel, Line: 2},
@@ -261,7 +261,7 @@ func TestLeaks(t *testing.T) {
 	}
 
 	keeps := []Keep{{Value: "BillingApi", Path: "billing-api/*.go"}, {Value: "8081", Path: "*.md"}}
-	got = Leaks(rendered, values, keeps)
+	got = Leaks(rendered, values, keeps, nil)
 	if len(got.Leaks) != 2 || got.Kept != 1 {
 		t.Errorf("with keeps: %+v, kept %d; want 2 leaks and 1 kept", got.Leaks, got.Kept)
 	}
@@ -287,8 +287,28 @@ func TestLeaksHexRun(t *testing.T) {
 	values := []Value{{Input: "owner", Original: "feed", Sample: "zq-owner"}, {Input: "port", Original: "8081", Sample: "8082"}}
 	rendered := []templates.File{{Path: "a.txt", Content: []byte("feedback\nsha256:a8081f\n")}}
 	want := []Leak{{Path: "a.txt", Input: "owner", Value: "feed", Form: FormPlain, Line: 1}}
-	if got := Leaks(rendered, values, nil); !slices.Equal(got.Leaks, want) {
+	if got := Leaks(rendered, values, nil, nil); !slices.Equal(got.Leaks, want) {
 		t.Errorf("leaks = %+v, want %+v", got.Leaks, want)
+	}
+}
+
+// A value inside a literal is no leak, a value beside it on the same line
+// still is, at its line and source path, and a literal next to a digest
+// doesn't end the hex run that kept the digest's digits from counting.
+func TestLeaksLiterals(t *testing.T) {
+	values := []Value{{Input: "org", Original: "akuity", Sample: "zq-org"}, {Input: "port", Original: "8081", Sample: "8082"}}
+	rendered := []templates.File{
+		{Path: "kargo.akuity.io/zq-org.md", Content: []byte("x\napiVersion: kargo.akuity.io/v1 # akuity\nkargo.akuity.io\n")},
+		{Path: "pin.txt", Content: []byte("sha:8081def\n")},
+	}
+	lits := sortLiterals([]string{"kargo.akuity.io", "def"})
+	want := []Leak{{Path: "kargo.akuity.io/akuity.md", Input: "org", Value: "akuity", Form: FormPlain, Line: 2}}
+	if got := Leaks(rendered, values, nil, lits); !slices.Equal(got.Leaks, want) {
+		t.Errorf("leaks = %+v, want %+v", got.Leaks, want)
+	}
+	// Without the literals, each "akuity" in them is a leak too.
+	if got := Leaks(rendered, values, nil, nil); len(got.Leaks) != 3 {
+		t.Errorf("without literals: %+v, want 3 leaks", got.Leaks)
 	}
 }
 

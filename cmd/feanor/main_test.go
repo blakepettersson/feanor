@@ -1067,3 +1067,50 @@ func TestTemplatesInitInputNoneLeft(t *testing.T) {
 		t.Errorf("with every suggestion given by --input: %v", err)
 	}
 }
+
+// --literal keeps a value where it isn't the input (kargo-simple's CRD
+// group), through init and through render --compare from the sidecar.
+func TestTemplatesInitLiteral(t *testing.T) {
+	root := t.TempDir()
+	src, tpl := filepath.Join(root, "kargo-simple"), filepath.Join(root, "tpl")
+	if err := os.MkdirAll(filepath.Join(src, "kargo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stage := "apiVersion: kargo.akuity.io/v1alpha1\nrepoURL: https://github.com/akuity/kargo-simple\n"
+	if err := os.WriteFile(filepath.Join(src, "kargo", "stage.yaml"), []byte(stage), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"templates", "init", src, tpl, "--name", "kargo-tpl", "--replace", "kargo-simple=name", "--replace", "akuity=github_org"}
+	out, err := run(t, append(slices.Clone(args), "--literal", "kargo.akuity.io", "--json")...)
+	if err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	var rep struct {
+		Literals []templatise.LiteralUse `json:"literals"`
+	}
+	if err := json.Unmarshal([]byte(out), &rep); err != nil || !slices.Equal(rep.Literals, []templatise.LiteralUse{{Text: "kargo.akuity.io", Count: 1}}) {
+		t.Errorf("literals = %+v (%v)", rep.Literals, err)
+	}
+	b, err := os.ReadFile(filepath.Join(tpl, "files", "kargo", "stage.yaml.tmpl"))
+	if err != nil || !strings.Contains(string(b), "apiVersion: kargo.akuity.io/v1alpha1") || !strings.Contains(string(b), "github.com/{{ .github_org }}/{{ .name }}") {
+		t.Errorf("stage.yaml.tmpl: %v\n%s", err, b)
+	}
+	if out, err := run(t, "templates", "render", tpl, "--compare", src); err != nil || !strings.Contains(out, "round trip: ok") {
+		t.Errorf("render --compare from the sidecar: %v\n%s", err, out)
+	}
+	// Without the sidecar the leak check finds the literal's "akuity" in
+	// every render, unless --literal says so again.
+	if err := os.Remove(templatise.SidecarPath(tpl)); err != nil {
+		t.Fatal(err)
+	}
+	set := []string{"--set", "name=kargo-simple", "--set", "github_org=akuity"}
+	if out, err := run(t, append([]string{"templates", "render", tpl, "--compare", src}, set...)...); err == nil || !strings.Contains(out, "kargo/stage.yaml") {
+		t.Errorf("render --compare without the literal found no leak: %v\n%s", err, out)
+	}
+	if out, err := run(t, append([]string{"templates", "render", tpl, "--compare", src, "--literal", "kargo.akuity.io"}, set...)...); err != nil {
+		t.Errorf("render --compare --literal: %v\n%s", err, out)
+	}
+	if _, err := run(t, "templates", "render", tpl, "--literal", "x"); err == nil || !strings.Contains(err.Error(), "--compare") {
+		t.Errorf("--literal without --compare: %v", err)
+	}
+}
