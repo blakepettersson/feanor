@@ -3,13 +3,30 @@
 # Everything runs as local processes; Tilt only sets up the cluster side.
 # - The local Kubernetes cluster gets the Package CRD, a feanor-dev
 #   namespace and one Package per bundled template.
-# - An in-memory OCI registry (go-containerregistry's, via `go run`) holds
-#   the bundled templates as packages tagged dev.
 # - feanor runs as a local binary, outside the cluster, watching those
 #   Packages and serving MCP over HTTP. The catalog is in memory unless
-#   DATABASE_URL is set.
-# Editing Go code rebuilds and restarts feanor; editing a template re-pushes
-# it, and feanor picks up the new build within a few seconds.
+#   DATABASE_URL is set. Editing Go code rebuilds and restarts it.
+#
+# An in-memory OCI registry (go-containerregistry's, via `go run`) at
+# localhost:5001 holds packages you push yourself (`feanor templates push
+# DIR localhost:5001/feanor/NAME:dev`, plus a Package pointing at it).
+# feanor serves packages unsigned unless FEANOR_DEV_VERIFY=1.
+#
+# FEANOR_DEV_PACKAGES picks where the bundled templates' Packages point:
+# - dev (the default): the local registry, pushed as packages tagged dev.
+#   Editing a template re-pushes it, and feanor picks up the new build
+#   within a few seconds.
+# - release: a release's packages.yaml (FEANOR_DEV_RELEASE, default the
+#   latest; downloaded with gh), so the Packages are the published ones on
+#   GHCR, pinned by digest. Local edits to the bundled templates change
+#   nothing here. With FEANOR_DEV_VERIFY=1, cosign checks packages.yaml's
+#   signature and feanor verifies every package with the trust policy
+#   deploy/k8s/feanor.yaml installs, as it does in-cluster, refusing
+#   unsigned ones (your own pushes too).
+#
+# FEANOR_DEV_PROVIDER picks where projects go: client (the default) hands
+# the caller a download link, as a server on another machine must; local
+# writes them to .dev/out.
 #
 # The cluster is your current kube context, as long as it's local (see
 # is_local below); FEANOR_DEV_CONTEXT=<name> picks another. feanor gets a
@@ -41,6 +58,17 @@ addr = os.getenv('FEANOR_DEV_ADDR', '127.0.0.1:8090')
 kubeconfig = '.dev/kubeconfig'
 templates = ['go-service', 'python-service']
 
+packages = os.getenv('FEANOR_DEV_PACKAGES', 'dev')
+if packages not in ['dev', 'release']:
+    fail('FEANOR_DEV_PACKAGES is %r; use dev or release' % packages)
+provider = os.getenv('FEANOR_DEV_PROVIDER', 'client')
+if provider not in ['client', 'local']:
+    fail('FEANOR_DEV_PROVIDER is %r; use client or local' % provider)
+release = os.getenv('FEANOR_DEV_RELEASE', '')  # empty: the latest release
+verify = os.getenv('FEANOR_DEV_VERIFY', '') == '1'
+if verify and packages != 'release':
+    fail('FEANOR_DEV_VERIFY=1 needs FEANOR_DEV_PACKAGES=release: the dev packages are unsigned')
+
 # --- cluster ----------------------------------------------------------------
 
 local_resource(
@@ -56,7 +84,14 @@ local_resource(
     labels=['cluster'],
 )
 
-# --- registry and packages --------------------------------------------------
+# --- packages ---------------------------------------------------------------
+
+local_resource(
+    'build',
+    cmd='make build',
+    deps=['cmd', 'internal', 'go.mod', 'go.sum'],
+    labels=['feanor'],
+)
 
 # In memory: restarting it empties it. Packages that then fail to load say
 # so in their status; re-run the template resources to push them again.
@@ -67,31 +102,54 @@ local_resource(
     labels=['packages'],
 )
 
-local_resource(
-    'build',
-    cmd='make build',
-    deps=['cmd', 'internal', 'go.mod', 'go.sum'],
-    labels=['feanor'],
-)
-
-# Each bundled template is pushed as an unsigned package tagged dev, and a
-# Package points at that tag; a re-push moves the tag.
-for name in templates:
-    ref = '%s/feanor/%s:dev' % (registry, name)
-    package = '\n'.join([
-        'apiVersion: feanor.blakepettersson.github.io/v1alpha1',
-        'kind: Package',
-        'metadata: {name: %s, namespace: %s}' % (name, namespace),
-        'spec: {type: template, ref: "%s"}' % ref,
-    ])
+package_deps = []
+if packages == 'dev':
+    # Each bundled template is pushed as an unsigned package tagged dev, and a
+    # Package points at that tag; a re-push moves the tag.
+    for name in templates:
+        ref = '%s/feanor/%s:dev' % (registry, name)
+        package = '\n'.join([
+            'apiVersion: feanor.blakepettersson.github.io/v1alpha1',
+            'kind: Package',
+            'metadata: {name: %s, namespace: %s}' % (name, namespace),
+            'spec: {type: template, ref: "%s"}' % ref,
+        ])
+        local_resource(
+            'template-' + name,
+            cmd='./bin/feanor templates push templates/%s %s && printf %%s %s | %s apply -f -' % (
+                name, ref, shlex.quote(package), kubectl),
+            deps=['templates/' + name],
+            resource_deps=['build', 'registry', 'cluster'],
+            labels=['packages'],
+        )
+    package_deps = ['template-' + name for name in templates]
+else:
+    # The signer the in-cluster deployment trusts, so this checks exactly
+    # what a cluster would.
+    trust = [d for d in read_yaml_stream('deploy/k8s/feanor.yaml')
+             if d['kind'] == 'ConfigMap' and d['metadata']['name'] == 'feanor-trust'][0]['data']['trust.yaml']
+    signer = decode_yaml(trust)['signers'][0]
     local_resource(
-        'template-' + name,
-        cmd='./bin/feanor templates push templates/%s %s && printf %%s %s | %s apply -f -' % (
-            name, ref, shlex.quote(package), kubectl),
-        deps=['templates/' + name],
-        resource_deps=['build', 'registry', 'cluster'],
+        'packages-release',
+        cmd=' && '.join([
+            'mkdir -p .dev/release .dev/docker-anonymous',
+            # No tag: gh downloads the latest release's files.
+            'gh release download %s--repo blakepettersson/feanor --pattern "packages.yaml*" --dir .dev/release --clobber' % (
+                shlex.quote(release) + ' ' if release else ''),
+        ] + ([
+            "command -v cosign >/dev/null || { echo 'FEANOR_DEV_VERIFY=1 needs cosign to check packages.yaml (brew install cosign)' >&2; exit 1; }",
+            'cosign verify-blob .dev/release/packages.yaml --bundle .dev/release/packages.yaml.sigstore.json --certificate-identity-regexp %s --certificate-oidc-issuer %s' % (
+                shlex.quote(signer['subjectRegExp']), shlex.quote(signer['issuer'])),
+            'printf %%s %s > .dev/trust.yaml' % shlex.quote(trust),
+        ] if verify else []) + [
+            # The dev Packages have the same names, so this replaces them.
+            '%s apply -n %s -f .dev/release/packages.yaml' % (kubectl, namespace),
+        ]),
+        deps=['deploy/k8s/feanor.yaml'],
+        resource_deps=['cluster'],
         labels=['packages'],
     )
+    package_deps = ['packages-release']
 
 # --- feanor -----------------------------------------------------------------
 
@@ -100,20 +158,27 @@ local_resource(
     serve_cmd=' '.join([
         './bin/feanor serve --transport http --addr ' + addr,
         '--watch-packages --packages-namespace ' + namespace,
-        '--allow-unsigned',
-        # Re-pushes move the dev tag; pick them up quickly.
+        # Re-pushes move dev tags; pick them up quickly.
         '--template-resolve-interval 5s',
-        '--out .dev/out',
-    ]),
-    serve_env={
+        '--trust-policy .dev/trust.yaml' if verify else '--allow-unsigned',
+    ] + ([
+        # Plain HTTP is fine: the address is loopback.
+        '--provider client --public-url http://%s --insecure-public-url' % addr,
+    ] if provider == 'client' else ['--out .dev/out'])),
+    serve_env=dict({
         'KUBECONFIG': kubeconfig,
         # Empty keeps the catalog in memory.
         'DATABASE_URL': os.getenv('DATABASE_URL', ''),
-    },
+    }, **({} if packages == 'dev' else {
+        # No credentials: the release packages are public, and a cluster
+        # pulls them without any, so a stale GHCR login here can't refuse
+        # them or hide a package that has turned private.
+        'DOCKER_CONFIG': '.dev/docker-anonymous',
+    })),
     deps=['bin/feanor'],
-    # After the pushes: the registry starts empty, and a package that isn't
-    # there yet is only retried after a back-off.
-    resource_deps=['build', 'cluster'] + ['template-' + name for name in templates],
+    # After the packages: the registry starts empty, and a package that
+    # isn't there yet is only retried after a back-off.
+    resource_deps=['build', 'cluster', 'registry'] + package_deps,
     readiness_probe=probe(period_secs=2, http_get=http_get_action(port=int(addr.split(':')[-1]), path='/healthz')),
     links=[link('http://%s/mcp' % addr, 'MCP endpoint')],
     labels=['feanor'],
