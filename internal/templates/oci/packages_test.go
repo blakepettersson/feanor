@@ -28,6 +28,9 @@ func TestParsePackages(t *testing.T) {
 		{"spaces trimmed", "packages:\n  - ref: ' " + goRef + " '\n", []string{goRef}},
 		{"none", "packages: []\n", []string{}},
 		{"comments", "# served by prod\npackages:\n  - ref: " + goRef + " # promoted\n", []string{goRef}},
+		// What a newer server might add, read by an older one mid-rollout.
+		{"unknown keys ignored", "version: 2\npackages:\n  - ref: " + goRef + "\n    type: template\n", []string{goRef}},
+		{"aliased entry", "base: &go {ref: " + goRef + "}\npackages:\n  - *go\n", []string{goRef}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ParsePackages([]byte(tc.in))
@@ -49,9 +52,10 @@ func TestParsePackagesRefuses(t *testing.T) {
 		name, in, want string
 	}{
 		{"empty", "", "empty"},
-		{"no list", "other: 1\n", "field other not found"},
+		{"no list", "other: 1\n", "no \"packages\" list"},
+		{"misspelt list", "pacakges:\n  - ref: " + goRef + "\n", "no \"packages\" list"},
+		{"misspelt ref", "packages:\n  - reff: " + goRef + "\n", "packages[0]: ref is empty"},
 		{"null list", "packages:\n", "no \"packages\" list"},
-		{"unknown entry key", "packages:\n  - ref: " + goRef + "\n    name: x\n", "field name not found"},
 		{"bare string entry", "packages:\n  - " + goRef + "\n", "cannot unmarshal"},
 		{"empty ref", "packages:\n  - ref: ''\n", "packages[0]: ref is empty"},
 		{"no tag", "packages:\n  - ref: " + goRef + "\n  - ref: ghcr.io/acme/x\n", "packages[1]:"},
@@ -114,6 +118,26 @@ func TestSetPackageRefuses(t *testing.T) {
 	// A broken file is left for its owner to fix, not rewritten.
 	if _, err := SetPackage([]byte("packages:\n  - ref: ''\n"), goRef); err == nil {
 		t.Error("a file that doesn't parse was rewritten")
+	}
+	// Entries written with aliases or merge keys can't be edited in place:
+	// refused, rather than written back with the old ref.
+	newGo := "ghcr.io/acme/feanor-templates/go-service:9.9.9"
+	for name, in := range map[string]string{
+		"aliased entry": "base: &go {ref: " + goRef + "}\npackages:\n  - *go\n",
+		"merged entry":  "base: &go {ref: " + goRef + "}\npackages:\n  - <<: *go\n",
+		"aliased list":  "all: &all\n  - ref: " + goRef + "\npackages: *all\n",
+		"in alias, too": "base: &py {ref: " + pyRef + "}\npackages:\n  - *py\n  - ref: " + goRef + "\n",
+	} {
+		out, err := SetPackage([]byte(in), newGo)
+		switch {
+		case name == "in alias, too":
+			// Another entry being an alias doesn't stop a plain one's edit.
+			if refs, perr := ParsePackages(out); err != nil || perr != nil || !slices.Equal(refs, []string{pyRef, newGo}) {
+				t.Errorf("%s: %v, %v, %v\n%s", name, refs, err, perr, out)
+			}
+		case err == nil || !strings.Contains(err.Error(), "edit it by hand"):
+			t.Errorf("%s: err = %v, out:\n%s", name, err, out)
+		}
 	}
 }
 

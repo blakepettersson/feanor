@@ -27,7 +27,10 @@ const MaxPackagesFile = 1 << 20
 
 // packagesKey is the file's one top-level key. An object rather than a bare
 // list, so the format can grow (other package kinds, settings) without
-// breaking files written today.
+// breaking files written today. Keys a server doesn't know are ignored, so
+// during a rolling deploy an older replica still reads a file written for a
+// newer one; a misspelt key that matters still fails, as the field it was
+// meant to set is then missing.
 const packagesKey = "packages"
 
 type packagesDoc struct {
@@ -41,15 +44,15 @@ type packageEntry struct {
 }
 
 // ParsePackages reads a packages file. Every reference must parse and name a
-// different template; unlike SetRefs, which keeps bad references as errors,
-// a file with any problem is refused whole, so the server can keep the last
-// good set instead of serving part of a broken edit.
+// different template; unknown keys are ignored (see packagesKey). Unlike
+// SetRefs, which keeps bad references as errors, a file with any problem is
+// refused whole, so the server can keep the last good set instead of serving
+// part of a broken edit.
 func ParsePackages(b []byte) ([]string, error) {
 	if len(b) > MaxPackagesFile {
 		return nil, fmt.Errorf("%d bytes; the limit is %d", len(b), MaxPackagesFile)
 	}
 	dec := yaml.NewDecoder(bytes.NewReader(b))
-	dec.KnownFields(true)
 	var doc struct {
 		// A pointer, to tell a missing key from an empty list.
 		Packages *[]packageEntry `yaml:"packages"`
@@ -100,7 +103,9 @@ func ParsePackages(b []byte) ([]string, error) {
 // SetPackage returns the packages file b with ref as its template's entry:
 // replacing the entry of the same template, or appended. An empty b starts a
 // new file. Comments and the other entries are kept; the file is refused if
-// it doesn't parse, so a broken file is never rewritten into a different one.
+// it doesn't parse, so a broken file is never rewritten into a different one,
+// and so is a list or entry written with YAML aliases or merge keys, which
+// can't be edited in place without changing what else they stand for.
 func SetPackage(b []byte, ref string) ([]byte, error) {
 	r := parseRef(ref)
 	if r.parseErr != nil {
@@ -125,17 +130,21 @@ func SetPackage(b []byte, ref string) ([]byte, error) {
 			list = root.Content[i+1]
 		}
 	}
+	// refs holds the list's entries in order, since every one parsed; a list
+	// that is itself an alias has no entries of its own to line up.
+	if list == nil || list.Kind != yaml.SequenceNode || len(list.Content) != len(refs) {
+		return nil, fmt.Errorf("the %q list is written with a YAML alias; edit it by hand", packagesKey)
+	}
 	entry := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Content: []*yaml.Node{
 		{Kind: yaml.ScalarNode, Tag: "!!str", Value: "ref"},
 		{Kind: yaml.ScalarNode, Tag: "!!str", Value: ref},
 	}}
-	// refs holds the list's entries in order, since every one parsed.
 	if i := slices.IndexFunc(refs, func(x string) bool { return parseRef(x).name == r.name }); i >= 0 {
-		for j := 0; j+1 < len(list.Content[i].Content); j += 2 {
-			if list.Content[i].Content[j].Value == "ref" {
-				list.Content[i].Content[j+1].Value = ref
-			}
+		value := refScalar(list.Content[i])
+		if value == nil {
+			return nil, fmt.Errorf("%s[%d] (%s) is written with a YAML alias or merge key; edit it by hand", packagesKey, i, refs[i])
 		}
+		value.Value = ref
 	} else {
 		// A flow-style empty list (packages: []) would put the new entry
 		// on the same line; block style reads better in a diff.
@@ -143,6 +152,20 @@ func SetPackage(b []byte, ref string) ([]byte, error) {
 		list.Content = append(list.Content, entry)
 	}
 	return encodeYAML(&doc)
+}
+
+// refScalar is the value node of entry's own ref key, or nil when the entry
+// isn't a plain mapping holding one (an alias, or a ref from a merge key).
+func refScalar(entry *yaml.Node) *yaml.Node {
+	if entry.Kind != yaml.MappingNode {
+		return nil
+	}
+	for j := 0; j+1 < len(entry.Content); j += 2 {
+		if k, v := entry.Content[j], entry.Content[j+1]; k.Value == "ref" && v.Kind == yaml.ScalarNode {
+			return v
+		}
+	}
+	return nil
 }
 
 // encodeYAML writes v with two-space indents, as YAML in a GitOps

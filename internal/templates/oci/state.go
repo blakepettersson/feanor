@@ -101,9 +101,10 @@ type published struct {
 // build each template served before (which it doesn't change).
 //
 // A template whose new ref hasn't loaded yet keeps serving its previous
-// build, so a promotion doesn't hide the template while it loads. A new ref that failed is reported as failed,
-// and its previous build is forgotten, so moving the ref again can't bring
-// it back. References to the same files are listed once.
+// build, so a promotion doesn't hide the template while it loads. A new ref
+// that failed is reported as failed, and its previous build is forgotten, so
+// moving the ref again can't bring it back. References to the same files are
+// listed once.
 func view(refs []reference, current map[string]*entry, previous map[string]*templates.Template) published {
 	p := published{
 		served:   map[string]bool{},
