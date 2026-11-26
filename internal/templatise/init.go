@@ -91,6 +91,13 @@ type OutFile struct {
 	Executable bool
 }
 
+// Rename is a source path a replacement changed: To is its path under
+// files/ in the template, before any .tmpl suffix.
+type Rename struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
 // Hit counts the occurrences of one spelling of a value in one source file.
 type Hit struct {
 	Path  string `json:"path"`
@@ -115,6 +122,9 @@ type InitPlan struct {
 	// PathsOnly are the replacements made in paths but no file's contents,
 	// which Hits, being per file, don't show.
 	PathsOnly []Replacement
+	// Renamed are the source paths a replacement changed, which Hits,
+	// counting contents, don't show.
+	Renamed []Rename
 	// AllowedSecrets are likely secrets in files the author let through
 	// with AllowFiles; they are in the template.
 	AllowedSecrets []Secret
@@ -177,8 +187,13 @@ func PlanInit(src *Source, opts InitOptions) (InitPlan, error) {
 		// A value replaced only in paths was still used, so it is no reason
 		// to warn. Path matches stay out of total: a directory's name would
 		// count once per file under it, and Hits (the report) are content.
-		for v := range count([]byte(srcPath), reps) {
+		pathHits := count([]byte(srcPath), reps)
+		for v := range pathHits {
 			inPath[inputOf[v]], spellingInPath[v] = true, true
+		}
+		// Only a replacement makes a rename; escaping a "{{" alone doesn't.
+		if len(pathHits) > 0 {
+			p.Renamed = append(p.Renamed, Rename{From: srcPath, To: strings.TrimPrefix(outPath, templates.FilesDir+"/")})
 		}
 		switch {
 		case isLockfile(srcPath):
@@ -525,6 +540,9 @@ type Sidecar struct {
 	Given   map[string]string `json:"given"`
 	Samples map[string]string `json:"samples,omitempty"`
 	Keeps   []Keep            `json:"keeps,omitempty"`
+	// Excludes are the --exclude patterns: compare must leave out the same
+	// source files, or it would find them missing from the template.
+	Excludes []string `json:"excludes,omitempty"`
 }
 
 // SidecarPath is where the sidecar of the template directory dir goes. The

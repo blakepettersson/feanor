@@ -193,7 +193,7 @@ func TestBundledTemplatesHaveNoSecrets(t *testing.T) {
 		t.Fatalf("no bundled templates: %v", err)
 	}
 	for _, dir := range matches {
-		src, err := Select(t.Context(), dir)
+		src, err := Select(t.Context(), dir, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

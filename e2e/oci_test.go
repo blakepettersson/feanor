@@ -113,7 +113,8 @@ func TestPushWritesPackageAndKeepsVersions(t *testing.T) {
 	if err := os.CopyFS(tpl, os.DirFS(filepath.Join(repoRoot, "templates", "go-service"))); err != nil {
 		t.Fatal(err)
 	}
-	pkg := filepath.Join(t.TempDir(), "go-service.yaml")
+	// In a directory that doesn't exist yet, as a new GitOps folder would be.
+	pkg := filepath.Join(t.TempDir(), "packages", "go-service.yaml")
 	out, err := push(tpl, "--package-out", pkg)
 	if err != nil {
 		t.Fatalf("push: %v\n%s", err, out)

@@ -74,7 +74,7 @@ func TestSelectGit(t *testing.T) {
 	}
 	write(t, dir, "moved", "now a file", 0o644)
 
-	src, err := Select(t.Context(), dir)
+	src, err := Select(t.Context(), dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,14 +98,14 @@ func TestSelectGit(t *testing.T) {
 	// A subdirectory of a repository is its own source.
 	write(t, dir, "svc/a.txt", "a", 0o644)
 	gitIn(t, dir, "add", "svc/a.txt")
-	sub, err := Select(t.Context(), filepath.Join(dir, "svc"))
+	sub, err := Select(t.Context(), filepath.Join(dir, "svc"), nil)
 	if err != nil || !slices.Equal(paths(sub), []string{"a.txt"}) {
 		t.Errorf("subdirectory: %v, %v", paths(sub), err)
 	}
 
 	// A project inside a repository that tracks none of it is walked.
 	write(t, dir, "new/b.txt", "b", 0o644)
-	fresh, err := Select(t.Context(), filepath.Join(dir, "new"))
+	fresh, err := Select(t.Context(), filepath.Join(dir, "new"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func TestSelectGit(t *testing.T) {
 		}
 		write(t, dir, p, string(src.Files[p].Content), mode)
 	}
-	again, err := Select(t.Context(), dir)
+	again, err := Select(t.Context(), dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestSelectIgnoresRepoEnv(t *testing.T) {
 	t.Setenv("GIT_WORK_TREE", other)
 	t.Setenv("GIT_INDEX_FILE", filepath.Join(other, ".git", "index"))
 
-	src, err := Select(t.Context(), dir)
+	src, err := Select(t.Context(), dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestSelectWalk(t *testing.T) {
 	write(t, dir, "web/src/app.ts", "x", 0o644)
 	write(t, dir, ".DS_Store", "x", 0o644)
 	write(t, dir, ".feanor/answers.json", "{}", 0o644)
-	src, err := Select(t.Context(), dir)
+	src, err := Select(t.Context(), dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +323,7 @@ func TestPlan(t *testing.T) {
 		{path: "gone.txt", mode: "100644", stat: stat{missing: true}},
 		{path: "fifo", stat: stat{}},
 		{path: "under-a-file/x", mode: "100644", stat: stat{err: "lstat under-a-file/x: not a directory"}},
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,18 +349,18 @@ func TestPlan(t *testing.T) {
 	for i := range many {
 		many[i] = entry{path: strconv.Itoa(i), stat: stat{regular: true}}
 	}
-	if _, err := plan(many); err == nil || !strings.Contains(err.Error(), "files") {
+	if _, err := plan(many, nil); err == nil || !strings.Contains(err.Error(), "files") {
 		t.Errorf("too many files: %v", err)
 	}
-	if _, err := plan(many[:maxFiles]); err != nil {
+	if _, err := plan(many[:maxFiles], nil); err != nil {
 		t.Errorf("exactly the limit: %v", err)
 	}
 	big := []entry{{path: "a", stat: stat{regular: true, size: maxTotalBytes}}, {path: "b", stat: stat{regular: true, size: 1}}}
-	if _, err := plan(big); err == nil || !strings.Contains(err.Error(), "MiB") {
+	if _, err := plan(big, nil); err == nil || !strings.Contains(err.Error(), "MiB") {
 		t.Errorf("too many bytes: %v", err)
 	}
 	// Skipped files don't count towards either.
-	if _, err := plan(append(many[:maxFiles:maxFiles], entry{path: "link", mode: modeSymlink})); err != nil {
+	if _, err := plan(append(many[:maxFiles:maxFiles], entry{path: "link", mode: modeSymlink}), nil); err != nil {
 		t.Errorf("a skipped file over the limit: %v", err)
 	}
 }
@@ -371,5 +371,91 @@ func TestInsideWorkTree(t *testing.T) {
 	}
 	if insideWorkTree([]byte("false\n"), nil) || insideWorkTree([]byte("true\n"), errors.New("exit status 128")) {
 		t.Error("false, or an error, was a work tree")
+	}
+}
+
+func TestPlanExclude(t *testing.T) {
+	file := stat{regular: true, size: 10}
+	p, err := plan([]entry{
+		{path: "main.go", stat: file},
+		{path: "personalize.sh", stat: file},
+		{path: "docs/guide.md", stat: file},
+		{path: "docs/img/shot.png", stat: file},
+		{path: "logo.png", stat: file},
+		{path: "scripts/download-cli.sh", stat: file},
+		{path: "scriptsfoo/keep.sh", stat: file},
+	}, []string{"personalize.sh", "docs/*.png", "docs/img", "scripts"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var read []string
+	for _, e := range p.read {
+		read = append(read, e.path)
+	}
+	// A pattern matches a path or a directory above it, never a prefix of
+	// a name; docs/*.png matches only directly under docs/.
+	if want := []string{"main.go", "docs/guide.md", "logo.png", "scriptsfoo/keep.sh"}; !slices.Equal(read, want) {
+		t.Errorf("read %v, want %v", read, want)
+	}
+	reasons := map[string]string{}
+	for _, s := range p.skipped {
+		reasons[s.Path] = s.Reason
+	}
+	for p, pat := range map[string]string{"personalize.sh": "personalize.sh", "docs/img/shot.png": "docs/img", "scripts/download-cli.sh": "scripts"} {
+		if want := "excluded (--exclude " + pat + ")"; reasons[p] != want {
+			t.Errorf("%s: reason %q, want %q", p, reasons[p], want)
+		}
+	}
+	// Excluded files count towards no limit.
+	many := make([]entry, maxFiles+1)
+	for i := range many {
+		many[i] = entry{path: "gen/" + strconv.Itoa(i), stat: file}
+	}
+	if _, err := plan(many, []string{"gen"}); err != nil {
+		t.Errorf("excluded files over the limit: %v", err)
+	}
+	for _, bad := range []string{"[", "", "scripts/", "./scripts", "/scripts", "docs//x", "**/*.png", ".", "..", "../scripts"} {
+		if err := CheckExcludes([]string{bad}); err == nil {
+			t.Errorf("CheckExcludes(%q) accepted", bad)
+		}
+	}
+}
+
+// A walk lists an excluded directory once, unentered, and the files beside
+// it as usual.
+func TestSelectWalkExcludedDir(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "main.go", "package main\n", 0o644)
+	write(t, dir, "gen/a.txt", "a", 0o644)
+	write(t, dir, "gen/deep/b.txt", "b", 0o644)
+	write(t, dir, "general.txt", "g", 0o644)
+	src, err := Select(t.Context(), dir, []string{"gen"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := paths(src), []string{"general.txt", "main.go"}; !slices.Equal(got, want) {
+		t.Errorf("files = %v, want %v", got, want)
+	}
+	if want := []Skip{{Path: "gen", Reason: "excluded (--exclude gen)"}}; !slices.Equal(src.Skipped, want) {
+		t.Errorf("skipped = %v, want %v", src.Skipped, want)
+	}
+}
+
+// An excluded .feanor/answers.json is not read for suggestions.
+func TestSelectExcludedAnswers(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "a.txt", "a", 0o644)
+	write(t, dir, ".feanor/answers.json", `{"template":"go-service"}`, 0o644)
+	for _, tc := range []struct {
+		exclude []string
+		want    bool
+	}{{nil, true}, {[]string{".feanor"}, false}} {
+		src, err := Select(t.Context(), dir, tc.exclude)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := len(src.Answers) > 0; got != tc.want {
+			t.Errorf("exclude %v: answers read = %v, want %v", tc.exclude, got, tc.want)
+		}
 	}
 }

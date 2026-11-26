@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,13 +22,14 @@ import (
 const maxListed = 20
 
 type compareArgs struct {
-	t       *templates.Template
-	dir     string         // the template's directory, whose sidecar init may have written
-	inputs  map[string]any // the --set values: SRC's own
-	src     string
-	samples []string
-	keeps   []string
-	json    bool
+	t        *templates.Template
+	dir      string         // the template's directory, whose sidecar init may have written
+	inputs   map[string]any // the --set values: SRC's own
+	src      string
+	samples  []string
+	keeps    []string
+	excludes []string
+	json     bool
 }
 
 // runCompare is the shell around templatise: parse the flags, render, read
@@ -38,12 +40,25 @@ func runCompare(cmd *cobra.Command, a compareArgs) error {
 	if err != nil {
 		return err
 	}
+	// Before Prepare renders anything; Select checks them again.
+	// Patterns match slash-separated SRC paths, as in the sidecar.
+	for i, e := range a.excludes {
+		a.excludes[i] = filepath.ToSlash(e)
+	}
+	if err := templatise.CheckExcludes(a.excludes); err != nil {
+		return err
+	}
+	exclude := a.excludes
 	if b, err := os.ReadFile(templatise.SidecarPath(a.dir)); err == nil {
 		var sc templatise.Sidecar
 		if err := json.Unmarshal(b, &sc); err != nil {
 			return fmt.Errorf("%s: %w", templatise.SidecarPath(a.dir), err)
 		}
+		if err := templatise.CheckExcludes(sc.Excludes); err != nil {
+			return fmt.Errorf("%s: %w", templatise.SidecarPath(a.dir), err)
+		}
 		opts = withSidecar(opts, sc)
+		exclude = append(slices.Clone(sc.Excludes), exclude...)
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
@@ -51,7 +66,7 @@ func runCompare(cmd *cobra.Command, a compareArgs) error {
 	if err != nil {
 		return err
 	}
-	src, err := templatise.Select(cmd.Context(), a.src)
+	src, err := templatise.Select(cmd.Context(), a.src, exclude)
 	if err != nil {
 		return err
 	}

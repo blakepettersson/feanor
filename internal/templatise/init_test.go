@@ -161,6 +161,13 @@ func TestPlanInit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Only paths a replacement changed: the escaped {{cookiecutter.x}} isn't.
+	if want := []Rename{
+		{From: "billing-api/main.go", To: "{{ .name }}/main.go"},
+		{From: "deploy/eu-west/notes.txt", To: "deploy/{{ .region2 }}/notes.txt"},
+	}; !slices.Equal(plan.Renamed, want) {
+		t.Errorf("renamed = %v, want %v", plan.Renamed, want)
+	}
 	files := map[string]OutFile{}
 	for _, f := range plan.Files {
 		files[f.Path] = f

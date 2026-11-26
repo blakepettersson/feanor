@@ -21,6 +21,8 @@ func TestTemplatisePromptText(t *testing.T) {
 		releaseSigner,
 		"feanor templates init SRC OUT",
 		"--spelling VALUE=INPUT:FORM",
+		"--exclude GLOB",
+		"`renamed`",
 		"feanor templates render OUT --compare SRC",
 		"--package-out",
 		"never a reason for `--force`",
