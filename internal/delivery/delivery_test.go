@@ -184,8 +184,8 @@ func TestHeadDoesNotUseTheLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusMethodNotAllowed {
-		t.Errorf("HEAD: %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusMethodNotAllowed || resp.Header.Get("Allow") != http.MethodGet {
+		t.Errorf("HEAD: %d, Allow %q", resp.StatusCode, resp.Header.Get("Allow"))
 	}
 	if code, _ := get(t, d.URL); code != http.StatusOK {
 		t.Errorf("GET after HEAD: %d", code)
