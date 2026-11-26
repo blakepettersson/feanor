@@ -195,3 +195,30 @@ func TestParseCodeowners(t *testing.T) {
 		t.Errorf("CatchAllOwner with an emptied catch-all = %q", got)
 	}
 }
+
+func TestOwnersOf(t *testing.T) {
+	rules := []CodeownersRule{{Pattern: "*", Owners: []string{"platform"}}, {Pattern: "/billing/", Owners: []string{"payments", "@alice"}}, {Pattern: "/vendor/", Owners: []string{}}}
+	c, err := NewClaim(FromGitHubCodeowners, AttrOwnersByPath, rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, _ := NewClaim(FromFeanor, AttrOwner, "payments")
+	claims := []Claim{owner, c}
+	for _, tc := range []struct{ path, want string }{
+		{"billing/api.go", "/billing/ payments,@alice"},
+		{"README.md", "* platform"},
+		{"vendor/x/y.go", "/vendor/ "},
+	} {
+		o, ok := OwnersOf(claims, tc.path)
+		if got := o.Rule.Pattern + " " + strings.Join(o.Rule.Owners, ","); !ok || !o.Matched || o.Source != FromGitHubCodeowners || got != tc.want {
+			t.Errorf("%s: %+v %v, want %s", tc.path, o, ok, tc.want)
+		}
+	}
+	if o, ok := OwnersOf([]Claim{owner}, "x"); ok {
+		t.Errorf("no rules recorded: %+v", o)
+	}
+	only, _ := NewClaim(FromGitHubCodeowners, AttrOwnersByPath, []CodeownersRule{{Pattern: "/docs/", Owners: []string{"writers"}}})
+	if o, ok := OwnersOf([]Claim{only}, "main.go"); !ok || o.Matched {
+		t.Errorf("no rule matching: %+v %v", o, ok)
+	}
+}

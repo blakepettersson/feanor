@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/blakepettersson/feanor/internal/catalog"
 	"github.com/blakepettersson/feanor/internal/catalog/postgres"
@@ -334,26 +335,77 @@ func TestDiscoverClaimsDraft(t *testing.T) {
 	}
 }
 
-// Without a database, serve scans into its in-memory catalog.
+// Without a database, serve scans into its in-memory catalog, and the tools
+// answer from what it found: search, a path's owners by CODEOWNERS, and
+// each source's claims.
 func TestServeDiscoversInMemory(t *testing.T) {
-	f := &fakeGitHub{orgs: map[string][]map[string]any{"acme": {ghRepo("R_1", "acme", "ledger")}, "acme-labs": {}}}
+	ledger := ghRepo("R_1", "acme", "ledger")
+	ledger["repositoryTopics"] = map[string]any{"nodes": []any{map[string]any{"topic": map[string]any{"name": "kafka"}}}}
+	f := &fakeGitHub{orgs: map[string][]map[string]any{"acme": {ledger, ghRepo("R_2", "acme", "web")}, "acme-labs": {}},
+		files: map[string]map[string]string{"ledger": {"head-R_1:.github/CODEOWNERS": "* @acme/ledger-team\n/billing/ @acme/Payments @alice\n"}}}
 	srv := httptest.NewServer(f)
 	defer srv.Close()
 	t.Setenv("FEANOR_DISCOVERY_TOKEN", "discovery-token")
 	cs := startStdioWith(t, "", t.TempDir(), "--templates", filepath.Join(repoRoot, "templates"),
 		"--discover", "github,org=acme,org=acme-labs,api="+srv.URL, "--discover-interval", "once")
+	type projects struct {
+		Projects []projectOut `json:"projects"`
+	}
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		got := call[struct {
-			Projects []projectOut `json:"projects"`
-		}](t, cs, "list_projects", nil).Projects
-		if len(got) == 1 && got[0].Name == "ledger" && got[0].RepoURL == "https://github.com/acme/ledger" {
-			return
+		got := call[projects](t, cs, "list_projects", nil).Projects
+		if len(got) == 2 {
+			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("list_projects = %+v, want the discovered ledger", got)
+			t.Fatalf("list_projects = %+v, want the discovered ledger and web", got)
 		}
 		time.Sleep(200 * time.Millisecond)
+	}
+
+	found := call[projects](t, cs, "list_projects", map[string]any{"query": "KAFKA ledger-team", "language": "go"}).Projects
+	if len(found) != 1 || found[0].Name != "ledger" || found[0].Owner != "ledger-team" || found[0].Namespace != "acme" ||
+		!strings.HasSuffix(found[0].ExternalID, ":R_1") || found[0].Description != "ledger service" || found[0].Language != "Go" || strings.Join(found[0].Topics, ",") != "kafka" {
+		t.Errorf("query = %+v", found)
+	}
+	if res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "list_projects", Arguments: map[string]any{"query": strings.Repeat("w ", 9)}}); err != nil || !res.IsError {
+		t.Errorf("a nine-word query: %+v, %v", res, err)
+	}
+
+	ctxOut := call[struct {
+		Found      bool `json:"found"`
+		PathOwners *struct {
+			Path   string   `json:"path"`
+			Owners []string `json:"owners"`
+			Rule   string   `json:"rule"`
+			Source string   `json:"source"`
+		} `json:"path_owners"`
+	}](t, cs, "get_context_for", map[string]any{"ref": "https://github.com/acme/ledger.git", "path": "billing/api.go"})
+	if po := ctxOut.PathOwners; !ctxOut.Found || po == nil || po.Path != "billing/api.go" || strings.Join(po.Owners, ",") != "payments,@alice" || po.Rule != "/billing/" || po.Source != "github.codeowners" {
+		t.Errorf("get_context_for with a path = %+v", ctxOut)
+	}
+
+	got := call[struct {
+		Project projectOut `json:"project"`
+		Claims  []struct {
+			Attribute string `json:"attribute"`
+			Source    string `json:"source"`
+			Value     any    `json:"value"`
+			Rules     int    `json:"rules"`
+			Chosen    bool   `json:"chosen"`
+		} `json:"claims"`
+		Conflicts []any `json:"conflicts"`
+	}](t, cs, "get_project", map[string]any{"id": found[0].ID})
+	var claims []string
+	for _, c := range got.Claims {
+		claims = append(claims, fmt.Sprintf("%s/%s=%v,%d,%v", c.Attribute, c.Source, c.Value, c.Rules, c.Chosen))
+	}
+	slices.Sort(claims)
+	want := "archived/github.repo=false,0,true description/github.repo=ledger service,0,true head/github.repo=head-R_1,0,true language/github.repo=Go,0,true " +
+		"name/github.repo=ledger,0,true owner/github.codeowners=ledger-team,0,true owners_by_path/github.codeowners=<nil>,2,true " +
+		"repo_url/github.repo=https://github.com/acme/ledger,0,true topics/github.repo=[kafka],0,true"
+	if strings.Join(claims, " ") != want || got.Conflicts == nil || len(got.Conflicts) != 0 {
+		t.Errorf("get_project claims:\n got %s\nwant %s\nconflicts %v", strings.Join(claims, " "), want, got.Conflicts)
 	}
 }
 

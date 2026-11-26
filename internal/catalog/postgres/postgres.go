@@ -300,6 +300,16 @@ func (s *Store) ListProjects(ctx context.Context, f catalog.Filter) ([]catalog.P
 	if f.TemplateVersion != "" {
 		add("template_version = $%d", f.TemplateVersion)
 	}
+	// Language and query fold as catalog.FoldASCII does: lower() under
+	// COLLATE "C" lowers A to Z only, whatever the database's collation.
+	if f.Language != "" {
+		add(`lower(language COLLATE "C") = $%d`, catalog.FoldASCII(f.Language))
+	}
+	for _, t := range f.Terms() {
+		add(`(strpos(lower(name COLLATE "C"), $%[1]d) > 0 OR strpos(lower(description COLLATE "C"), $%[1]d) > 0
+			OR strpos(lower(language COLLATE "C"), $%[1]d) > 0 OR strpos(lower(owner COLLATE "C"), $%[1]d) > 0
+			OR EXISTS (SELECT 1 FROM unnest(topics) AS t WHERE strpos(lower(t COLLATE "C"), $%[1]d) > 0))`, t)
+	}
 	if !f.IncludeGone {
 		add("state <> $%d", catalog.StateGone)
 	}
@@ -307,20 +317,16 @@ func (s *Store) ListProjects(ctx context.Context, f catalog.Filter) ([]catalog.P
 	args = append(args, f.EffectiveLimit())
 	q += fmt.Sprintf(" ORDER BY created_at DESC, name LIMIT $%d", len(args))
 
-	rows, err := s.pool.Query(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	var out []catalog.Project
-	for rows.Next() {
-		p, err := scan(rows)
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, q, args...)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
+		out, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (catalog.Project, error) { return scan(r) })
+		return err
+	})
+	return out, err
 }
 
 func (s *Store) AppendAudit(ctx context.Context, e catalog.AuditEvent) error {
