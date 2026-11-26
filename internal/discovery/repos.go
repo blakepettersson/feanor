@@ -29,6 +29,11 @@ type ghRepo struct {
 	PrimaryLanguage *struct {
 		Name string `json:"name"`
 	} `json:"primaryLanguage"`
+	DefaultBranchRef *struct {
+		Target struct {
+			OID string `json:"oid"`
+		} `json:"target"`
+	} `json:"defaultBranchRef"` // nil for an empty repository
 	RepositoryTopics struct {
 		Nodes []struct {
 			Topic struct {
@@ -61,7 +66,7 @@ func observation(host, org string, r ghRepo) (catalog.Observation, error) {
 	if r.ID == "" {
 		return catalog.Observation{}, fmt.Errorf("no node ID")
 	}
-	o := catalog.Observation{ExternalID: host + ":" + r.ID, Namespace: org}
+	o := catalog.Observation{ExternalID: host + ":" + r.ID, Namespace: org, Sources: []string{catalog.FromGitHubRepo}}
 	add := func(attr string, v any) error {
 		c, err := catalog.NewClaim(catalog.FromGitHubRepo, attr, v)
 		o.Claims = append(o.Claims, c)
@@ -95,6 +100,9 @@ func observation(host, org string, r ghRepo) (catalog.Observation, error) {
 	}
 	if len(topics) > 0 {
 		optional(catalog.AttrTopics, topics)
+	}
+	if r.DefaultBranchRef != nil && r.DefaultBranchRef.Target.OID != "" {
+		optional(catalog.AttrHead, r.DefaultBranchRef.Target.OID)
 	}
 	catalog.SortClaims(o.Claims)
 	return o, nil

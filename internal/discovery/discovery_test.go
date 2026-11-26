@@ -27,6 +27,20 @@ type fakeGitHub struct {
 	respond  func(n int, w http.ResponseWriter) bool
 	requests int
 	auth     []string
+	// files are repository files by repository name, then "head:path"
+	// (as a files query's expressions name them); fileRequests counts
+	// files queries.
+	files        map[string]map[string]string
+	fileRequests int
+	failFiles    bool
+	// failFileRequest fails only that files request (1-based; 0 fails
+	// none), with a status that isn't retried.
+	failFileRequest int
+	// forbidden repositories' files fail as GitHub fails a field the token
+	// can't read: null, with an error naming its path.
+	forbidden map[string]bool
+	// rateLimitFieldErr fails the files response's rateLimit field alone.
+	rateLimitFieldErr bool
 }
 
 func repoNode(id, name string, extra map[string]any) map[string]any {
@@ -51,22 +65,26 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Variables struct {
-			Org   string  `json:"org"`
-			After *string `json:"after"`
-		} `json:"variables"`
+		Query     string         `json:"query"`
+		Variables map[string]any `json:"variables"`
 	}
 	b, _ := io.ReadAll(r.Body)
 	if err := json.Unmarshal(b, &req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	repos, ok := f.orgs[req.Variables.Org]
+	if _, list := req.Variables["after"]; !list {
+		f.serveFiles(w, req.Variables)
+		return
+	}
+	org, _ := req.Variables["org"].(string)
+	after, _ := req.Variables["after"].(string)
+	repos, ok := f.orgs[org]
 	data := map[string]any{"rateLimit": map[string]any{"cost": 1, "remaining": 4999}, "organization": nil}
 	if ok {
 		start := 0
-		if req.Variables.After != nil {
-			_, _ = fmt.Sscan(*req.Variables.After, &start)
+		if after != "" {
+			_, _ = fmt.Sscan(after, &start)
 		}
 		end := min(start+f.pageSize, len(repos))
 		data["organization"] = map[string]any{"repositories": map[string]any{
@@ -75,6 +93,56 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}}
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+}
+
+// filesCost is what the fake charges for a files query, unlike a listing
+// page's 1, so a test can tell the two apart.
+const filesCost = 2
+
+// serveFiles answers a files query: each alias rN reads repository
+// vars["rNn"] at the expressions vars["rNa"] (answers.json) and
+// vars["rNc0".."rNc2"] (the CODEOWNERS paths).
+func (f *fakeGitHub) serveFiles(w http.ResponseWriter, vars map[string]any) {
+	f.fileRequests++
+	if f.fileRequests == f.failFileRequest {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if f.failFiles {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	data := map[string]any{"rateLimit": map[string]any{"cost": filesCost}}
+	var errs []any
+	for k, v := range vars {
+		alias, ok := strings.CutSuffix(k, "n")
+		if !ok || !strings.HasPrefix(alias, "r") {
+			continue
+		}
+		files := f.files[v.(string)]
+		file := func(expr any) any {
+			text, ok := files[expr.(string)]
+			if !ok {
+				return nil
+			}
+			return map[string]any{"__typename": "Blob", "text": text, "byteSize": len(text), "isBinary": false, "isTruncated": false}
+		}
+		data[alias] = map[string]any{
+			"answers": file(vars[alias+"a"]),
+			"co0":     file(vars[alias+"c0"]), "co1": file(vars[alias+"c1"]), "co2": file(vars[alias+"c2"]),
+		}
+		if f.forbidden[v.(string)] {
+			for _, field := range []string{"answers", "co0"} {
+				data[alias].(map[string]any)[field] = nil
+				errs = append(errs, map[string]any{"type": "FORBIDDEN", "message": "Resource not accessible", "path": []any{alias, field}})
+			}
+		}
+	}
+	if f.rateLimitFieldErr {
+		data["rateLimit"] = nil
+		errs = append(errs, map[string]any{"type": "INTERNAL", "message": "cost unavailable", "path": []any{"rateLimit"}})
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"data": data, "errors": errs})
 }
 
 func noSleep(context.Context, time.Duration) error { return nil }
@@ -113,7 +181,7 @@ func TestGitHubList(t *testing.T) {
 	if f.auth[0] != "Bearer tok" {
 		t.Errorf("Authorization = %q", f.auth[0])
 	}
-	p, _, err := catalog.ObserveProject(nil, nil, catalog.FromGitHubRepo, all[0], "prj_1", time.Now())
+	p, _, err := catalog.ObserveProject(nil, nil, all[0], "prj_1", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +189,7 @@ func TestGitHubList(t *testing.T) {
 		!slices.Equal(p.Topics, []string{"payments"}) || p.Namespace != "acme" {
 		t.Errorf("api = %+v", p)
 	}
-	if p, _, _ := catalog.ObserveProject(nil, nil, catalog.FromGitHubRepo, all[2], "prj_2", time.Now()); p.State != catalog.StateArchived {
+	if p, _, _ := catalog.ObserveProject(nil, nil, all[2], "prj_2", time.Now()); p.State != catalog.StateArchived {
 		t.Errorf("old = %+v", p)
 	}
 
@@ -247,6 +315,9 @@ func (stubConnector) Name() string             { return "github" }
 func (stubConnector) Source() string           { return catalog.FromGitHubRepo }
 func (stubConnector) Namespaces() []string     { return []string{"acme"} }
 func (stubConnector) ExternalIDPrefix() string { return "github.com:" }
+func (stubConnector) ReadFiles(context.Context, string, []catalog.Observation) (FilesRead, error) {
+	return FilesRead{Files: map[string]Files{}}, nil
+}
 func (c stubConnector) List(_ context.Context, _ string, page func([]catalog.Observation) error) (int, error) {
 	for _, p := range c.pages {
 		if err := page(p); err != nil {
@@ -318,6 +389,9 @@ func (nsConnector) Name() string             { return "github" }
 func (nsConnector) Source() string           { return catalog.FromGitHubRepo }
 func (c nsConnector) Namespaces() []string   { return c.namespaces }
 func (nsConnector) ExternalIDPrefix() string { return "github.com:" }
+func (nsConnector) ReadFiles(context.Context, string, []catalog.Observation) (FilesRead, error) {
+	return FilesRead{Files: map[string]Files{}}, nil
+}
 func (c nsConnector) List(ctx context.Context, ns string, _ func([]catalog.Observation) error) (int, error) {
 	*c.order = append(*c.order, ns)
 	return 0, ctx.Err()

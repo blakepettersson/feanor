@@ -186,8 +186,12 @@ func TestPostgresMigratesProjectsToClaims(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !reflect.DeepEqual(resolved, before[id]) || len(next) != len(mine) {
-			t.Errorf("%s: resolves to %+v, want %+v unchanged", id, resolved, before[id])
+		want := before[id]
+		if strings.TrimSpace(want.Owner) == "" {
+			want.Owner = "" // a blank owner is no owner: nothing claims it
+		}
+		if !reflect.DeepEqual(resolved, want) || len(next) != len(mine) {
+			t.Errorf("%s: resolves to %+v, want %+v", id, resolved, want)
 		}
 		for i, c := range next {
 			if !c.ObservedAt.Equal(cs[i].ObservedAt) {

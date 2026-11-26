@@ -1,0 +1,276 @@
+package discovery
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"strings"
+
+	"github.com/blakepettersson/feanor/internal/catalog"
+	"github.com/blakepettersson/feanor/internal/templates"
+)
+
+// Files is what a connector read from one repository's files: the claims
+// of the file sources, each listed in Sources even when the file is absent,
+// so an earlier claim from a deleted file goes.
+type Files struct {
+	Sources  []string
+	Claims   []catalog.Claim
+	Problems []string
+}
+
+// fileSources are the sources a repository's files make claims for.
+var fileSources = []string{catalog.FromGitHubAnswers, catalog.FromGitHubCodeowners}
+
+// codeownersPaths are where GitHub looks for CODEOWNERS, in its order: the
+// first one present is the one it uses.
+var codeownersPaths = []string{".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"}
+
+// maxAnswers bounds .feanor/answers.json, as templatise does when reading
+// one: a generated project's answers are a few KiB.
+const maxAnswers = 1 << 20
+
+// blob is a file as GraphQL returns it; Text is null for a binary file,
+// and cut short (IsTruncated) or null for a large one.
+type blob struct {
+	Typename    string  `json:"__typename"`
+	Text        *string `json:"text"`
+	ByteSize    int     `json:"byteSize"`
+	IsBinary    bool    `json:"isBinary"`
+	IsTruncated bool    `json:"isTruncated"`
+}
+
+// isBlob reports whether b is a file: a path naming a directory or a
+// submodule is another kind of object, which counts as no file there.
+func (b *blob) isBlob() bool { return b != nil && b.Typename == "Blob" }
+
+// readable is b's text, or why it can't be used.
+func (b *blob) readable(path string, limit int) (string, error) {
+	switch {
+	case b.IsBinary:
+		return "", fmt.Errorf("%s isn't text", path)
+	case b.IsTruncated || b.ByteSize > limit:
+		return "", fmt.Errorf("%s is %d bytes; the limit is %d", path, b.ByteSize, limit)
+	case b.Text == nil:
+		return "", fmt.Errorf("%s isn't text", path)
+	}
+	return *b.Text, nil
+}
+
+// repoFiles is one repository's files, as filesQuery returns them.
+type repoFiles struct {
+	Answers *blob `json:"answers"`
+	Co0     *blob `json:"co0"`
+	Co1     *blob `json:"co1"`
+	Co2     *blob `json:"co2"`
+}
+
+// fileClaims turns a repository's files into claims: answers.json's
+// template, and CODEOWNERS' owner and rules. An unusable file is described
+// in Problems and makes no claims, as if absent.
+func fileClaims(org string, f repoFiles) Files {
+	out := Files{Sources: fileSources}
+	add := func(source, attr string, v any) {
+		c, err := catalog.NewClaim(source, attr, v)
+		if err != nil {
+			out.Problems = append(out.Problems, err.Error())
+			return
+		}
+		out.Claims = append(out.Claims, c)
+	}
+	if f.Answers.isBlob() {
+		if t, err := answersClaim(f.Answers); err != nil {
+			out.Problems = append(out.Problems, err.Error())
+		} else {
+			add(catalog.FromGitHubAnswers, catalog.AttrTemplate, t)
+		}
+	}
+	for i, b := range []*blob{f.Co0, f.Co1, f.Co2} {
+		if !b.isBlob() {
+			continue
+		}
+		rules, problems, err := codeownersRules(org, codeownersPaths[i], b)
+		out.Problems = append(out.Problems, problems...)
+		if err != nil {
+			out.Problems = append(out.Problems, err.Error())
+			break
+		}
+		if len(rules) > 0 {
+			add(catalog.FromGitHubCodeowners, catalog.AttrOwnersByPath, rules)
+		}
+		if owner := catalog.CatchAllOwner(rules); owner != "" {
+			add(catalog.FromGitHubCodeowners, catalog.AttrOwner, owner)
+		}
+		break // GitHub uses the first CODEOWNERS it finds
+	}
+	return out
+}
+
+func answersClaim(b *blob) (catalog.TemplateClaim, error) {
+	text, err := b.readable(templates.AnswersPath, maxAnswers)
+	if err != nil {
+		return catalog.TemplateClaim{}, err
+	}
+	var a templates.Answers
+	if err := json.Unmarshal([]byte(text), &a); err != nil {
+		return catalog.TemplateClaim{}, fmt.Errorf("%s isn't valid JSON: %w", templates.AnswersPath, err)
+	}
+	if a.Template == "" {
+		return catalog.TemplateClaim{}, fmt.Errorf("%s names no template", templates.AnswersPath)
+	}
+	return catalog.TemplateClaim{Name: a.Template, Version: a.Version, Digest: a.Digest, Inputs: a.Inputs}, nil
+}
+
+// codeownersRules parses the CODEOWNERS at path; problems are the lines
+// left out, as GitHub leaves them out too.
+func codeownersRules(org, path string, b *blob) (rules []catalog.CodeownersRule, problems []string, err error) {
+	text, err := b.readable(path, catalog.MaxCodeownersBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	rules, skipped, err := catalog.ParseCodeowners([]byte(text))
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", path, err)
+	}
+	for _, p := range skipped {
+		problems = append(problems, path+": "+p)
+	}
+	for i := range rules {
+		for j, o := range rules[i].Owners {
+			rules[i].Owners[j] = ownerName(org, o)
+		}
+	}
+	return rules, problems, nil
+}
+
+// ownerName is a CODEOWNERS owner as the catalog names owners: a team of
+// the org being scanned is its bare name ("@acme/payments" in acme is
+// "payments"; GitHub's team slugs are lower case, and it matches them
+// regardless of case), as Feanor's owner input names it, so the two compare; any
+// other owner (a user, another org's team, an email) stays as written.
+func ownerName(org, owner string) string {
+	if team, ok := strings.CutPrefix(owner, "@"); ok {
+		if o, name, ok := strings.Cut(team, "/"); ok && strings.EqualFold(o, org) && name != "" {
+			return strings.ToLower(name)
+		}
+	}
+	return owner
+}
+
+// filesBatch is how many repositories one files query reads. Each costs a
+// little of the query's node budget; 20 keeps a query well under it.
+const filesBatch = 20
+
+// FilesRead is what ReadFiles read: Files by external ID, and what the
+// reads cost (GraphQL points for GitHub).
+type FilesRead struct {
+	Files map[string]Files
+	Cost  int
+}
+
+// ReadFiles reads the files of repos (observations from List, which carry
+// each repository's name and head) at their head commit, by external ID. A
+// repository missing from the result couldn't be read: its head isn't
+// recorded, so the next scan tries again. A repository GitHub reports an
+// error for is left out alone, and a failed batch doesn't stop the ones
+// after it.
+func (g GitHub) ReadFiles(ctx context.Context, org string, repos []catalog.Observation) (FilesRead, error) {
+	out := FilesRead{Files: map[string]Files{}}
+	var errs []error
+	for start := 0; start < len(repos); start += filesBatch {
+		batch := repos[start:min(start+filesBatch, len(repos))]
+		query, vars, ids := filesQuery(org, batch)
+		if len(ids) == 0 {
+			continue
+		}
+		var data map[string]json.RawMessage
+		fieldErrs, err := g.graphqlPartial(ctx, query, vars, &data, true)
+		if err != nil {
+			if ctx.Err() != nil {
+				return out, err
+			}
+			errs = append(errs, err)
+			continue
+		}
+		// A repository with an error anywhere in its files (one the token
+		// can't read, or one gone since listing) is left out whole: a field
+		// that failed reads as null, which would otherwise mean the file is
+		// absent and drop its claims.
+		failed := map[string]bool{}
+		for _, e := range fieldErrs {
+			alias, _ := e.Path[0].(string)
+			switch id, ok := ids[alias]; {
+			case failed[alias]: // its first error is reported already
+			case ok:
+				errs = append(errs, fmt.Errorf("repository %s: %s", id, e.Message))
+				failed[alias] = true
+			default:
+				// Not a repository's field (rateLimit): say so, rather than
+				// read its null as nothing.
+				errs = append(errs, fmt.Errorf("github graphql: %v: %s", e.Path, e.Message))
+			}
+		}
+		maps.DeleteFunc(ids, func(alias, _ string) bool { return failed[alias] })
+		var rl rateLimit
+		if err := json.Unmarshal(data["rateLimit"], &rl); err == nil {
+			out.Cost += rl.Cost
+		}
+		for alias, id := range ids {
+			var f *repoFiles
+			if err := json.Unmarshal(data[alias], &f); err != nil {
+				errs = append(errs, fmt.Errorf("repository %s: %w", id, err))
+				continue
+			}
+			if f != nil {
+				out.Files[id] = fileClaims(org, *f)
+			}
+		}
+	}
+	return out, errors.Join(errs...)
+}
+
+// filesQuery reads each repository's files at its head commit, one aliased
+// repository field per repository; every value is a variable, never
+// spliced into the query. ids maps each alias to its external ID.
+func filesQuery(org string, repos []catalog.Observation) (query string, vars map[string]any, ids map[string]string) {
+	vars = map[string]any{"org": org}
+	ids = map[string]string{}
+	var params, fields strings.Builder
+	params.WriteString("$org: String!")
+	for i, o := range repos {
+		name, head := catalog.ObservedName(o), observedHead(o)
+		if name == "" || head == "" {
+			continue
+		}
+		alias := fmt.Sprintf("r%d", i)
+		ids[alias] = o.ExternalID
+		vars[alias+"n"] = name
+		vars[alias+"a"] = head + ":" + templates.AnswersPath
+		fmt.Fprintf(&params, ", $%sn: String!, $%sa: String!", alias, alias)
+		fmt.Fprintf(&fields, "  %s: repository(owner: $org, name: $%sn) {\n    answers: object(expression: $%sa) { ...blob }\n", alias, alias, alias)
+		for j, p := range codeownersPaths {
+			v := fmt.Sprintf("%sc%d", alias, j)
+			vars[v] = head + ":" + p
+			fmt.Fprintf(&params, ", $%s: String!", v)
+			fmt.Fprintf(&fields, "    co%d: object(expression: $%s) { ...blob }\n", j, v)
+		}
+		fields.WriteString("  }\n")
+	}
+	query = "query(" + params.String() + ") {\n" + fields.String() + "  rateLimit { cost }\n}\n" +
+		"fragment blob on GitObject { __typename ... on Blob { text byteSize isBinary isTruncated } }"
+	return query, vars, ids
+}
+
+// observedHead is the head commit o claims, or "".
+func observedHead(o catalog.Observation) string {
+	for _, c := range o.Claims {
+		if c.Attribute == catalog.AttrHead {
+			var s string
+			_ = json.Unmarshal(c.Value, &s)
+			return s
+		}
+	}
+	return ""
+}

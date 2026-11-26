@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -10,12 +12,12 @@ import (
 	"github.com/blakepettersson/feanor/internal/catalog"
 )
 
-// Observe records a page of observed repositories from source in one
-// transaction: each matched to its project (catalog.ObserveProject) or
-// added, and skipped when another live project has its name. A fixed number
-// of statements, however long the page.
-func (s *Store) Observe(ctx context.Context, source string, page []catalog.Observation, now time.Time) ([]catalog.Skipped, error) {
-	skipped := []catalog.Skipped{}
+// Observe records a page of observed repositories in one transaction: each
+// matched to its project (catalog.ObserveProject), to a draft it was pushed
+// from (catalog.ClaimsDraft), or added, and skipped when another live
+// project has its name. A fixed number of statements, however long the page.
+func (s *Store) Observe(ctx context.Context, page []catalog.Observation, now time.Time) (catalog.ObserveResult, error) {
+	res := catalog.ObserveResult{Skipped: []catalog.Skipped{}, Linked: []catalog.Project{}}
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		// Expired drafts go first, as in PutProject: the holders query below
 		// doesn't see them, but the unique name index does, so one left in
@@ -29,13 +31,16 @@ func (s *Store) Observe(ctx context.Context, source string, page []catalog.Obser
 			urls = append(urls, strings.ToLower(strings.TrimRight(catalog.ObservedURL(o), "/")))
 			names = append(names, strings.ToLower(catalog.ObservedName(o)))
 		}
-		// The projects these repositories are, locked so a concurrent
-		// create or link resolves after this write, not from the same claims.
+		// The projects these repositories are, and every live project
+		// holding one of their names (a draft among them may be claimed),
+		// locked so a concurrent create or link resolves after this write,
+		// not from the same claims.
 		rows, err := tx.Query(ctx, `
 			SELECT `+cols+` FROM projects
 			WHERE external_id = ANY($1)
 			   OR (external_id IS NULL AND state <> $3 AND lower(rtrim(repo_url, '/')) = ANY($2))
-			FOR UPDATE`, extIDs, urls, catalog.StateClient)
+			   OR (lower(name) = ANY($4) AND `+visible+`)
+			FOR UPDATE`, extIDs, urls, catalog.StateClient, names)
 		if err != nil {
 			return err
 		}
@@ -44,42 +49,44 @@ func (s *Store) Observe(ctx context.Context, source string, page []catalog.Obser
 			return err
 		}
 		ids := make([]string, 0, len(found))
+		holders := map[string]string{} // lower(name) -> the live project holding it
+		byID := map[string]catalog.Project{}
 		for _, p := range found {
 			ids = append(ids, p.ID)
+			byID[p.ID] = p
+			if !p.Expired(now) {
+				holders[strings.ToLower(p.Name)] = p.ID
+			}
 		}
 		current, err := claims(ctx, tx, ids, true)
 		if err != nil {
 			return err
 		}
-		// Who holds each name now, to skip a repository whose name another
-		// project has instead of failing the page on the unique index.
-		holders := map[string]string{}
-		rows, err = tx.Query(ctx, `SELECT lower(name), id FROM projects WHERE lower(name) = ANY($1) AND `+visible, names)
-		if err != nil {
-			return err
-		}
-		var name, id string
-		if _, err := pgx.ForEachRow(rows, []any{&name, &id}, func() error { holders[name] = id; return nil }); err != nil {
-			return err
-		}
 
 		var write []catalog.Project
-		var stillThere []string
-		written := map[string][]catalog.Claim{}
+		var confirmIDs, confirmSources []string
+		written := map[string]map[string][]catalog.Claim{} // source -> project -> its claims
 		for _, o := range page {
 			existing := match(found, o)
+			if existing == nil {
+				if h, ok := byID[holders[strings.ToLower(catalog.ObservedName(o))]]; ok && catalog.ClaimsDraft(h, current[h.ID], o, now) {
+					existing = &h
+				}
+			}
 			id := catalog.NewID()
 			if existing != nil {
 				id = existing.ID
 			}
-			p, cs, err := catalog.ObserveProject(existing, current[id], source, o, id, now)
+			p, cs, err := catalog.ObserveProject(existing, current[id], o, id, now)
 			if err != nil {
 				return err
 			}
 			if h, ok := holders[strings.ToLower(p.Name)]; ok && h != p.ID {
-				skipped = append(skipped, catalog.Skipped{ExternalID: o.ExternalID, Name: p.Name, Reason: catalog.NameTaken(p.Name, h)})
+				res.Skipped = append(res.Skipped, catalog.Skipped{ExternalID: o.ExternalID, Name: p.Name, Reason: catalog.NameTaken(p.Name, h)})
 				if existing != nil {
-					stillThere = append(stillThere, existing.ID)
+					for _, src := range o.Sources {
+						confirmIDs, confirmSources = append(confirmIDs, existing.ID), append(confirmSources, src)
+					}
 				}
 				continue
 			}
@@ -89,13 +96,28 @@ func (s *Store) Observe(ctx context.Context, source string, page []catalog.Obser
 			if existing != nil && holders[strings.ToLower(existing.Name)] == existing.ID {
 				delete(holders, strings.ToLower(existing.Name))
 			}
+			if existing != nil && existing.State == catalog.StateClient {
+				res.Linked = append(res.Linked, p)
+			}
 			holders[strings.ToLower(p.Name)] = p.ID
 			write = append(write, p)
-			written[p.ID] = cs
+			sources := o.Sources
+			if existing != nil && len(current[id]) == 0 {
+				sources = append(slices.Clone(sources), catalog.FromFeanor) // ObserveProject seeded these
+			}
+			for _, src := range sources {
+				if written[src] == nil {
+					written[src] = map[string][]catalog.Claim{}
+				}
+				written[src][p.ID] = cs
+			}
 		}
 		// A recorded repository skipped for its new name is still there:
 		// confirm what it said before, so it isn't marked gone.
-		if _, err := tx.Exec(ctx, `UPDATE claims SET confirmed_at = $1 WHERE project_id = ANY($2) AND source = $3`, now, stillThere, source); err != nil {
+		if _, err := tx.Exec(ctx, `
+			UPDATE claims c SET confirmed_at = $1
+			FROM unnest($2::text[], $3::text[]) AS u(p, s)
+			WHERE c.project_id = u.p AND c.source = u.s`, now, confirmIDs, confirmSources); err != nil {
 			return err
 		}
 		if len(write) == 0 {
@@ -104,12 +126,43 @@ func (s *Store) Observe(ctx context.Context, source string, page []catalog.Obser
 		if err := upsertProjects(ctx, tx, write); err != nil {
 			return err
 		}
-		return replaceClaims(ctx, tx, source, written)
+		// One delete and insert per source, however many projects.
+		for _, src := range slices.Sorted(maps.Keys(written)) {
+			if err := replaceClaims(ctx, tx, src, written[src]); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
-		return nil, err
+		return catalog.ObserveResult{}, err
 	}
-	return skipped, nil
+	return res, nil
+}
+
+// CurrentClaims returns, by external ID, the projects' claims of attribute
+// from source: what discovery compares a new observation with.
+func (s *Store) CurrentClaims(ctx context.Context, externalIDs []string, source, attribute string) (map[string]catalog.Claim, error) {
+	out := map[string]catalog.Claim{}
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT p.external_id, c.attribute, c.source, c.value, c.confidence, c.observed_at, c.confirmed_at
+			FROM claims c JOIN projects p ON p.id = c.project_id
+			WHERE p.external_id = ANY($1) AND c.source = $2 AND c.attribute = $3`, externalIDs, source, attribute)
+		if err != nil {
+			return err
+		}
+		var ext string
+		var c catalog.Claim
+		var value []byte
+		_, err = pgx.ForEachRow(rows, []any{&ext, &c.Attribute, &c.Source, &value, &c.Confidence, &c.ObservedAt, &c.ConfirmedAt}, func() error {
+			c.Value = slices.Clone(value)
+			out[ext] = c
+			return nil
+		})
+		return err
+	})
+	return out, err
 }
 
 // match is MemoryStore.match over the projects a page's query found.

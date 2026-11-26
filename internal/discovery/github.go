@@ -59,6 +59,7 @@ const reposQuery = `query($org: String!, $after: String) {
       nodes {
         id name url description isArchived isFork visibility
         primaryLanguage { name }
+        defaultBranchRef { target { oid } }
         repositoryTopics(first: 20) { nodes { topic { name } } }
       }
     }
@@ -76,15 +77,19 @@ func (g GitHub) List(ctx context.Context, org string, page func([]catalog.Observ
 	points := 0
 	after := ""
 	for {
-		var r reposResponse
-		if err := g.query(ctx, org, after, &r); err != nil {
+		vars := map[string]any{"org": org, "after": nil}
+		if after != "" {
+			vars["after"] = after
+		}
+		var r reposData
+		if err := g.graphql(ctx, reposQuery, vars, &r); err != nil {
 			return points, err
 		}
-		points += r.Data.RateLimit.Cost
-		if r.Data.Organization == nil {
+		points += r.RateLimit.Cost
+		if r.Organization == nil {
 			return points, fmt.Errorf("org %q not found, or the token can't see it", org)
 		}
-		repos := r.Data.Organization.Repositories
+		repos := r.Organization.Repositories
 		obs, problems := observe(host, org, repos.Nodes, g.Filter)
 		for _, p := range problems {
 			// One malformed repository mustn't stop the scan; it is left
@@ -101,63 +106,96 @@ func (g GitHub) List(ctx context.Context, org string, page func([]catalog.Observ
 	}
 }
 
-type reposResponse struct {
-	Data struct {
-		Organization *struct {
-			Repositories struct {
-				PageInfo struct {
-					HasNextPage bool   `json:"hasNextPage"`
-					EndCursor   string `json:"endCursor"`
-				} `json:"pageInfo"`
-				Nodes []ghRepo `json:"nodes"`
-			} `json:"repositories"`
-		} `json:"organization"`
-		RateLimit struct {
-			Cost      int `json:"cost"`
-			Remaining int `json:"remaining"`
-		} `json:"rateLimit"`
-	} `json:"data"`
-	Errors []gqlError `json:"errors"`
+type reposData struct {
+	Organization *struct {
+		Repositories struct {
+			PageInfo struct {
+				HasNextPage bool   `json:"hasNextPage"`
+				EndCursor   string `json:"endCursor"`
+			} `json:"pageInfo"`
+			Nodes []ghRepo `json:"nodes"`
+		} `json:"repositories"`
+	} `json:"organization"`
+	RateLimit rateLimit `json:"rateLimit"`
+}
+
+type rateLimit struct {
+	Cost      int `json:"cost"`
+	Remaining int `json:"remaining"`
+}
+
+// gqlResponse is every GraphQL response: data, whose shape is the query's,
+// and errors.
+type gqlResponse struct {
+	Data   json.RawMessage `json:"data"`
+	Errors []gqlError      `json:"errors"`
 }
 
 type gqlError struct {
 	Type    string `json:"type"`
 	Message string `json:"message"`
+	// Path is the field that failed, from the query's root: an error in
+	// one aliased field leaves the others' data good.
+	Path []any `json:"path"`
 }
 
 // maxAttempts bounds the requests for one page: the first and its retries.
 const maxAttempts = 4
 
-func (g GitHub) query(ctx context.Context, org, after string, out *reposResponse) error {
+// graphql runs query with vars and decodes its data into out, retrying as
+// decide says.
+func (g GitHub) graphql(ctx context.Context, query string, vars map[string]any, out any) error {
+	_, err := g.graphqlPartial(ctx, query, vars, out, false)
+	return err
+}
+
+// graphqlPartial is graphql that, when partial, accepts a response whose
+// errors each name a field (Path): data is decoded, and those errors are
+// returned for the caller to drop their fields. Any other error fails the
+// request as in graphql.
+func (g GitHub) graphqlPartial(ctx context.Context, query string, vars map[string]any, out any, partial bool) ([]gqlError, error) {
 	endpoint, err := graphQLURL(g.API)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	vars := map[string]any{"org": org, "after": nil}
-	if after != "" {
-		vars["after"] = after
-	}
-	body, err := json.Marshal(map[string]any{"query": reposQuery, "variables": vars})
+	body, err := json.Marshal(map[string]any{"query": query, "variables": vars})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for attempt := 1; ; attempt++ {
 		status, header, data, err := g.post(ctx, endpoint, body)
-		*out = reposResponse{}
+		var r gqlResponse
 		if err == nil && status == http.StatusOK {
-			if err := json.Unmarshal(data, out); err != nil {
-				return fmt.Errorf("github graphql: decode: %w", err)
+			if err := json.Unmarshal(data, &r); err != nil {
+				return nil, fmt.Errorf("github graphql: decode: %w", err)
 			}
 		}
-		wait, retry, ferr := decide(status, header, out.Errors, err, attempt, data)
+		fatal, fieldErrs := r.Errors, []gqlError(nil)
+		if partial && len(r.Data) > 0 && string(r.Data) != "null" {
+			fatal = nil
+			for _, e := range r.Errors {
+				if len(e.Path) > 0 && e.Type != "RATE_LIMITED" {
+					fieldErrs = append(fieldErrs, e)
+				} else {
+					fatal = append(fatal, e)
+				}
+			}
+		}
+		wait, retry, ferr := decide(status, header, fatal, err, attempt, data)
 		if ferr == nil {
-			return nil
+			if len(r.Data) == 0 || string(r.Data) == "null" {
+				return nil, errors.New("github graphql: no data")
+			}
+			if err := json.Unmarshal(r.Data, out); err != nil {
+				return nil, fmt.Errorf("github graphql: decode: %w", err)
+			}
+			return fieldErrs, nil
 		}
 		if !retry {
-			return ferr
+			return nil, ferr
 		}
 		if err := g.sleep(ctx, wait); err != nil {
-			return errors.Join(ferr, err)
+			return nil, errors.Join(ferr, err)
 		}
 	}
 }

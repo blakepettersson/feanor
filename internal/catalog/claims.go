@@ -52,6 +52,12 @@ const (
 	AttrLanguage    = "language"    // a string: the repository's primary language
 	AttrTopics      = "topics"      // a []string
 	AttrArchived    = "archived"    // a bool
+	// AttrHead is the commit the repository's default branch points at, so
+	// discovery re-reads its files only when it moved.
+	AttrHead = "head" // a string
+	// AttrOwnersByPath is the repository's CODEOWNERS rules, in file order,
+	// for owners of a path (MatchCodeowners).
+	AttrOwnersByPath = "owners_by_path" // a []CodeownersRule
 )
 
 // Bounds on claim values, which come from repositories anyone with push
@@ -85,16 +91,19 @@ var precedence = map[string][]string{
 	AttrOwner:    {FromUser, FromBackstage, FromGitHubCodeowners, FromFeanor, FromGitHubTeams},
 	AttrTemplate: {FromGitHubAnswers, FromFeanor},
 	// What the repository says about itself; a person can still overrule it.
-	AttrDescription: {FromUser, FromBackstage, FromGitHubRepo},
-	AttrLanguage:    {FromGitHubRepo},
-	AttrTopics:      {FromGitHubRepo},
-	AttrArchived:    {FromGitHubRepo},
+	AttrDescription:  {FromUser, FromBackstage, FromGitHubRepo},
+	AttrLanguage:     {FromGitHubRepo},
+	AttrTopics:       {FromGitHubRepo},
+	AttrArchived:     {FromGitHubRepo},
+	AttrHead:         {FromGitHubRepo},
+	AttrOwnersByPath: {FromGitHubCodeowners},
 }
 
-// kinds is the Go type of each attribute's value.
+// kinds is the Go type of each attribute's value, as %T prints it.
 var kinds = map[string]string{
 	AttrName: "string", AttrOwner: "string", AttrRepoURL: "string", AttrDescription: "string", AttrLanguage: "string",
-	AttrTemplate: "TemplateClaim", AttrTopics: "[]string", AttrArchived: "bool",
+	AttrHead: "string", AttrTemplate: "catalog.TemplateClaim", AttrTopics: "[]string", AttrArchived: "bool",
+	AttrOwnersByPath: "[]catalog.CodeownersRule",
 }
 
 // conflicted are the attributes whose disagreements Resolve reports: the
@@ -130,8 +139,8 @@ func NewClaim(source, attribute string, value any) (Claim, error) {
 	if !slices.Contains(precedence[attribute], source) {
 		return Claim{}, fmt.Errorf("source %q can't claim %q", source, attribute)
 	}
-	if got := fmt.Sprintf("%T", value); strings.TrimPrefix(got, "catalog.") != kinds[attribute] {
-		return Claim{}, fmt.Errorf("a %s claim is a %s, not a %s", attribute, kinds[attribute], got)
+	if got := fmt.Sprintf("%T", value); got != kinds[attribute] {
+		return Claim{}, fmt.Errorf("a %s claim is a %s, not a %s", attribute, strings.TrimPrefix(kinds[attribute], "catalog."), strings.TrimPrefix(got, "catalog."))
 	}
 	switch v := value.(type) {
 	case string:
@@ -151,6 +160,22 @@ func NewClaim(source, attribute string, value any) (Claim, error) {
 			}
 		}
 	case bool:
+	case []CodeownersRule:
+		v = slices.Clone(v) // normalised below, without changing the caller's
+		value = v
+		if len(v) == 0 || len(v) > MaxCodeownersRules {
+			return Claim{}, fmt.Errorf("%s claim from %s has %d rules; want 1 to %d", attribute, source, len(v), MaxCodeownersRules)
+		}
+		for i, r := range v {
+			if r.Pattern == "" || len(r.Pattern) > maxClaimString || len(r.Owners) > maxClaimTopics ||
+				slices.ContainsFunc(r.Owners, func(o string) bool { return strings.TrimSpace(o) == "" || len(o) > maxClaimString }) {
+				return Claim{}, fmt.Errorf("%s claim from %s: rule %d is empty or oversized", attribute, source, i+1)
+			}
+			// No owners is a rule too (it unsets them); one spelling of it.
+			if r.Owners == nil {
+				v[i].Owners = []string{}
+			}
+		}
 	case TemplateClaim:
 		if v.Name == "" {
 			return Claim{}, fmt.Errorf("template claim from %s has no name", source)
@@ -356,19 +381,19 @@ func Resolve(claims []Claim) Resolution {
 	return r
 }
 
-// Apply returns p with its claimed fields set to the chosen values. A field
-// with no claim, or one whose value this release can't read, keeps p's
-// value: rows written before claims existed have none.
+// Apply returns p with its claimed fields set to the chosen values. Name
+// and repo URL keep p's value when nothing claims them (every project has
+// them); every other field is cleared, since its last claim going (a
+// CODEOWNERS or answers.json deleted) means no source says it any more. A
+// value this release can't read keeps p's.
 func (r Resolution) Apply(p Project) Project {
-	for attr, field := range map[string]*string{AttrName: &p.Name, AttrOwner: &p.Owner, AttrRepoURL: &p.RepoURL} {
+	for attr, field := range map[string]*string{AttrName: &p.Name, AttrRepoURL: &p.RepoURL} {
 		var s string
 		if c, ok := r.Chosen[attr]; ok && json.Unmarshal(c.Value, &s) == nil && s != "" {
 			*field = s
 		}
 	}
-	// Description and language are claimed in full or not at all, so no
-	// claim means none, not "keep the old one".
-	for attr, field := range map[string]*string{AttrDescription: &p.Description, AttrLanguage: &p.Language} {
+	for attr, field := range map[string]*string{AttrOwner: &p.Owner, AttrDescription: &p.Description, AttrLanguage: &p.Language} {
 		var s string
 		if c, ok := r.Chosen[attr]; ok && json.Unmarshal(c.Value, &s) == nil {
 			*field = s
@@ -385,6 +410,8 @@ func (r Resolution) Apply(p Project) Project {
 	var t TemplateClaim
 	if c, ok := r.Chosen[AttrTemplate]; ok && json.Unmarshal(c.Value, &t) == nil && t.Name != "" {
 		p.TemplateName, p.TemplateVersion, p.TemplateDigest, p.Inputs = t.Name, t.Version, t.Digest, t.Inputs
+	} else if !ok && p.TemplateName != "" {
+		p.TemplateName, p.TemplateVersion, p.TemplateDigest, p.Inputs = "", "", "", nil
 	}
 	// Archived is a state; a draft or a gone project keeps its own.
 	var archived bool

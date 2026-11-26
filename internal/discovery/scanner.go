@@ -6,6 +6,7 @@ package discovery
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"slices"
@@ -17,7 +18,11 @@ import (
 // Store is what the scanner needs of the catalog. Both catalog stores
 // implement it: MemoryStore's lease is a mutex, Postgres' an advisory lock.
 type Store interface {
-	Observe(ctx context.Context, source string, page []catalog.Observation, now time.Time) ([]catalog.Skipped, error)
+	Observe(ctx context.Context, page []catalog.Observation, now time.Time) (catalog.ObserveResult, error)
+	// CurrentClaims returns, by external ID, what source claims of
+	// attribute about those repositories now.
+	CurrentClaims(ctx context.Context, externalIDs []string, source, attribute string) (map[string]catalog.Claim, error)
+	AppendAudit(ctx context.Context, e catalog.AuditEvent) error
 	FinishScan(ctx context.Context, scan catalog.Scan) (gone int, err error)
 	// LastScans is when connector last scanned namespace, at all and to the end.
 	LastScans(ctx context.Context, connector, namespace string) (catalog.ScanTimes, error)
@@ -37,16 +42,23 @@ type Connector interface {
 	// order, and returns what listing cost (GraphQL points for GitHub). An
 	// error from page stops it.
 	List(ctx context.Context, namespace string, page func([]catalog.Observation) error) (cost int, err error)
+	// ReadFiles reads the files of repos, observations List made, at their
+	// head commits, by external ID, and what that cost. A repository it
+	// couldn't read is left out, and its files are read again next scan.
+	ReadFiles(ctx context.Context, namespace string, repos []catalog.Observation) (FilesRead, error)
 }
 
 // Result is one connector's scan of one namespace.
 type Result struct {
 	Connector, Namespace string
 	Listed, Skipped      int
-	Gone                 int
-	Cost                 int
-	Complete             bool
-	Err                  error
+	// Read is how many repositories' files were read: those whose head
+	// moved since the last scan. Linked is how many drafts were claimed.
+	Read, Linked int
+	Gone         int
+	Cost         int
+	Complete     bool
+	Err          error
 }
 
 // ErrBusy means another replica holds the scan lease.
@@ -139,18 +151,28 @@ func (s Scanner) scan(ctx context.Context, c Connector, ns string) Result {
 	r := Result{Connector: c.Name(), Namespace: ns}
 	started := s.now()
 	s.log().Info("discovery: scan started", "connector", r.Connector, "namespace", ns)
-	r.Cost, r.Err = c.List(ctx, ns, func(page []catalog.Observation) error {
-		skipped, err := s.Store.Observe(ctx, c.Source(), page, s.now())
+	var listCost int
+	listCost, r.Err = c.List(ctx, ns, func(page []catalog.Observation) error {
+		page, err := s.withFiles(ctx, c, ns, page, &r)
+		if err != nil {
+			return err
+		}
+		res, err := s.Store.Observe(ctx, page, s.now())
 		if err != nil {
 			return err
 		}
 		r.Listed += len(page)
-		r.Skipped += len(skipped)
-		for _, sk := range skipped {
+		r.Skipped += len(res.Skipped)
+		r.Linked += len(res.Linked)
+		for _, sk := range res.Skipped {
 			s.log().Warn("discovery: repository skipped", "connector", r.Connector, "namespace", ns, "repository", sk.Name, "reason", sk.Reason)
+		}
+		for _, p := range res.Linked {
+			s.linked(ctx, p)
 		}
 		return nil
 	})
+	r.Cost += listCost // after List: its page callback adds the files' cost
 	r.Complete = r.Err == nil
 	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
 	defer cancel()
@@ -160,7 +182,7 @@ func (s Scanner) scan(ctx context.Context, c Connector, ns string) Result {
 	})
 	r.Gone = gone
 	r.Err = errors.Join(r.Err, err)
-	attrs := []any{"connector", r.Connector, "namespace", ns, "listed", r.Listed, "skipped", r.Skipped, "gone", r.Gone, "cost", r.Cost, "complete", r.Complete}
+	attrs := []any{"connector", r.Connector, "namespace", ns, "listed", r.Listed, "read", r.Read, "skipped", r.Skipped, "linked", r.Linked, "gone", r.Gone, "cost", r.Cost, "complete", r.Complete}
 	if r.Err != nil {
 		s.log().Error("discovery: scan ended early; nothing is marked gone on its strength", append(attrs, "err", r.Err)...)
 	} else {
@@ -204,3 +226,93 @@ func (s Scanner) Run(ctx context.Context, interval time.Duration) {
 // OnceLimit bounds a scan that has no interval to stay within (interval 0,
 // or feanor discover).
 const OnceLimit = 30 * time.Minute
+
+// withFiles adds file claims to page for the repositories whose head moved
+// since the last scan; the rest keep the file claims they have. A failed
+// read is logged and costs nothing but freshness: those repositories'
+// heads aren't recorded, so the next scan reads them again.
+func (s Scanner) withFiles(ctx context.Context, c Connector, ns string, page []catalog.Observation, r *Result) ([]catalog.Observation, error) {
+	ids := make([]string, 0, len(page))
+	for _, o := range page {
+		ids = append(ids, o.ExternalID)
+	}
+	known, err := s.Store.CurrentClaims(ctx, ids, c.Source(), catalog.AttrHead)
+	if err != nil {
+		return nil, err
+	}
+	changed := changedHeads(page, known)
+	if len(changed) == 0 {
+		return page, nil
+	}
+	read, err := c.ReadFiles(ctx, ns, changed)
+	r.Cost += read.Cost
+	files := read.Files
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		s.log().Warn("discovery: reading files failed in part; repositories not read are tried again next scan", "connector", c.Name(), "namespace", ns, "repositories", len(changed), "read", len(files), "err", err)
+	}
+	r.Read += len(files)
+	for id, f := range files {
+		for _, p := range f.Problems {
+			s.log().Warn("discovery: file left out", "connector", c.Name(), "namespace", ns, "repository", id, "problem", p)
+		}
+	}
+	return mergeFiles(page, changed, files), nil
+}
+
+// changedHeads is the repositories in page whose head differs from the one
+// recorded (known, by external ID): new ones, and ones pushed to since.
+func changedHeads(page []catalog.Observation, known map[string]catalog.Claim) []catalog.Observation {
+	var out []catalog.Observation
+	for _, o := range page {
+		head := observedHead(o)
+		if head == "" {
+			continue // an empty repository: no files to read
+		}
+		var was string
+		if k, ok := known[o.ExternalID]; ok && json.Unmarshal(k.Value, &was) == nil && was == head {
+			continue
+		}
+		out = append(out, o)
+	}
+	return out
+}
+
+// mergeFiles adds each changed repository's file claims to its observation,
+// and drops the head of a changed one whose files weren't read, so it
+// counts as changed again next scan.
+func mergeFiles(page, changed []catalog.Observation, files map[string]Files) []catalog.Observation {
+	isChanged := map[string]bool{}
+	for _, o := range changed {
+		isChanged[o.ExternalID] = true
+	}
+	out := make([]catalog.Observation, 0, len(page))
+	for _, o := range page {
+		o.Sources, o.Claims = slices.Clone(o.Sources), slices.Clone(o.Claims)
+		if f, ok := files[o.ExternalID]; ok {
+			o.Sources = append(o.Sources, f.Sources...)
+			o.Claims = append(o.Claims, f.Claims...)
+		} else if isChanged[o.ExternalID] {
+			o.Claims = slices.DeleteFunc(o.Claims, func(c catalog.Claim) bool { return c.Attribute == catalog.AttrHead })
+		}
+		out = append(out, o)
+	}
+	return out
+}
+
+// linked records a draft discovery claimed, as link_repo does for one a
+// caller claims.
+func (s Scanner) linked(ctx context.Context, p catalog.Project) {
+	s.log().Info("discovery: draft claimed by its pushed repository", "project", p.ID, "name", p.Name, "repo_url", p.RepoURL)
+	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
+	defer cancel()
+	err := s.Store.AppendAudit(actx, catalog.AuditEvent{
+		At: s.now(), Principal: "discovery", Action: "project.linked", Subject: p.ID,
+		Details: map[string]any{"name": p.Name, "repo_url": p.RepoURL, "verified": true, "by": "discovery"},
+	})
+	if err != nil {
+		s.log().Error("audit", "action", "project.linked", "err", err)
+	}
+}

@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/blakepettersson/feanor/internal/catalog"
 	"github.com/blakepettersson/feanor/internal/catalog/postgres"
 )
@@ -29,6 +31,8 @@ type fakeGitHub struct {
 	orgs     map[string][]map[string]any
 	failOrg  string
 	failPage int
+	// files are repository files by repository name, then "head:path".
+	files map[string]map[string]string
 }
 
 func ghRepo(id, org, name string) map[string]any {
@@ -36,6 +40,7 @@ func ghRepo(id, org, name string) map[string]any {
 		"id": id, "name": name, "url": "https://github.com/" + org + "/" + name, "description": name + " service",
 		"isArchived": false, "isFork": false, "visibility": "PUBLIC", "primaryLanguage": map[string]any{"name": "Go"},
 		"repositoryTopics": map[string]any{"nodes": []any{}},
+		"defaultBranchRef": map[string]any{"target": map[string]any{"oid": "head-" + id}},
 	}
 }
 
@@ -49,25 +54,27 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var req struct {
-		Variables struct {
-			Org   string  `json:"org"`
-			After *string `json:"after"`
-		} `json:"variables"`
+		Variables map[string]any `json:"variables"`
 	}
 	b, _ := io.ReadAll(r.Body)
 	if r.URL.Path != "/graphql" || r.Header.Get("Authorization") != "Bearer discovery-token" || json.Unmarshal(b, &req) != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	start := 0
-	if req.Variables.After != nil {
-		_, _ = fmt.Sscan(*req.Variables.After, &start)
+	if _, list := req.Variables["after"]; !list {
+		f.serveFiles(w, req.Variables)
+		return
 	}
-	if req.Variables.Org == f.failOrg && start/2+1 == f.failPage {
+	org, _ := req.Variables["org"].(string)
+	start := 0
+	if after, _ := req.Variables["after"].(string); after != "" {
+		_, _ = fmt.Sscan(after, &start)
+	}
+	if org == f.failOrg && start/2+1 == f.failPage {
 		_, _ = io.WriteString(w, `{"errors":[{"type":"INTERNAL","message":"something went wrong"}]}`)
 		return
 	}
-	repos := f.orgs[req.Variables.Org]
+	repos := f.orgs[org]
 	end := min(start+2, len(repos))
 	_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
 		"rateLimit": map[string]any{"cost": 1, "remaining": 4999},
@@ -76,6 +83,29 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"nodes":    repos[start:end],
 		}},
 	}})
+}
+
+// serveFiles answers discovery's files query: alias rN reads repository
+// vars["rNn"] at the "head:path" expressions in vars["rNa"] (answers.json)
+// and vars["rNc0".."rNc2"] (the CODEOWNERS paths).
+func (f *fakeGitHub) serveFiles(w http.ResponseWriter, vars map[string]any) {
+	data := map[string]any{}
+	for k, v := range vars {
+		alias, ok := strings.CutSuffix(k, "n")
+		if !ok || !strings.HasPrefix(alias, "r") {
+			continue
+		}
+		files := f.files[v.(string)]
+		file := func(expr any) any {
+			text, ok := files[expr.(string)]
+			if !ok {
+				return nil
+			}
+			return map[string]any{"__typename": "Blob", "text": text, "byteSize": len(text), "isBinary": false, "isTruncated": false}
+		}
+		data[alias] = map[string]any{"answers": file(vars[alias+"a"]), "co0": file(vars[alias+"c0"]), "co1": file(vars[alias+"c1"]), "co2": file(vars[alias+"c2"])}
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
 }
 
 // discover runs `feanor discover` against the fake GitHub at api.
@@ -119,6 +149,13 @@ func TestDiscoverGitHub(t *testing.T) {
 	f := &fakeGitHub{orgs: map[string][]map[string]any{
 		"acme":      {ghRepo("R_2", "acme", "api"), ghRepo("R_1", "acme", "billing"), fork, ghRepo("R_3", "acme", "old-svc"), ghRepo("R_4", "acme", "secret")},
 		"acme-labs": {ghRepo("R_10", "acme-labs", "api"), ghRepo("R_11", "acme-labs", "tools")},
+	}, files: map[string]map[string]string{
+		// billing was upgraded in its repository, and CODEOWNERS gives it
+		// to another team: both outrank what Feanor recorded at creation.
+		"billing": {
+			"head-R_1:.feanor/answers.json": `{"template":"go-service","version":"1.1.0","digest":"sha256:y","inputs":{"name":"billing","port":8080}}`,
+			"head-R_1:.github/CODEOWNERS":   "* @acme/ledger-team\n/docs/ @alice\n",
+		},
 	}}
 	srv := httptest.NewServer(f)
 	defer srv.Close()
@@ -127,13 +164,13 @@ func TestDiscoverGitHub(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first scan: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "github/acme: 4 listed, 0 skipped, 0 gone, cost 3, complete") ||
-		!strings.Contains(out, "github/acme-labs: 2 listed, 1 skipped, 0 gone, cost 1, complete") {
+	if !strings.Contains(out, "github/acme: 4 listed, 4 read, 0 skipped, 0 linked, 0 gone, cost 3, complete") ||
+		!strings.Contains(out, "github/acme-labs: 2 listed, 2 read, 1 skipped, 0 linked, 0 gone, cost 1, complete") {
 		t.Errorf("first scan output:\n%s", out)
 	}
 	got := byName(t, s)
 	if p := got["billing"]; p.ID != "prj_mine" || p.Source != catalog.SourceFeanor || p.ExternalID != strings.TrimPrefix(srv.URL, "http://")+":R_1" ||
-		p.Namespace != "acme" || p.Description != "billing service" || p.Owner != "payments" {
+		p.Namespace != "acme" || p.Description != "billing service" || p.Owner != "ledger-team" || p.TemplateVersion != "1.1.0" || p.TemplateDigest != "sha256:y" {
 		t.Errorf("Feanor's billing after discovery = %+v", p)
 	}
 	if p := got["api"]; p.Namespace != "acme" || p.Source != catalog.SourceDiscovered || p.Language != "Go" {
@@ -143,7 +180,8 @@ func TestDiscoverGitHub(t *testing.T) {
 		t.Errorf("projects = %v", slices.Sorted(maps.Keys(got)))
 	}
 	cs, _ := s.Claims(ctx, "prj_mine")
-	if summary(cs) != "archived/github.repo description/github.repo language/github.repo name/github.repo name/feanor owner/feanor repo_url/github.repo repo_url/feanor template/feanor" {
+	if summary(cs) != "archived/github.repo description/github.repo head/github.repo language/github.repo name/github.repo name/feanor "+
+		"owner/github.codeowners owner/feanor owners_by_path/github.codeowners repo_url/github.repo repo_url/feanor template/github.answers template/feanor" {
 		t.Errorf("billing's claims = %s", summary(cs))
 	}
 
@@ -179,7 +217,7 @@ func TestDiscoverGitHub(t *testing.T) {
 	// A scan that ends early marks nothing, and says so.
 	f.failOrg, f.failPage = "acme", 2
 	out, err = discover(t, dbURL, srv.URL)
-	if err == nil || !strings.Contains(out, "github/acme: 2 listed, 0 skipped, 0 gone, cost 1, incomplete") {
+	if err == nil || !strings.Contains(out, "github/acme: 2 listed, 0 read, 0 skipped, 0 linked, 0 gone, cost 1, incomplete") {
 		t.Errorf("partial scan: %v\n%s", err, out)
 	}
 	if byName(t, s)["secret"].State != "" {
@@ -187,7 +225,7 @@ func TestDiscoverGitHub(t *testing.T) {
 	}
 
 	f.failOrg = ""
-	if out, err := discover(t, dbURL, srv.URL); err != nil || !strings.Contains(out, "github/acme: 3 listed, 0 skipped, 1 gone") {
+	if out, err := discover(t, dbURL, srv.URL); err != nil || !strings.Contains(out, "github/acme: 3 listed, 0 read, 0 skipped, 0 linked, 1 gone") {
 		t.Errorf("fourth scan: %v\n%s", err, out)
 	}
 	if p := byName(t, s)["secret"]; p.State != catalog.StateGone {
@@ -215,7 +253,7 @@ func TestPostgresAbsorbsOwnRepository(t *testing.T) {
 	}
 	url, _ := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrRepoURL, "https://github.com/acme/payments")
 	desc, _ := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrDescription, "Payments")
-	if _, err := s.Observe(ctx, catalog.FromGitHubRepo, []catalog.Observation{{ExternalID: "github.com:R_1", Namespace: "acme", Claims: []catalog.Claim{desc, name, url}}}, time.Now()); err != nil {
+	if _, err := s.Observe(ctx, []catalog.Observation{{ExternalID: "github.com:R_1", Namespace: "acme", Sources: []string{catalog.FromGitHubRepo}, Claims: []catalog.Claim{desc, name, url}}}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	created := project("prj_mine", "payments", "team-pay", "go-service", "1.0.0", 0)
@@ -234,6 +272,65 @@ func TestPostgresAbsorbsOwnRepository(t *testing.T) {
 	other.RepoURL = "https://github.com/acme-labs/payments"
 	if err := s.PutProject(ctx, other); !errors.Is(err, catalog.ErrConflict) {
 		t.Errorf("a different repository's name: %v", err)
+	}
+}
+
+// A row written by a release before claims, matched by its repository: its
+// owner and template are kept as Feanor's claims, not cleared.
+func TestPostgresObservesClaimlessRow(t *testing.T) {
+	ctx := context.Background()
+	dbURL := newDB(t)
+	s := openStore(t, dbURL)
+	sqlExec(t, dbURL, `
+		INSERT INTO projects (id, name, owner, repo_url, template_name, template_version, template_digest, inputs, source, created_by, created_at)
+		VALUES ('prj_old', 'ledger', 'payments', 'https://github.com/acme/ledger', 'go-service', '1.0.0', 'sha256:a', '{}', 'feanor', 'x', now())`)
+	name, _ := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrName, "ledger")
+	url, _ := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrRepoURL, "https://github.com/acme/ledger")
+	if _, err := s.Observe(ctx, []catalog.Observation{{ExternalID: "github.com:R_9", Namespace: "acme", Sources: []string{catalog.FromGitHubRepo}, Claims: []catalog.Claim{name, url}}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.GetProject(ctx, "prj_old")
+	if err != nil || p.Owner != "payments" || p.TemplateName != "go-service" || p.ExternalID != "github.com:R_9" {
+		t.Errorf("project = %+v, %v", p, err)
+	}
+	if cs, _ := s.Claims(ctx, "prj_old"); summary(cs) != "name/github.repo name/feanor owner/feanor repo_url/github.repo repo_url/feanor template/feanor" {
+		t.Errorf("claims = %s", summary(cs))
+	}
+}
+
+// A repository pushed from a client provider's draft claims it, through its
+// answers.json: link_repo isn't needed.
+func TestDiscoverClaimsDraft(t *testing.T) {
+	ctx := context.Background()
+	dbURL := newDB(t)
+	s := openStore(t, dbURL)
+	expires := time.Now().Add(time.Hour)
+	draft := project("prj_draft", "ledger", "payments", "go-service", "1.0.0", 0)
+	draft.RepoURL, draft.State, draft.DraftExpiresAt = "", catalog.StateClient, &expires
+	if err := s.PutProject(ctx, draft); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeGitHub{orgs: map[string][]map[string]any{"acme": {ghRepo("R_7", "acme", "ledger")}, "acme-labs": {}},
+		files: map[string]map[string]string{"ledger": {
+			"head-R_7:.feanor/answers.json": `{"template":"go-service","version":"1.0.0","digest":"sha256:x","inputs":{"name":"ledger","port":8080}}`,
+		}}}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	if out, err := discover(t, dbURL, srv.URL); err != nil || !strings.Contains(out, "github/acme: 1 listed, 1 read, 0 skipped, 1 linked, 0 gone") {
+		t.Fatalf("scan: %v\n%s", err, out)
+	}
+	p, err := s.GetProject(ctx, "prj_draft")
+	if err != nil || p.State != "" || p.DraftExpiresAt != nil || p.RepoURL != "https://github.com/acme/ledger" || p.Namespace != "acme" || p.Owner != "payments" {
+		t.Errorf("claimed draft = %+v, %v", p, err)
+	}
+	conn, err := pgx.Connect(ctx, dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	var n int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action = 'project.linked' AND subject = 'prj_draft' AND principal = 'discovery'`).Scan(&n); err != nil || n != 1 {
+		t.Errorf("project.linked audit rows = %d, %v", n, err)
 	}
 }
 
@@ -329,8 +426,9 @@ func TestObserveOverExpiredDraft(t *testing.T) {
 		}
 		claims = append(claims, c)
 	}
-	page := []catalog.Observation{{ExternalID: "github.com:R_1", Namespace: "acme", Claims: claims}}
-	skipped, err := s.Observe(ctx, catalog.FromGitHubRepo, page, time.Now())
+	page := []catalog.Observation{{ExternalID: "github.com:R_1", Namespace: "acme", Sources: []string{catalog.FromGitHubRepo}, Claims: claims}}
+	res, err := s.Observe(ctx, page, time.Now())
+	skipped := res.Skipped
 	if err != nil || len(skipped) != 0 {
 		t.Fatalf("Observe = %+v, %v", skipped, err)
 	}
