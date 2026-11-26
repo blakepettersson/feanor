@@ -22,6 +22,10 @@ type Options struct {
 	Samples map[string]string
 	// Keeps acknowledge values left in on purpose (`--keep`).
 	Keeps []Keep
+	// Fixed are inputs the leak check keeps at their values: those init
+	// declared with --input, which replace nothing, so every occurrence of
+	// the value in the source, a "3" or a word, would count as a leak.
+	Fixed []string
 }
 
 // Report is the outcome of both checks.
@@ -53,7 +57,7 @@ func Prepare(t *templates.Template, opts Options) (*Prepared, error) {
 	if err != nil {
 		return nil, err
 	}
-	s, err := Samples(t.Manifest, opts.Given, opts.Samples)
+	s, err := Samples(t.Manifest, opts.Given, opts.Samples, opts.Fixed)
 	if err != nil {
 		return nil, err
 	}
@@ -84,10 +88,11 @@ type Sampled struct {
 
 // Samples picks, for each string and int input in given, a different value
 // for the leak check, unless overrides names one. Bool and enum inputs keep
-// their values: others would switch files on or off, or aren't allowed. No
+// their values: others would switch files on or off, or aren't allowed; so
+// do the fixed inputs (Options.Fixed). No
 // sample may hold a spelling of any value being varied, or the leak check
 // would report that value wherever the input is used.
-func Samples(m *templates.Manifest, given map[string]any, overrides map[string]string) (Sampled, error) {
+func Samples(m *templates.Manifest, given map[string]any, overrides map[string]string, fixed []string) (Sampled, error) {
 	// Sorted, so the first bad override reported is the same every run.
 	for _, k := range slices.Sorted(maps.Keys(overrides)) {
 		if _, ok := given[k]; !ok {
@@ -106,9 +111,9 @@ func Samples(m *templates.Manifest, given map[string]any, overrides map[string]s
 	for _, in := range m.Inputs {
 		raw, ok := given[in.Name]
 		original := fmt.Sprint(raw)
-		if !ok || original == "" || in.Type == templates.TypeBool || len(in.Enum) > 0 {
+		if !ok || original == "" || in.Type == templates.TypeBool || len(in.Enum) > 0 || slices.Contains(fixed, in.Name) {
 			if _, asked := overrides[in.Name]; asked {
-				return Sampled{}, fmt.Errorf("--sample %s: the leak check doesn't vary bool, enum or empty inputs", in.Name)
+				return Sampled{}, fmt.Errorf("--sample %s: the leak check doesn't vary bool, enum or empty inputs, or those declared with --input", in.Name)
 			}
 			continue
 		}

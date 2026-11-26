@@ -993,3 +993,77 @@ func TestTemplatesInitExclude(t *testing.T) {
 		t.Errorf("a bad pattern: %v", err)
 	}
 }
+
+// A project made by Feanor suggests --input for its bool input, and taking
+// every suggestion leaves none, with both checks passing; the sidecar keeps
+// the --input values for render --compare.
+func TestTemplatesInitInput(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git: projects made with --out aren't repositories")
+	}
+	root := t.TempDir()
+	if out, err := run(t, "templates", "render", "../../templates/go-service", "--out", root,
+		"--set", "name=ledger", "--set", "owner=payments", "--set", "description=Keeps the books"); err != nil {
+		t.Fatalf("render: %v\n%s", err, out)
+	}
+	src := filepath.Join(root, "ledger")
+	base := []string{"templates", "init", src, "", "--name", "ledger-svc", "--replace", "ledger=name"}
+	at := func(dir string, more ...string) []string {
+		args := slices.Clone(base)
+		args[3] = filepath.Join(root, dir)
+		return append(args, more...)
+	}
+	if out, _ := run(t, at("partial")...); !strings.Contains(out, "--input with_docker:bool=true") {
+		t.Fatalf("no --input suggestion:\n%s", out)
+	}
+	// Without a --replace, the suggestions leave out what --input declared.
+	if _, err := run(t, "templates", "init", src, filepath.Join(root, "none"), "--name", "ledger-svc", "--input", "with_docker:bool=true"); err == nil ||
+		!strings.Contains(err.Error(), "--replace ledger=name") || strings.Contains(err.Error(), "--input with_docker") {
+		t.Errorf("no --replace, with --input: %v", err)
+	}
+	tpl := filepath.Join(root, "tpl")
+	out, err := run(t, at("tpl", "--replace", "payments=owner", "--replace", "Keeps the books=description",
+		"--replace", "github.com/your-org=module_prefix", "--replace", "8080=port:int", "--input", "with_docker:bool=true",
+		// A value all over the project: --input replaces nothing, so the
+		// leak check, here and in compare from the sidecar, keeps it fixed.
+		"--input", "replicas:int=1")...)
+	if err != nil || strings.Contains(out, "its answers suggest") || !strings.Contains(out, "round trip: ok") {
+		t.Fatalf("init with every suggestion: %v\n%s", err, out)
+	}
+	b, err := os.ReadFile(filepath.Join(tpl, "feanor.yaml"))
+	if err != nil || !strings.Contains(string(b), `"with_docker"`) || !strings.Contains(string(b), "type: bool") {
+		t.Errorf("feanor.yaml lacks with_docker: %v\n%s", err, b)
+	}
+	if out, err := run(t, "templates", "render", tpl, "--compare", src); err != nil || !strings.Contains(out, "round trip: ok") {
+		t.Errorf("render --compare from the sidecar: %v\n%s", err, out)
+	}
+	if _, err := run(t, at("bad", "--input", "with_docker:bool=maybe")...); err == nil || !strings.Contains(err.Error(), "--input") {
+		t.Errorf("a bad --input: %v", err)
+	}
+}
+
+// Without a --replace, answers whose every input --input declared leave
+// nothing to suggest, so the error repeats none of those flags.
+func TestTemplatesInitInputNoneLeft(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	for p, content := range map[string]string{
+		"README.md":            "# readme\n",
+		".feanor/answers.json": `{"template":"t","version":"1.0.0","inputs":{"with_docker":true}}`,
+	} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(src, p)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(src, p), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := run(t, "templates", "init", src, filepath.Join(root, "tpl"), "--name", "x-tpl")
+	if err == nil || !strings.Contains(err.Error(), "--input with_docker:bool=true") {
+		t.Fatalf("without --input, the suggestion: %v", err)
+	}
+	_, err = run(t, "templates", "init", src, filepath.Join(root, "tpl"), "--name", "x-tpl", "--input", "with_docker:bool=true")
+	if err == nil || !strings.Contains(err.Error(), "give at least --replace") || strings.Contains(err.Error(), "with_docker") {
+		t.Errorf("with every suggestion given by --input: %v", err)
+	}
+}
