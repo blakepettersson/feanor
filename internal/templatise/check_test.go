@@ -18,7 +18,7 @@ func TestSamples(t *testing.T) {
 	}}
 
 	// A made-up string sample holds no digits, so a small int stays checkable.
-	sv, err := Samples(m, map[string]any{"name": "billing-api", "replicas": "3", "port": "8080"}, nil)
+	sv, err := Samples(m, map[string]any{"name": "billing-api", "replicas": "3", "port": "8080"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +33,7 @@ func TestSamples(t *testing.T) {
 
 	// A made-up int steps past values it would contain: 8081 holds
 	// replicas' 1, and 8082 doesn't.
-	sv, err = Samples(m, map[string]any{"name": "billing-api", "replicas": "1", "port": "8080"}, nil)
+	sv, err = Samples(m, map[string]any{"name": "billing-api", "replicas": "1", "port": "8080"}, nil, nil)
 	if err != nil || sv.Values[2].Sample != "8082" || sv.Values[1].Sample != "2" {
 		t.Errorf("stepping past a clash: %+v, %v", sv.Values, err)
 	}
@@ -47,12 +47,12 @@ func TestSamples(t *testing.T) {
 		digits.Inputs = append(digits.Inputs, templates.Input{Name: name, Type: templates.TypeString})
 		given[name] = strconv.Itoa(d)
 	}
-	if _, err := Samples(digits, given, nil); err == nil || !strings.Contains(err.Error(), "pass --sample port=VALUE") {
+	if _, err := Samples(digits, given, nil, nil); err == nil || !strings.Contains(err.Error(), "pass --sample port=VALUE") {
 		t.Errorf("no int fits: %v", err)
 	}
 
 	// An int sample is compared as the template prints it.
-	sv, err = Samples(m, map[string]any{"name": "billing-api", "port": "8080"}, map[string]string{"port": "09090"})
+	sv, err = Samples(m, map[string]any{"name": "billing-api", "port": "8080"}, map[string]string{"port": "09090"}, nil)
 	if err != nil || sv.Values[1].Sample != "9090" {
 		t.Errorf("--sample port=09090: %+v, %v", sv.Values, err)
 	}
@@ -67,7 +67,7 @@ func TestSamples(t *testing.T) {
 		// A made-up string can still hold a value; then the user picks one.
 		{map[string]any{"name": "zq", "replicas": "2"}, nil, "pass --sample name=VALUE"},
 	} {
-		if _, err := Samples(m, tc.given, tc.overrides); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if _, err := Samples(m, tc.given, tc.overrides, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%v %v: error %v, want %q", tc.given, tc.overrides, err, tc.want)
 		}
 	}

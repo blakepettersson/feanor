@@ -18,8 +18,11 @@ type Suggestions struct {
 	Template string `json:"template"`
 	// Replace are the string and int inputs, as --replace flags, name first.
 	Replace []string `json:"replace"`
-	// ByHand are the inputs --replace can't take (bools, empty values, a
-	// value another input has, anything else), to add to feanor.yaml by hand.
+	// Input are the bool inputs, as --input flags.
+	Input []string `json:"input"`
+	// ByHand are the inputs neither flag takes (empty values, a value
+	// another input has, numbers that aren't whole, anything but a string,
+	// number or bool), to add to feanor.yaml by hand.
 	ByHand []string `json:"by_hand"`
 }
 
@@ -35,13 +38,13 @@ func Suggest(answers []byte) (Suggestions, error) {
 	if a.Template == "" {
 		return Suggestions{}, fmt.Errorf("%s: names no template", templates.AnswersPath)
 	}
-	s := Suggestions{Template: a.Template + "@" + a.Version, Replace: []string{}, ByHand: []string{}}
+	s := Suggestions{Template: a.Template + "@" + a.Version, Replace: []string{}, Input: []string{}, ByHand: []string{}}
 	keys := slices.Sorted(maps.Keys(a.Inputs))
 	if i := slices.Index(keys, "name"); i > 0 {
 		keys = append([]string{"name"}, slices.Delete(keys, i, i+1)...)
 	}
-	// --replace refuses a value given twice, so an input sharing another's
-	// value is added by hand.
+	// Neither flag takes a value another input has (the checks couldn't
+	// tell them apart), so such an input is added by hand.
 	values := map[string]bool{}
 	for _, k := range keys {
 		switch v := a.Inputs[k].(type) {
@@ -52,11 +55,17 @@ func Suggest(answers []byte) (Suggestions, error) {
 				continue
 			}
 		case float64: // JSON numbers; an int input's value is whole
-			if n := strconv.FormatInt(int64(v), 10); v == float64(int64(v)) && !values[n] {
-				values[n] = true
-				s.Replace = append(s.Replace, n+"="+k+":int")
-				continue
+			if v == float64(int64(v)) {
+				n := strconv.FormatInt(int64(v), 10)
+				if !values[n] {
+					values[n] = true
+					s.Replace = append(s.Replace, n+"="+k+":int")
+					continue
+				}
 			}
+		case bool:
+			s.Input = append(s.Input, k+":bool="+strconv.FormatBool(v))
+			continue
 		}
 		s.ByHand = append(s.ByHand, k)
 	}

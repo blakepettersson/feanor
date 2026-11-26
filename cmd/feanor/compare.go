@@ -107,8 +107,8 @@ func compareOptions(given map[string]any, samples, keeps []string) (templatise.O
 }
 
 // withSidecar fills in what init recorded and the flags don't say: the
-// source's values when no --set gives any, and samples and keeps, which
-// the flags add to or override.
+// source's values when no --set gives any; samples and keeps, which the
+// flags add to or override; and the --input inputs, which no flag names.
 func withSidecar(opts templatise.Options, sc templatise.Sidecar) templatise.Options {
 	if len(opts.Given) == 0 {
 		opts.Given = map[string]any{}
@@ -123,6 +123,7 @@ func withSidecar(opts templatise.Options, sc templatise.Sidecar) templatise.Opti
 	maps.Copy(samples, opts.Samples)
 	opts.Samples = samples
 	opts.Keeps = append(slices.Clone(sc.Keeps), opts.Keeps...)
+	opts.Fixed = sc.Fixed
 	return opts
 }
 

@@ -119,6 +119,10 @@ var (
 	tmplNameRe = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
 )
 
+// IsInputName reports whether s may name an input: the rule the loader
+// applies, for flags that declare inputs to check at the boundary.
+func IsInputName(s string) bool { return identRe.MatchString(s) }
+
 // ParseManifest decodes and validates a manifest, in YAML or JSON. Unknown
 // and duplicate keys are errors, so a misspelt key fails loudly.
 func ParseManifest(b []byte) (*Manifest, error) {

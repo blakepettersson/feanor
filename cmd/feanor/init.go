@@ -18,7 +18,7 @@ import (
 
 func newTemplatesInitCmd() *cobra.Command {
 	var name, title, description string
-	var replaces, spellings, samples, keeps, allowFiles, excludes []string
+	var replaces, spellings, inputs, samples, keeps, allowFiles, excludes []string
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "init SRC OUT",
@@ -26,6 +26,8 @@ func newTemplatesInitCmd() *cobra.Command {
 		Long: `Make a template in OUT from the project in SRC. Each --replace VALUE=INPUT
 turns every literal VALUE, in file contents and paths, into the input INPUT
 ({{ .INPUT }}); one must be for the input name, the repository's name.
+Each --input NAME=VALUE declares an input with no value in SRC to replace
+(an owner only the catalog uses), which the checks render with VALUE.
 Files with a replacement become .tmpl files, with any {{ already in them
 escaped; the rest are copied as they are, and so are lockfiles, whose hashes
 a replacement would break. feanor.yaml declares the inputs, with TODO
@@ -65,6 +67,13 @@ so "render OUT --compare SRC" repeats the checks without them.`,
 				}
 				opts.Replacements = append(opts.Replacements, r)
 			}
+			for _, s := range inputs {
+				r, err := templatise.ParseInput(s)
+				if err != nil {
+					return err
+				}
+				opts.Inputs = append(opts.Inputs, r)
+			}
 			check, err := compareOptions(nil, samples, keeps)
 			if err != nil {
 				return err
@@ -92,7 +101,13 @@ so "render OUT --compare SRC" repeats the checks without them.`,
 				if suggErr != nil {
 					return fmt.Errorf("give at least --replace <repo name>=name (no suggestions: %w)", suggErr)
 				}
-				return noReplacements(sugg)
+				// Suggestions for what --input already declared would repeat
+				// them; with none left, the error says only what --replace does.
+				var left templatise.Suggestions
+				if u := unusedSuggestions(sugg, opts.Inputs); u != nil {
+					left = *u
+				}
+				return noReplacements(left)
 			}
 			plan, err := templatise.PlanInit(source, opts)
 			if err != nil {
@@ -110,7 +125,7 @@ so "render OUT --compare SRC" repeats the checks without them.`,
 			}
 
 			view := newInitReport(out, sidecar, plan, newCompareReport(src, rep))
-			view.Suggested = unusedSuggestions(sugg, opts.Replacements)
+			view.Suggested = unusedSuggestions(sugg, append(slices.Clone(opts.Replacements), opts.Inputs...))
 			w := cmd.OutOrStdout()
 			if asJSON {
 				enc := json.NewEncoder(w)
@@ -130,6 +145,7 @@ so "render OUT --compare SRC" repeats the checks without them.`,
 	f.StringVar(&description, "description", "", "what a project made from it is, for the developer choosing one")
 	f.StringArrayVar(&replaces, "replace", nil, "a value in SRC to turn into an input, as VALUE=INPUT or VALUE=INPUT:int (repeatable; split at the last =); its snake_case, CamelCase, camelCase and UPPER_SNAKE spellings are replaced too")
 	f.StringArrayVar(&spellings, "spelling", nil, "another spelling of an input's value, as VALUE=INPUT:FORM, FORM one of plain, snake, camel, lower-camel, upper-snake, go-initialisms (repeatable)")
+	f.StringArrayVar(&inputs, "input", nil, "an input SRC has no value to replace for (an owner only the catalog uses, a feature flag), as NAME=VALUE, NAME:int=VALUE or NAME:bool=VALUE; VALUE is what the checks render it with (repeatable)")
 	f.StringArrayVar(&samples, "sample", nil, "the value the leak check renders an input with, as key=value (repeatable)")
 	f.StringArrayVar(&keeps, "keep", nil, "a value left in a file on purpose, as VALUE:PATH (a glob on SRC paths; repeatable)")
 	f.StringArrayVar(&excludes, "exclude", nil, "a SRC path to leave out of the template, as a glob matching it or a directory above it, such as docs/*.png or scripts (repeatable; render --compare leaves it out too)")
@@ -210,7 +226,7 @@ func hasAncestor(p string, target os.FileInfo) bool {
 
 // sidecarFor records what init was told, for reruns and render --compare.
 func sidecarFor(src string, plan templatise.InitPlan, opts templatise.Options, excludes []string) templatise.Sidecar {
-	sc := templatise.Sidecar{Source: src, Given: map[string]string{}, Samples: opts.Samples, Keeps: opts.Keeps, Excludes: excludes}
+	sc := templatise.Sidecar{Source: src, Given: map[string]string{}, Samples: opts.Samples, Keeps: opts.Keeps, Excludes: excludes, Fixed: plan.Fixed}
 	for k, v := range plan.Given {
 		sc.Given[k] = fmt.Sprint(v)
 	}
@@ -319,21 +335,25 @@ func noReplacements(s templatise.Suggestions) error {
 	return fmt.Errorf("give at least --replace <repo name>=name. SRC was made from %s, and its answers suggest%s", s.Template, suggestionText(s))
 }
 
-// unusedSuggestions are the suggestions for inputs no --replace declared,
-// or nil when there are none to make.
-func unusedSuggestions(s templatise.Suggestions, reps []templatise.Replacement) *templatise.Suggestions {
+// unusedSuggestions are the suggestions for inputs no --replace or
+// --input declared, or nil when there are none to make.
+func unusedSuggestions(s templatise.Suggestions, declared []templatise.Replacement) *templatise.Suggestions {
 	if s.Template == "" {
 		return nil
 	}
-	declared := func(flag string) bool {
-		r, err := templatise.ParseReplace(flag)
-		return err == nil && slices.ContainsFunc(reps, func(d templatise.Replacement) bool { return d.Input == r.Input })
+	has := func(input string) bool {
+		return slices.ContainsFunc(declared, func(d templatise.Replacement) bool { return d.Input == input })
 	}
-	s.Replace = slices.DeleteFunc(slices.Clone(s.Replace), declared)
-	s.ByHand = slices.DeleteFunc(slices.Clone(s.ByHand), func(in string) bool {
-		return slices.ContainsFunc(reps, func(d templatise.Replacement) bool { return d.Input == in })
+	s.Replace = slices.DeleteFunc(slices.Clone(s.Replace), func(flag string) bool {
+		r, err := templatise.ParseReplace(flag)
+		return err == nil && has(r.Input)
 	})
-	if len(s.Replace) == 0 && len(s.ByHand) == 0 {
+	s.Input = slices.DeleteFunc(slices.Clone(s.Input), func(flag string) bool {
+		r, err := templatise.ParseInput(flag)
+		return err == nil && has(r.Input)
+	})
+	s.ByHand = slices.DeleteFunc(slices.Clone(s.ByHand), has)
+	if len(s.Replace) == 0 && len(s.Input) == 0 && len(s.ByHand) == 0 {
 		return nil
 	}
 	return &s
@@ -345,9 +365,12 @@ func suggestionText(s templatise.Suggestions) string {
 	for _, r := range s.Replace {
 		b.WriteString(" --replace " + shellQuote(r))
 	}
+	for _, in := range s.Input {
+		b.WriteString(" --input " + shellQuote(in))
+	}
 	switch {
 	case len(s.ByHand) == 0:
-	case len(s.Replace) == 0:
+	case len(s.Replace)+len(s.Input) == 0:
 		fmt.Fprintf(&b, " adding %s to feanor.yaml by hand", strings.Join(s.ByHand, ", "))
 	default:
 		fmt.Fprintf(&b, " (add %s to feanor.yaml by hand)", strings.Join(s.ByHand, ", "))

@@ -27,11 +27,13 @@ func TestParseReplace(t *testing.T) {
 		"billing":           "want VALUE=INPUT",
 		"=name":             "want VALUE=INPUT",
 		"billing=":          "want VALUE=INPUT",
-		"true=docker:bool":  "add bool inputs by hand",
+		"true=docker:bool":  "takes --input NAME:bool=VALUE",
 		"eighty=port:int":   "not an int",
 		"08081=port:int":    "leading zeros",
 		"+8081=port:int":    "no sign",
 		"billing=name:list": "not \"list\"",
+		"billing=Service":   "input names are",
+		"billing=my-name":   "input names are",
 	} {
 		if _, err := ParseReplace(in); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("ParseReplace(%q) = %v, want %q", in, err, want)
@@ -394,5 +396,124 @@ func TestWritePlan(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(other, "mine.txt")); err != nil || string(b) != "keep me" {
 		t.Errorf("mine.txt = %q, %v", b, err)
+	}
+}
+
+func TestParseInput(t *testing.T) {
+	for in, want := range map[string]Replacement{
+		"owner=platform-team":             {Value: "platform-team", Input: "owner", Type: templates.TypeString},
+		"replicas:int=3":                  {Value: "3", Input: "replicas", Type: templates.TypeInt},
+		"with_docker:bool=false":          {Value: "false", Input: "with_docker", Type: templates.TypeBool},
+		"endpoint=https://x.example/?a=b": {Value: "https://x.example/?a=b", Input: "endpoint", Type: templates.TypeString},
+	} {
+		got, err := ParseInput(in)
+		if err != nil || got != want {
+			t.Errorf("%s: %+v, %v; want %+v", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"owner", "=x", "owner=", "replicas:int=03", "flag:bool=yes", "x:float=1", "my flag=x", "Owner=x", "with-docker:bool=true"} {
+		if _, err := ParseInput(bad); err == nil || !strings.Contains(err.Error(), "--input") {
+			t.Errorf("%s: %v", bad, err)
+		}
+	}
+}
+
+func TestParseInputName(t *testing.T) {
+	if _, err := ParseInput("name=ledger"); err == nil || !strings.Contains(err.Error(), "comes from --replace") {
+		t.Errorf("--input name: %v", err)
+	}
+}
+
+// An --input declares an input whose value isn't in the source: the
+// manifest has it, the checks render with its value, nothing is replaced.
+func TestPlanInitInputs(t *testing.T) {
+	src := &Source{Files: map[string]File{"README.md": {Content: []byte("# guestbook\n")}}}
+	opts := InitOptions{Name: "guestbook",
+		Replacements: []Replacement{{Value: "guestbook", Input: "name", Type: templates.TypeString}},
+		Inputs: []Replacement{
+			{Value: "platform-team", Input: "owner", Type: templates.TypeString},
+			{Value: "true", Input: "with_docker", Type: templates.TypeBool},
+			{Value: "3", Input: "replicas", Type: templates.TypeInt},
+		}}
+	plan, err := PlanInit(src, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]any{"name": "guestbook", "owner": "platform-team", "with_docker": "true", "replicas": "3"}; fmt.Sprint(plan.Given) != fmt.Sprint(want) {
+		t.Errorf("given = %v, want %v", plan.Given, want)
+	}
+	tpl, err := plan.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := map[string]templates.Input{}
+	for _, in := range tpl.Manifest.Inputs {
+		inputs[in.Name] = in
+	}
+	if in := inputs["owner"]; !in.Required || in.Pattern != ownerPattern || in.Example != "platform-team" {
+		t.Errorf("owner = %+v", in)
+	}
+	if in := inputs["with_docker"]; in.Type != templates.TypeBool || in.Example != true {
+		t.Errorf("with_docker = %+v", in)
+	}
+	if in := inputs["replicas"]; in.Type != templates.TypeInt || fmt.Sprint(in.Example) != "3" {
+		t.Errorf("replicas = %+v", in)
+	}
+	if len(tpl.Manifest.Repo.Teams) != 1 {
+		t.Errorf("an --input owner that is a team slug gets team access: %+v", tpl.Manifest.Repo)
+	}
+	if !slices.Equal(plan.Rewritten, []string{"README.md"}) || len(plan.Warnings) != 0 {
+		t.Errorf("rewritten %v, warnings %v", plan.Rewritten, plan.Warnings)
+	}
+	if rep, err := CheckPlan(plan, src, nil, nil); err != nil || !rep.OK() {
+		t.Errorf("checks: %+v, %v", rep, err)
+	}
+	// The leak check keeps --input values fixed, so a "3" or a word in the
+	// source is no leak; a string value long enough to mean something is a
+	// warning, since it may be a use the template should print.
+	leaky := &Source{Files: map[string]File{
+		"README.md":  {Content: []byte("# guestbook, by platform-team\n")},
+		"deploy.yml": {Content: []byte("replicas: 3\nversion: 3\n")},
+		"env.sh":     {Content: []byte("TEAM=PLATFORM_TEAM\n")},
+	}}
+	plan, err = PlanInit(leaky, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(plan.Fixed, []string{"owner", "with_docker", "replicas"}) {
+		t.Errorf("fixed = %v", plan.Fixed)
+	}
+	if rep, err := CheckPlan(plan, leaky, nil, nil); err != nil || !rep.OK() {
+		t.Errorf("--input values in the source failed the checks: %+v, %v", rep.LeakCheck, err)
+	}
+	if want := `--input owner=platform-team: "platform-team", in some spelling, is left in 2 SRC file(s) (first README.md); if those are uses of owner, make it --replace platform-team=owner`; !slices.Equal(plan.Warnings, []string{want}) {
+		t.Errorf("warnings = %q, want only %q", plan.Warnings, want)
+	}
+	// An --input can't share a value, in any spelling, with a --replace.
+	for _, v := range []string{"guestbook", "Guestbook", "GUESTBOOK"} {
+		shared := opts
+		shared.Inputs = []Replacement{{Value: v, Input: "owner", Type: templates.TypeString}}
+		if _, err := PlanInit(src, shared); err == nil || !strings.Contains(err.Error(), "by hand") {
+			t.Errorf("an --input sharing name's value %q: %v", v, err)
+		}
+	}
+	for _, tc := range []struct {
+		inputs []Replacement
+		want   string
+	}{
+		{[]Replacement{{Value: "x", Input: "name"}}, "comes from --replace"},
+		{[]Replacement{{Value: "x", Input: "owner"}, {Value: "y", Input: "owner"}}, "declared twice"},
+		{[]Replacement{{Value: "true", Input: "flag", Type: templates.TypeBool}, {Value: "false", Input: "flag", Type: templates.TypeBool}}, "--input flag:bool=false: input flag is declared twice"},
+	} {
+		o := opts
+		o.Inputs = tc.inputs
+		if _, err := PlanInit(src, o); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: %v, want %q", tc.inputs, err, tc.want)
+		}
+	}
+	o := opts
+	o.Replacements = append(slices.Clone(o.Replacements), Replacement{Value: "guestbook-team", Input: "owner", Type: templates.TypeString})
+	if _, err := PlanInit(src, o); err == nil || !strings.Contains(err.Error(), "declared twice") {
+		t.Errorf("an --input a --replace declares: %v", err)
 	}
 }

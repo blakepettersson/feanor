@@ -30,7 +30,8 @@ type Replacement struct {
 
 // ParseReplace reads VALUE=INPUT[:type]. It splits at the last "=", so a
 // value may contain "=" and ":" (URLs, host:port); the type is string
-// (the default) or int, since bool inputs are added by hand.
+// (the default) or int, since a bool has no value to replace (it takes
+// --input).
 func ParseReplace(s string) (Replacement, error) {
 	i := strings.LastIndexByte(s, '=')
 	if i <= 0 || i == len(s)-1 {
@@ -43,15 +44,62 @@ func ParseReplace(s string) (Replacement, error) {
 		case templates.TypeString, templates.TypeInt:
 			r.Type = templates.InputType(typ)
 		default:
-			return Replacement{}, fmt.Errorf("--replace %q: the type is string or int, not %q; add bool inputs by hand", s, typ)
+			return Replacement{}, fmt.Errorf("--replace %q: the type is string or int, not %q; a bool input takes --input NAME:bool=VALUE", s, typ)
 		}
 	}
-	if r.Type == templates.TypeInt {
-		// The template writes the int back in canonical form, so "08081" or
-		// "+1" would not round-trip.
+	if !templates.IsInputName(r.Input) {
+		return Replacement{}, fmt.Errorf("--replace %q: input names are lowercase letters, digits and _, starting with a letter", s)
+	}
+	if err := canonical(r); err != nil {
+		return Replacement{}, fmt.Errorf("--replace %q: %w", s, err)
+	}
+	return r, nil
+}
+
+// canonical refuses a value the template wouldn't write back as it is.
+func canonical(r Replacement) error {
+	switch r.Type {
+	case templates.TypeInt:
+		// A template writes an int in canonical form, so "08081" or "+1"
+		// would not round-trip.
 		if n, err := strconv.Atoi(r.Value); err != nil || strconv.Itoa(n) != r.Value {
-			return Replacement{}, fmt.Errorf("--replace %q: %q is not an int as a template writes one (no sign or leading zeros); make it a string input", s, r.Value)
+			return fmt.Errorf("%q is not an int as a template writes one (no sign or leading zeros); make it a string input", r.Value)
 		}
+	case templates.TypeBool:
+		if r.Value != "true" && r.Value != "false" {
+			return fmt.Errorf("%q is not a bool: true or false", r.Value)
+		}
+	}
+	return nil
+}
+
+// ParseInput reads NAME[:type]=VALUE: an input the source has no value
+// for to replace (an owner only the catalog uses, a feature flag), with
+// the value the checks render it with. It splits at the first "=", since
+// input names have none; the type is string, int or bool.
+func ParseInput(s string) (Replacement, error) {
+	name, value, ok := strings.Cut(s, "=")
+	if !ok || name == "" || value == "" {
+		return Replacement{}, fmt.Errorf("--input %q: want NAME=VALUE, or NAME:int=VALUE or NAME:bool=VALUE", s)
+	}
+	r := Replacement{Value: value, Input: name, Type: templates.TypeString}
+	if in, typ, ok := strings.Cut(name, ":"); ok {
+		r.Input = in
+		switch templates.InputType(typ) {
+		case templates.TypeString, templates.TypeInt, templates.TypeBool:
+			r.Type = templates.InputType(typ)
+		default:
+			return Replacement{}, fmt.Errorf("--input %q: the type is string, int or bool, not %q", s, typ)
+		}
+	}
+	if !templates.IsInputName(r.Input) {
+		return Replacement{}, fmt.Errorf("--input %q: input names are lowercase letters, digits and _, starting with a letter", s)
+	}
+	if r.Input == "name" {
+		return Replacement{}, fmt.Errorf("--input %q: %s", s, nameFromReplace)
+	}
+	if err := canonical(r); err != nil {
+		return Replacement{}, fmt.Errorf("--input %q: %w", s, err)
 	}
 	return r, nil
 }
@@ -79,6 +127,9 @@ type InitOptions struct {
 	Replacements []Replacement
 	// Spellings are more spellings of those inputs (--spelling).
 	Spellings []Replacement
+	// Inputs declare inputs that replace nothing (--input): Value is what
+	// the checks render them with.
+	Inputs []Replacement
 	// AllowFiles are source paths let through despite likely secrets.
 	AllowFiles []string
 }
@@ -130,6 +181,9 @@ type InitPlan struct {
 	AllowedSecrets []Secret
 	// Given are the source's values by input, as --set would give them.
 	Given map[string]any
+	// Fixed are the inputs declared with --input, which the leak check
+	// doesn't look for (Options.Fixed).
+	Fixed []string
 }
 
 // Standard patterns from the bundled templates, used only when the source's
@@ -163,6 +217,13 @@ func PlanInit(src *Source, opts InitOptions) (InitPlan, error) {
 	if err != nil {
 		return InitPlan{}, err
 	}
+	if err := addInputs(rs.given, opts.Inputs, rs.reps); err != nil {
+		return InitPlan{}, err
+	}
+	var fixed []string
+	for _, in := range opts.Inputs {
+		fixed = append(fixed, in.Input)
+	}
 	reps, given := rs.reps, rs.given
 	warnings := rs.warnings
 	inputOf := map[string]string{} // spelling to input
@@ -177,10 +238,33 @@ func PlanInit(src *Source, opts InitOptions) (InitPlan, error) {
 	if err != nil {
 		return InitPlan{}, err
 	}
-	p := InitPlan{Given: given, AllowedSecrets: allowed}
+	p := InitPlan{Given: given, AllowedSecrets: allowed, Fixed: fixed}
 	// Counts are by input, over all its spellings, and by spelling.
 	total, bySpelling := map[string]int{}, map[string]int{}
 	inPath, spellingInPath := map[string]bool{}, map[string]bool{}
+	// The leak check doesn't vary an --input, so note where its value is
+	// left in the template after all: a use the template should print.
+	// Short values and ints would match too much to mean anything, and the
+	// rewritten files are what count, since a --replace sharing the value
+	// has already templated those uses.
+	var unvaried []Replacement
+	variants := map[string][]string{} // --input name to its spellings
+	for _, in := range opts.Inputs {
+		if in.Type == templates.TypeString && len(in.Value) >= shortValue {
+			unvaried = append(unvaried, in)
+			variants[in.Input] = Variants(in.Value)
+		}
+	}
+	left := map[string][]string{} // --input name to SRC paths
+	noteLeft := func(srcPath, outPath string, content []byte) {
+		for _, in := range unvaried {
+			if slices.ContainsFunc(variants[in.Input], func(v string) bool {
+				return strings.Contains(outPath, v) || bytes.Contains(content, []byte(v))
+			}) {
+				left[in.Input] = append(left[in.Input], srcPath)
+			}
+		}
+	}
 	for _, srcPath := range slices.Sorted(maps.Keys(src.Files)) {
 		f := src.Files[srcPath]
 		outPath := templatePath(srcPath, reps)
@@ -203,6 +287,7 @@ func PlanInit(src *Source, opts InitOptions) (InitPlan, error) {
 			p.Files = append(p.Files, OutFile{Path: verbatimPath(outPath), Content: f.Content, Executable: f.Executable})
 			continue
 		case binary(f.Content):
+			noteLeft(srcPath, outPath, f.Content)
 			p.Files = append(p.Files, OutFile{Path: verbatimPath(outPath), Content: f.Content, Executable: f.Executable})
 			continue
 		}
@@ -210,10 +295,13 @@ func PlanInit(src *Source, opts InitOptions) (InitPlan, error) {
 		// A file is rendered only if its name ends in .tmpl, so one that
 		// already does must be rendered too, or the loader would strip it.
 		if len(hits) == 0 && !strings.HasSuffix(srcPath, templates.TemplateSuffix) {
+			noteLeft(srcPath, outPath, f.Content)
 			p.Files = append(p.Files, OutFile{Path: outPath, Content: f.Content, Executable: f.Executable})
 			continue
 		}
-		p.Files = append(p.Files, OutFile{Path: outPath + templates.TemplateSuffix, Content: []byte(rewrite(string(f.Content), reps)), Executable: f.Executable})
+		rewritten := []byte(rewrite(string(f.Content), reps))
+		noteLeft(srcPath, outPath, rewritten)
+		p.Files = append(p.Files, OutFile{Path: outPath + templates.TemplateSuffix, Content: rewritten, Executable: f.Executable})
 		p.Rewritten = append(p.Rewritten, srcPath)
 		for _, r := range reps {
 			if n := hits[r.Value]; n > 0 {
@@ -234,6 +322,11 @@ func PlanInit(src *Source, opts InitOptions) (InitPlan, error) {
 			p.Warnings = append(p.Warnings, fmt.Sprintf("%q (%s) is short, so it may have replaced more than meant; check the counts", r.Value, r.Input))
 		case total[r.Input] > frequentValue:
 			p.Warnings = append(p.Warnings, fmt.Sprintf("%q (%s) was replaced %d times, in all its spellings; check it didn't replace more than meant", r.Value, r.Input, total[r.Input]))
+		}
+	}
+	for _, in := range unvaried {
+		if where := left[in.Input]; len(where) > 0 {
+			p.Warnings = append(p.Warnings, fmt.Sprintf("--input %s=%s: %q, in some spelling, is left in %d SRC file(s) (first %s); if those are uses of %s, make it --replace %s=%s", in.Input, in.Value, in.Value, len(where), where[0], in.Input, in.Value, in.Input))
 		}
 	}
 	for _, sp := range opts.Spellings {
@@ -258,6 +351,34 @@ type replacing struct {
 	// warnings are automatic spellings left out because another input
 	// has them too.
 	warnings []string
+}
+
+// nameFromReplace is why --input can't declare name.
+const nameFromReplace = "name is the repository's name, so it comes from --replace <repo name>=name"
+
+// addInputs adds the --input values to given, the source's values by
+// input, refusing one another flag already declares, and one whose value
+// is a spelling of a --replace's: the leak check looks for those wherever
+// the --input prints, and would blame the --replace.
+func addInputs(given map[string]any, inputs, reps []Replacement) error {
+	for _, in := range inputs {
+		flag := in.Input
+		if in.Type != "" && in.Type != templates.TypeString {
+			flag += ":" + string(in.Type)
+		}
+		flag += "=" + in.Value
+		i := slices.IndexFunc(reps, func(r Replacement) bool { return slices.Contains(Variants(r.Value), in.Value) })
+		switch _, dup := given[in.Input]; {
+		case in.Input == "name":
+			return fmt.Errorf("--input %s: %s", flag, nameFromReplace)
+		case dup:
+			return fmt.Errorf("--input %s: input %s is declared twice (by another --input or a --replace); each input takes one flag", flag, in.Input)
+		case i >= 0:
+			return fmt.Errorf("--input %s: %q is %s's value (%s), and the checks can't tell two inputs with one value apart; add %s to feanor.yaml by hand", flag, in.Value, reps[i].Input, reps[i].Form, in.Input)
+		}
+		given[in.Input] = in.Value
+	}
+	return nil
 }
 
 // checkReplacements validates the replacements and spellings, and adds
@@ -472,12 +593,15 @@ func manifestFor(opts InitOptions, given map[string]any) ([]byte, []string) {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "name: %s\nversion: 0.1.0\ntitle: %s\ndescription: %s\n\ninputs:\n", q(opts.Name), q(title), q(description))
-	for _, r := range opts.Replacements {
+	for _, r := range append(slices.Clone(opts.Replacements), opts.Inputs...) {
 		fmt.Fprintf(&b, "  - name: %s\n    type: %s\n    description: %s\n    required: true\n", q(r.Input), r.Type, q("TODO: describe "+r.Input))
-		if r.Type == templates.TypeInt {
-			n, _ := strconv.Atoi(r.Value) // ParseReplace checked it
+		switch r.Type {
+		case templates.TypeInt:
+			n, _ := strconv.Atoi(r.Value) // canonical checked it
 			fmt.Fprintf(&b, "    example: %d\n", n)
-		} else {
+		case templates.TypeBool:
+			fmt.Fprintf(&b, "    example: %s\n", r.Value) // true or false: canonical checked it
+		default:
 			fmt.Fprintf(&b, "    example: %s\n", q(r.Value))
 		}
 		pattern := map[string]string{"name": namePattern, "owner": ownerPattern}[r.Input]
@@ -525,7 +649,7 @@ func CheckPlan(p InitPlan, src *Source, samples map[string]string, keeps []Keep)
 	if err != nil {
 		return Report{}, fmt.Errorf("the template doesn't load: %w", err)
 	}
-	pr, err := Prepare(t, Options{Given: p.Given, Samples: samples, Keeps: keeps})
+	pr, err := Prepare(t, Options{Given: p.Given, Samples: samples, Keeps: keeps, Fixed: p.Fixed})
 	if err != nil {
 		return Report{}, err
 	}
@@ -543,6 +667,9 @@ type Sidecar struct {
 	// Excludes are the --exclude patterns: compare must leave out the same
 	// source files, or it would find them missing from the template.
 	Excludes []string `json:"excludes,omitempty"`
+	// Fixed are the inputs declared with --input, which compare's leak
+	// check doesn't look for either.
+	Fixed []string `json:"fixed,omitempty"`
 }
 
 // SidecarPath is where the sidecar of the template directory dir goes. The

@@ -198,12 +198,12 @@ func TestSuggest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Template != "go-service@0.3.0" || !slices.Equal(s.Replace, []string{"ledger=name", "web=app", "payments=owner", "8081=port:int"}) || !slices.Equal(s.ByHand, []string{"description", "ratio", "with_docker"}) {
+	if s.Template != "go-service@0.3.0" || !slices.Equal(s.Replace, []string{"ledger=name", "web=app", "payments=owner", "8081=port:int"}) || !slices.Equal(s.Input, []string{"with_docker:bool=true"}) || !slices.Equal(s.ByHand, []string{"description", "ratio"}) {
 		t.Errorf("suggestions = %+v", s)
 	}
 	// An int sharing a string input's value is added by hand too.
 	s, err = Suggest([]byte(`{"template":"t","version":"1","inputs":{"name":"8081","port":8081}}`))
-	if err != nil || !slices.Equal(s.Replace, []string{"8081=name"}) || !slices.Equal(s.ByHand, []string{"port"}) {
+	if err != nil || !slices.Equal(s.Replace, []string{"8081=name"}) || len(s.Input) != 0 || !slices.Equal(s.ByHand, []string{"port"}) {
 		t.Errorf("shared int value: %+v, %v", s, err)
 	}
 	if s, err := Suggest(nil); err != nil || s.Template != "" {
@@ -215,10 +215,10 @@ func TestSuggest(t *testing.T) {
 	if _, err := Suggest([]byte(`{"inputs":{"name":"ledger"}}`)); err == nil {
 		t.Error("answers naming no template were accepted")
 	}
-	// --replace refuses a value given twice, so the second input sharing it
-	// is added by hand.
+	// Neither flag takes a value given twice, so the second input sharing
+	// it is added by hand.
 	s, err = Suggest([]byte(`{"template":"t","version":"1.0.0","inputs":{"name":"ledger","app":"ledger","owner":"books"}}`))
-	if err != nil || !slices.Equal(s.Replace, []string{"ledger=name", "books=owner"}) || !slices.Equal(s.ByHand, []string{"app"}) {
+	if err != nil || !slices.Equal(s.Replace, []string{"ledger=name", "books=owner"}) || len(s.Input) != 0 || !slices.Equal(s.ByHand, []string{"app"}) {
 		t.Errorf("shared value: %+v, %v", s, err)
 	}
 }
@@ -227,7 +227,7 @@ func TestSuggest(t *testing.T) {
 // rendered with either maps back to the source spelling of the same form.
 func TestBackMapperGoInitialisms(t *testing.T) {
 	m := &templates.Manifest{Inputs: []templates.Input{{Name: "name", Type: templates.TypeString}}}
-	s, err := Samples(m, map[string]any{"name": "billing-api"}, nil)
+	s, err := Samples(m, map[string]any{"name": "billing-api"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

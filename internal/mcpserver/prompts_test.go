@@ -22,6 +22,7 @@ func TestTemplatisePromptText(t *testing.T) {
 		"feanor templates init SRC OUT",
 		"--spelling VALUE=INPUT:FORM",
 		"--exclude GLOB",
+		"--input NAME=VALUE",
 		"`renamed`",
 		"feanor templates render OUT --compare SRC",
 		"--package-out",
