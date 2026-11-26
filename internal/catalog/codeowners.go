@@ -28,15 +28,22 @@ type CodeownersRule struct {
 const (
 	MaxCodeownersBytes = 1 << 20
 	MaxCodeownersRules = 1000
+	// Matching costs about a pattern's runs of "*" times the path's length,
+	// for every rule ("?" costs what a letter does): 16 runs (after
+	// collapsing "***" and "**/**") and a 1 KiB path keep the worst file
+	// near 0.2s, where unbounded ones cost tens of seconds. Real patterns
+	// have a handful; real paths are shorter.
+	MaxCodeownersStarRuns = 16
+	MaxCodeownersPath     = 1024
 )
 
 // ParseCodeowners reads a CODEOWNERS file. Lines GitHub would reject (a "!"
 // negation, a "[" range) are left out and described in problems, as GitHub
-// ignores them too. A line past a claim's bounds is described there too: an
-// oversized pattern is left out (it can't be stored; its paths keep an
-// earlier rule's owners, and no real path is that long), and too many or
-// oversized owners leave the pattern with none. A file over the bounds is
-// an error.
+// ignores them too. A line past a claim's bounds is described there too:
+// an oversized pattern, or one with more than MaxCodeownersStarRuns runs
+// of "*", is left out (its paths keep an earlier rule's owners; no real
+// pattern is either), and too many or oversized owners leave the pattern
+// with none. A file over the bounds is an error.
 func ParseCodeowners(b []byte) (rules []CodeownersRule, problems []string, err error) {
 	if len(b) > MaxCodeownersBytes {
 		return nil, nil, fmt.Errorf("CODEOWNERS is %d bytes; the limit is %d", len(b), MaxCodeownersBytes)
@@ -55,6 +62,12 @@ func ParseCodeowners(b []byte) (rules []CodeownersRule, problems []string, err e
 		// so one outlandish line costs only itself.
 		if len(pattern) > maxClaimString {
 			problems = append(problems, fmt.Sprintf("line %d: the pattern is over %d bytes", i+1, maxClaimString))
+			continue
+		}
+		if collapsedStarRuns(pattern) > MaxCodeownersStarRuns {
+			// Left out, as an oversized pattern is: matching it is what
+			// costs, so it can't be kept as an unowned rule either.
+			problems = append(problems, fmt.Sprintf("line %d: the pattern has more than %d runs of \"*\"; its paths keep an earlier rule's owners", i+1, MaxCodeownersStarRuns))
 			continue
 		}
 		owners := append([]string{}, fields[1:]...)
@@ -87,26 +100,68 @@ func codeownersFields(line string) []string {
 }
 
 // MatchCodeowners is the rule that decides path's owners: the last one
-// whose pattern matches. ok is false when none does.
+// whose pattern matches. ok is false when none does, or path is over
+// MaxCodeownersPath. A rule past MaxCodeownersStarRuns (stored before it) or
+// that doesn't compile never matches, as ParseCodeowners would have left it
+// out.
 func MatchCodeowners(rules []CodeownersRule, path string) (rule CodeownersRule, ok bool) {
 	path = strings.TrimPrefix(path, "/")
+	if len(path) > MaxCodeownersPath {
+		return CodeownersRule{}, false
+	}
 	for _, r := range slices.Backward(rules) {
-		if codeownersPattern(r.Pattern).MatchString(path) {
+		p := collapse(r.Pattern)
+		if starRuns(p) > MaxCodeownersStarRuns {
+			continue
+		}
+		if re, err := globPattern(p); err == nil && re.MatchString(path) {
 			return r, true
 		}
 	}
 	return CodeownersRule{}, false
 }
 
+// collapse rewrites p's redundant wildcards without changing what it
+// matches: a run of stars not before "/" matches what "**" does (any
+// text), one before "/" what "***/" does (any text, then a slash), and
+// "**/**" not after another star matches what "**" does.
+func collapse(p string) string {
+	for {
+		q := starRunRe.ReplaceAllStringFunc(p, func(run string) string {
+			if strings.HasSuffix(run, "/") {
+				return "***/"
+			}
+			return "**"
+		})
+		q = doubleStarsRe.ReplaceAllString(q, "${1}**")
+		if q == p {
+			return p
+		}
+		p = q
+	}
+}
+
+var (
+	starRunRe     = regexp.MustCompile(`\*{3,}/?`)
+	doubleStarsRe = regexp.MustCompile(`(^|[^*])\*\*/\*\*`)
+	starsRe       = regexp.MustCompile(`\*+`)
+)
+
+// collapsedStarRuns counts p's runs of "*" once collapsed, which are
+// what matching costs ("?" costs what a letter does).
+func collapsedStarRuns(p string) int { return starRuns(collapse(p)) }
+
+func starRuns(p string) int { return len(starsRe.FindAllStringIndex(p, -1)) }
+
 // catchAll are the patterns that match every path.
 var catchAll = map[string]bool{"*": true, "**": true, "/**": true, "**/*": true, "/**/*": true}
 
 // CatchAllOwner is the project's owner by CODEOWNERS: the first owner of
 // the last rule matching every path, or "" when there is none or it names
-// no one.
+// no one. A pattern counts once collapsed, so "/**/**" is one.
 func CatchAllOwner(rules []CodeownersRule) string {
 	for _, r := range slices.Backward(rules) {
-		if catchAll[r.Pattern] {
+		if catchAll[collapse(r.Pattern)] {
 			if len(r.Owners) == 0 {
 				return ""
 			}
@@ -116,12 +171,13 @@ func CatchAllOwner(rules []CodeownersRule) string {
 	return ""
 }
 
-// codeownersPattern compiles a pattern to a regular expression over a
-// repository-relative path. A pattern with a slash other than a trailing
-// one is anchored at the root; one without matches at any depth. Matching a
-// directory matches everything under it, except for "dir/*", which GitHub
-// limits to dir's own files.
-func codeownersPattern(p string) *regexp.Regexp {
+// globPattern compiles a pattern to a regular expression over a
+// repository-relative path; callers collapse it first, which keeps what it
+// matches and shrinks what matching costs. A pattern with a slash other
+// than a trailing one is anchored at the root; one without matches at any
+// depth. Matching a directory matches everything under it, except for
+// "dir/*", which GitHub limits to dir's own files.
+func globPattern(p string) (*regexp.Regexp, error) {
 	dirOnly := strings.HasSuffix(p, "/")
 	p = strings.TrimSuffix(p, "/")
 	anchored := strings.Contains(p, "/")
@@ -156,7 +212,7 @@ func codeownersPattern(p string) *regexp.Regexp {
 		re.WriteString("(?:/.*)?")
 	}
 	re.WriteString("$")
-	return regexp.MustCompile(re.String())
+	return regexp.Compile(re.String())
 }
 
 // PathOwnership is who owns one path of a project, by its rules: the rule
@@ -169,6 +225,7 @@ type PathOwnership struct {
 }
 
 // OwnersOf is path's owners by the project's chosen owners_by_path claim.
+// A path over MaxCodeownersPath matches no rule, so callers bound it first.
 // ok is false when no source has recorded the project's rules, or this
 // release can't read them.
 func OwnersOf(claims []Claim, path string) (o PathOwnership, ok bool) {

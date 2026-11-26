@@ -222,3 +222,101 @@ func TestOwnersOf(t *testing.T) {
 		t.Errorf("no rule matching: %+v %v", o, ok)
 	}
 }
+
+// Runs of "*" are bounded, since matching costs about their number times the
+// path's length for every rule; redundant ones collapse first, so a pattern
+// that only repeats "**/" costs what one does.
+func TestCodeownersStarRunBounds(t *testing.T) {
+	for _, tc := range []struct {
+		pattern string
+		match   []string
+		miss    []string
+	}{
+		{strings.Repeat("**/", 1300) + "logs", []string{"logs", "a/b/logs/x"}, []string{"blogs"}},
+		{"docs/" + strings.Repeat("*", 50), []string{"docs/a", "docs/a/b"}, []string{"src/docs/a"}},
+		{"/**/**/*.go", []string{"main.go", "a/b/c.go"}, []string{"main.rs"}},
+	} {
+		if w := collapsedStarRuns(tc.pattern); w > 2 {
+			t.Errorf("%.30s: %d runs of \"*\" after collapsing", tc.pattern, w)
+		}
+		rules := []CodeownersRule{{Pattern: tc.pattern, Owners: []string{"@o"}}}
+		for _, p := range tc.match {
+			if _, ok := MatchCodeowners(rules, p); !ok {
+				t.Errorf("%.30s doesn't match %s", tc.pattern, p)
+			}
+		}
+		for _, p := range tc.miss {
+			if _, ok := MatchCodeowners(rules, p); ok {
+				t.Errorf("%.30s matches %s", tc.pattern, p)
+			}
+		}
+	}
+
+	many := strings.Repeat("a*", MaxCodeownersStarRuns+1)
+	rules, problems, err := ParseCodeowners([]byte("* @all\n" + strings.Repeat("a*", MaxCodeownersStarRuns) + " @ok\n" + many + " @x\n"))
+	if err != nil || len(rules) != 2 || len(problems) != 1 || !strings.Contains(problems[0], "line 3") {
+		t.Errorf("rules %+v, problems %v, %v", rules, problems, err)
+	}
+	// Stored before the bound: never matches, so the earlier rule decides.
+	stored := []CodeownersRule{{Pattern: "*", Owners: []string{"@all"}}, {Pattern: many, Owners: []string{"@x"}}}
+	if r, _ := MatchCodeowners(stored, "aaaaaaaaaaaaaaaaaaaaaaaa"); r.Pattern != "*" {
+		t.Errorf("an over-bound stored rule matched: %+v", r)
+	}
+	if _, ok := MatchCodeowners(stored, strings.Repeat("a", MaxCodeownersPath+1)); ok {
+		t.Error("a path over the bound matched")
+	}
+}
+
+// Collapsing changes what a pattern costs, never what it matches.
+func TestCollapseKeepsMeaning(t *testing.T) {
+	patterns := []string{"***/foo", "***foo", "a/***", "a/***/b", "**/**/logs", "/**/**", "***/**", "a***b", "*****/x/", "**/**/**/*.go", "x/**/**", "a/**/***/b"}
+	paths := []string{"foo", "a/foo", "a/b/foo", "xfoo", "a", "a/b", "a/x/b", "ab", "axxb", "a/b/c", "logs", "x/logs/y", "x", "x/y", "x/y/z.go", "m.go", "q/x/r", "foo/bar"}
+	for _, p := range patterns {
+		before, err := globPattern(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, err := globPattern(collapse(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range paths {
+			if b, a := before.MatchString(path), after.MatchString(path); b != a {
+				t.Errorf("%s (collapsed %s) on %s: %v before, %v after", p, collapse(p), path, b, a)
+			}
+		}
+	}
+}
+
+// A catch-all spelled with redundant wildcards is still the project's owner.
+func TestCatchAllOwnerCollapsed(t *testing.T) {
+	for _, p := range []string{"/**/**", "**/**", "***", "*****"} {
+		if got := CatchAllOwner([]CodeownersRule{{Pattern: p, Owners: []string{"@platform"}}}); got != "@platform" {
+			t.Errorf("%s: owner %q", p, got)
+		}
+	}
+	if got := CatchAllOwner([]CodeownersRule{{Pattern: "**/x", Owners: []string{"@x"}}}); got != "" {
+		t.Errorf("a pattern that isn't a catch-all: %q", got)
+	}
+}
+
+// Only runs of stars count toward the bound: "?" costs what a letter does,
+// and "***/" is one run.
+func TestCodeownersStarRunCount(t *testing.T) {
+	for _, tc := range []struct {
+		pattern string
+		want    int
+	}{
+		{"/migrations/" + strings.Repeat("?", 20) + "_*.sql", 1},
+		{strings.Repeat("***/a", 9), 9},
+		{"a*b**c***d", 3},
+	} {
+		if got := collapsedStarRuns(tc.pattern); got != tc.want {
+			t.Errorf("%s: %d, want %d", tc.pattern, got, tc.want)
+		}
+	}
+	rules, problems, err := ParseCodeowners([]byte("/migrations/" + strings.Repeat("?", 20) + "_*.sql @db\n"))
+	if err != nil || len(rules) != 1 || len(problems) != 0 {
+		t.Errorf("a fixed-width pattern: %+v %v %v", rules, problems, err)
+	}
+}

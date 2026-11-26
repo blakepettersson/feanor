@@ -164,7 +164,8 @@ func ownerName(org, owner string) string {
 const filesBatch = 20
 
 // FilesRead is what ReadFiles read: Files by external ID, and what the
-// reads cost (GraphQL points for GitHub).
+// reads cost (GraphQL points for GitHub). A response over the size limit
+// reports no cost, so Cost leaves out the few such requests a split makes.
 type FilesRead struct {
 	Files map[string]Files
 	Cost  int
@@ -174,61 +175,86 @@ type FilesRead struct {
 // each repository's name and head) at their head commit, by external ID. A
 // repository missing from the result couldn't be read: its head isn't
 // recorded, so the next scan tries again. A repository GitHub reports an
-// error for is left out alone, and a failed batch doesn't stop the ones
-// after it.
+// error for is left out alone, a failed batch doesn't stop the ones after
+// it, and one whose files alone overflow a response reads as unusable
+// (readBatch).
 func (g GitHub) ReadFiles(ctx context.Context, org string, repos []catalog.Observation) (FilesRead, error) {
 	out := FilesRead{Files: map[string]Files{}}
 	var errs []error
 	for start := 0; start < len(repos); start += filesBatch {
 		batch := repos[start:min(start+filesBatch, len(repos))]
-		query, vars, ids := filesQuery(org, batch)
-		if len(ids) == 0 {
-			continue
-		}
-		var data map[string]json.RawMessage
-		fieldErrs, err := g.graphqlPartial(ctx, query, vars, &data, true)
-		if err != nil {
-			if ctx.Err() != nil {
-				return out, err
-			}
-			errs = append(errs, err)
-			continue
-		}
-		// A repository with an error anywhere in its files (one the token
-		// can't read, or one gone since listing) is left out whole: a field
-		// that failed reads as null, which would otherwise mean the file is
-		// absent and drop its claims.
-		failed := map[string]bool{}
-		for _, e := range fieldErrs {
-			alias, _ := e.Path[0].(string)
-			switch id, ok := ids[alias]; {
-			case failed[alias]: // its first error is reported already
-			case ok:
-				errs = append(errs, fmt.Errorf("repository %s: %s", id, e.Message))
-				failed[alias] = true
-			default:
-				// Not a repository's field (rateLimit): say so, rather than
-				// read its null as nothing.
-				errs = append(errs, fmt.Errorf("github graphql: %v: %s", e.Path, e.Message))
-			}
-		}
-		maps.DeleteFunc(ids, func(alias, _ string) bool { return failed[alias] })
-		var rl rateLimit
-		if err := json.Unmarshal(data["rateLimit"], &rl); err == nil {
-			out.Cost += rl.Cost
-		}
-		for alias, id := range ids {
-			var f *repoFiles
-			if err := json.Unmarshal(data[alias], &f); err != nil {
-				errs = append(errs, fmt.Errorf("repository %s: %w", id, err))
-				continue
-			}
-			if f != nil {
-				out.Files[id] = fileClaims(org, *f)
-			}
+		if err := g.readBatch(ctx, org, batch, &out, &errs); err != nil {
+			return out, err
 		}
 	}
 	return out, errors.Join(errs...)
+}
+
+// readBatch reads one batch's files into out, adding what failed to errs;
+// it returns an error only when ctx is done. A response over maxResponse is
+// split in halves until the repository it comes from is alone: that one's
+// files are all unusable, and the rest are read. Its writers chose the
+// sizes, and could as well delete the files, so losing all its file claims
+// costs no one else.
+func (g GitHub) readBatch(ctx context.Context, org string, batch []catalog.Observation, out *FilesRead, errs *[]error) error {
+	query, vars, ids := filesQuery(org, batch)
+	if len(ids) == 0 {
+		return nil
+	}
+	var data map[string]json.RawMessage
+	fieldErrs, err := g.graphqlPartial(ctx, query, vars, &data, true)
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case errors.Is(err, errTooLarge) && len(ids) > 1:
+		mid := len(batch) / 2
+		if err := g.readBatch(ctx, org, batch[:mid], out, errs); err != nil {
+			return err
+		}
+		return g.readBatch(ctx, org, batch[mid:], out, errs)
+	case errors.Is(err, errTooLarge):
+		for _, id := range ids {
+			out.Files[id] = Files{Sources: fileSources, Problems: []string{fmt.Sprintf("its files are over %d bytes together", maxResponse)}}
+		}
+		return nil
+	case err != nil:
+		*errs = append(*errs, err)
+		return nil
+	}
+	// A repository with an error anywhere in its files (one the token
+	// can't read, or one gone since listing) is left out whole: a field
+	// that failed reads as null, which would otherwise mean the file is
+	// absent and drop its claims.
+	failed := map[string]bool{}
+	for _, e := range fieldErrs {
+		alias, _ := e.Path[0].(string)
+		switch id, ok := ids[alias]; {
+		case failed[alias]: // its first error is reported already
+		case ok:
+			*errs = append(*errs, fmt.Errorf("repository %s: %s", id, e.Message))
+			failed[alias] = true
+		default:
+			// Not a repository's field (rateLimit): say so, rather than
+			// read its null as nothing.
+			*errs = append(*errs, fmt.Errorf("github graphql: %v: %s", e.Path, e.Message))
+		}
+	}
+	maps.DeleteFunc(ids, func(alias, _ string) bool { return failed[alias] })
+	var rl rateLimit
+	if err := json.Unmarshal(data["rateLimit"], &rl); err == nil {
+		out.Cost += rl.Cost
+	}
+	for alias, id := range ids {
+		var f *repoFiles
+		if err := json.Unmarshal(data[alias], &f); err != nil {
+			*errs = append(*errs, fmt.Errorf("repository %s: %w", id, err))
+			continue
+		}
+		if f != nil {
+			out.Files[id] = fileClaims(org, *f)
+		}
+	}
+	return nil
 }
 
 // filesQuery reads each repository's files at its head commit, one aliased

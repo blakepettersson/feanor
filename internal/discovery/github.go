@@ -50,6 +50,10 @@ const requestTimeout = 30 * time.Second
 // topics each is well under 1 MiB.
 const maxResponse = 8 << 20
 
+// errTooLarge is a response over maxResponse: the same query gets the same
+// answer, so it isn't retried.
+var errTooLarge = fmt.Errorf("github graphql: response over %d bytes", maxResponse)
+
 // reposQuery lists one page of an org's repositories, with what the
 // claims need and the query's own cost.
 const reposQuery = `query($org: String!, $after: String) {
@@ -164,6 +168,9 @@ func (g GitHub) graphqlPartial(ctx context.Context, query string, vars map[strin
 	}
 	for attempt := 1; ; attempt++ {
 		status, header, data, err := g.post(ctx, endpoint, body)
+		if errors.Is(err, errTooLarge) {
+			return nil, err
+		}
 		var r gqlResponse
 		if err == nil && status == http.StatusOK {
 			if err := json.Unmarshal(data, &r); err != nil {
@@ -221,7 +228,13 @@ func (g GitHub) post(ctx context.Context, endpoint string, body []byte) (int, ht
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err == nil && len(data) > maxResponse {
-		err = fmt.Errorf("github graphql: response over %d bytes", maxResponse)
+		// Only a successful answer is too large to use; an oversized error
+		// page is still an error status, for decide to judge.
+		if resp.StatusCode == http.StatusOK {
+			err = errTooLarge
+		} else {
+			data = data[:maxResponse]
+		}
 	}
 	return resp.StatusCode, resp.Header, data, err
 }

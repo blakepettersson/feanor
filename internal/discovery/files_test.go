@@ -154,6 +154,58 @@ func TestReadFilesReportsOtherFieldErrors(t *testing.T) {
 	}
 }
 
+// A repository whose files alone overflow a response is split out of its
+// batch rather than retried: it reads as unusable, so its head is recorded
+// and it isn't fetched again each scan, and the rest of the batch is read.
+func TestReadFilesSplitsOversizedBatch(t *testing.T) {
+	f := &fakeGitHub{huge: map[string]bool{"r2": true}, files: map[string]map[string]string{}}
+	var repos []catalog.Observation
+	for i := range 4 {
+		name := fmt.Sprintf("r%d", i)
+		o := obs(t, fmt.Sprintf("R_%d", i), name)
+		o.Claims = append(o.Claims, headClaim(t, "h"))
+		repos = append(repos, o)
+		f.files[name] = map[string]string{"h:CODEOWNERS": "* @acme/" + name + "\n"}
+	}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	gh := GitHub{ConnectorName: "github", API: srv.URL, Token: "tok", Orgs: []string{"acme"}, Sleep: noSleep}
+	got, err := gh.ReadFiles(context.Background(), "acme", repos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 4 too large, then 2 read and 2 too large, then 1 read and 1 too large.
+	if f.fileRequests != 5 {
+		t.Errorf("%d requests, want 5 (no retries of an oversized response)", f.fileRequests)
+	}
+	for i := range 4 {
+		files, ok := got.Files[fmt.Sprintf("github.com:R_%d", i)]
+		switch {
+		case !ok:
+			t.Errorf("r%d not read", i)
+		case i == 2 && (len(files.Claims) != 0 || len(files.Problems) != 1 || len(files.Sources) != 2):
+			t.Errorf("the oversized repository: %+v", files)
+		case i != 2 && !strings.Contains(claimsOf(files), fmt.Sprintf(`"r%d"`, i)):
+			t.Errorf("r%d: %s", i, claimsOf(files))
+		}
+	}
+}
+
+// An oversized error page is an error, retried as one, not a repository
+// whose files are unusable.
+func TestReadFilesOversizedErrorPage(t *testing.T) {
+	f := &fakeGitHub{hugeError: true}
+	o := obs(t, "R_1", "api")
+	o.Claims = append(o.Claims, headClaim(t, "h"))
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	gh := GitHub{ConnectorName: "github", API: srv.URL, Token: "tok", Orgs: []string{"acme"}, Sleep: noSleep}
+	got, err := gh.ReadFiles(context.Background(), "acme", []catalog.Observation{o})
+	if err == nil || len(got.Files) != 0 || f.fileRequests != maxAttempts {
+		t.Errorf("files %+v, %d requests, %v", got.Files, f.fileRequests, err)
+	}
+}
+
 // Files are read when a repository is new or its head moved, and again
 // after a read failed; never for an unchanged head.
 func TestScannerReadsFilesOnlyWhenHeadMoves(t *testing.T) {

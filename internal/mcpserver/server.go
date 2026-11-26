@@ -318,10 +318,6 @@ type pathOwnersDTO struct {
 	Source string `json:"source"`
 }
 
-// maxContextPath bounds path: Linux's PATH_MAX, longer than any real
-// repository path.
-const maxContextPath = 4096
-
 // getContextFor matches the catalog by name or repo URL.
 func (h *handlers) getContextFor(ctx context.Context, _ *mcp.CallToolRequest, in contextIn) (*mcp.CallToolResult, contextOut, error) {
 	// Reduce any URL or remote form (https, ssh://, scp-style, with userinfo or
@@ -337,8 +333,9 @@ func (h *handlers) getContextFor(ctx context.Context, _ *mcp.CallToolRequest, in
 		return nil, contextOut{}, errors.New("ref is empty: pass a repository URL (e.g. the output of `git remote get-url origin`), owner/repo, or a project name")
 	}
 	path := strings.TrimPrefix(strings.TrimSpace(in.Path), "./")
-	if len(path) > maxContextPath {
-		return nil, contextOut{}, fmt.Errorf("path is over %d bytes: pass a path relative to the repository root", maxContextPath)
+	// Matching CODEOWNERS costs about the path's length per rule.
+	if len(path) > catalog.MaxCodeownersPath {
+		return nil, contextOut{}, fmt.Errorf("path is over %d bytes: pass a path relative to the repository root", catalog.MaxCodeownersPath)
 	}
 	ps, err := h.d.Catalog.ListProjects(ctx, catalog.Filter{Name: name, Limit: 5})
 	if err != nil {

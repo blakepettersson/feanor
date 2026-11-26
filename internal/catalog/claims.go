@@ -8,9 +8,12 @@ import (
 	"io"
 	"math/big"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
+
+	"golang.org/x/mod/semver"
 )
 
 // Every fact about a project is a claim: what one source says about one
@@ -180,6 +183,15 @@ func NewClaim(source, attribute string, value any) (Claim, error) {
 		if v.Name == "" {
 			return Claim{}, fmt.Errorf("template claim from %s has no name", source)
 		}
+		// Feanor's own claim is a template it served, checked by the manifest
+		// rules; holding it to these as well could fail a create after its
+		// repository exists, or every later write of a project whose fields
+		// echo another source's claim.
+		if source != FromFeanor {
+			if err := checkTemplateClaim(v); err != nil {
+				return Claim{}, fmt.Errorf("template claim from %s: %w", source, err)
+			}
+		}
 		// One spelling of "no inputs", so it compares equal to what was
 		// stored before.
 		if v.Inputs == nil {
@@ -192,6 +204,37 @@ func NewClaim(source, attribute string, value any) (Claim, error) {
 		return Claim{}, fmt.Errorf("%s claim from %s: %w", attribute, source, err)
 	}
 	return Claim{Attribute: attribute, Source: source, Value: b, Confidence: sourceConfidence[source]}, nil
+}
+
+// A template claim from a repository comes from answers.json, which anyone
+// with push access writes, and goes out to agents in every project listing:
+// its fields are held to the shapes Feanor writes them in, and its inputs to
+// a size far past any template's.
+var (
+	templateNameRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,127}$`) // templates' manifest name rule, bounded
+	// templateDigestRe is the OCI digest grammar (algorithm:encoded).
+	templateDigestRe = regexp.MustCompile(`^[a-z0-9]+(?:[+._-][a-z0-9]+)*:[a-zA-Z0-9=_-]{1,128}$`)
+)
+
+const maxTemplateInputs = 64 << 10
+
+func checkTemplateClaim(t TemplateClaim) error {
+	switch {
+	case !templateNameRe.MatchString(t.Name):
+		return fmt.Errorf("the name %.64q isn't a template name", t.Name)
+	case t.Version != "" && !semver.IsValid("v"+strings.TrimPrefix(t.Version, "v")):
+		return fmt.Errorf("the version %.64q isn't semver", t.Version)
+	case t.Digest != "" && !templateDigestRe.MatchString(t.Digest):
+		return fmt.Errorf("the digest %.64q isn't a digest", t.Digest)
+	}
+	b, err := json.Marshal(t.Inputs)
+	if err != nil {
+		return err
+	}
+	if len(b) > maxTemplateInputs {
+		return fmt.Errorf("the inputs are %d bytes encoded; the limit is %d", len(b), maxTemplateInputs)
+	}
+	return nil
 }
 
 // FeanorClaims is what Feanor itself says about p: the fields it set when it
