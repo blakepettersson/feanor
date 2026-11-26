@@ -371,6 +371,9 @@ func TestServeDiscoversInMemory(t *testing.T) {
 	if res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "list_projects", Arguments: map[string]any{"query": strings.Repeat("w ", 9)}}); err != nil || !res.IsError {
 		t.Errorf("a nine-word query: %+v, %v", res, err)
 	}
+	if res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "get_context_for", Arguments: map[string]any{"ref": "ledger", "path": strings.Repeat("a", 1025)}}); err != nil || !res.IsError {
+		t.Errorf("a path over 1 KiB: %+v, %v", res, err)
+	}
 
 	ctxOut := call[struct {
 		Found      bool `json:"found"`

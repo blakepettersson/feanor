@@ -39,6 +39,11 @@ type fakeGitHub struct {
 	// forbidden repositories' files fail as GitHub fails a field the token
 	// can't read: null, with an error naming its path.
 	forbidden map[string]bool
+	// huge repositories' answers.json alone fills a response.
+	huge map[string]bool
+	// hugeError answers files queries with a 502 whose page is over the
+	// response limit.
+	hugeError bool
 	// rateLimitFieldErr fails the files response's rateLimit field alone.
 	rateLimitFieldErr bool
 }
@@ -108,6 +113,11 @@ func (f *fakeGitHub) serveFiles(w http.ResponseWriter, vars map[string]any) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	if f.hugeError {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(strings.Repeat("<html>", maxResponse/5)))
+		return
+	}
 	if f.failFiles {
 		w.WriteHeader(http.StatusBadGateway)
 		return
@@ -130,6 +140,10 @@ func (f *fakeGitHub) serveFiles(w http.ResponseWriter, vars map[string]any) {
 		data[alias] = map[string]any{
 			"answers": file(vars[alias+"a"]),
 			"co0":     file(vars[alias+"c0"]), "co1": file(vars[alias+"c1"]), "co2": file(vars[alias+"c2"]),
+		}
+		if f.huge[v.(string)] {
+			big := strings.Repeat("x", maxResponse)
+			data[alias].(map[string]any)["answers"] = map[string]any{"__typename": "Blob", "text": big, "byteSize": len(big)}
 		}
 		if f.forbidden[v.(string)] {
 			for _, field := range []string{"answers", "co0"} {

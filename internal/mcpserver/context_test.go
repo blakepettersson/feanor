@@ -110,7 +110,7 @@ func TestContextPathOwnersAndConflicts(t *testing.T) {
 		len(out.Conflicts) != 1 || out.Conflicts[0].ChosenValue != "ledger-team" || out.Conflicts[0].OtherSource != catalog.FromFeanor || out.Conflicts[0].OtherValue != "payments" {
 		t.Errorf("without a path: %+v, %v", out, err)
 	}
-	if _, _, err := h.getContextFor(ctx, nil, contextIn{Ref: "ledger", Path: strings.Repeat("a/", maxContextPath)}); err == nil {
+	if _, _, err := h.getContextFor(ctx, nil, contextIn{Ref: "ledger", Path: strings.Repeat("a/", catalog.MaxCodeownersPath)}); err == nil {
 		t.Error("an oversized path was accepted")
 	}
 

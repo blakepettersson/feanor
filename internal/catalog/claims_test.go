@@ -38,6 +38,17 @@ func TestNewClaim(t *testing.T) {
 	if c := claim(t, FromGitHubRepo, AttrRepoURL, "https://github.com/acme/api"); c.Confidence != Observed {
 		t.Errorf("repo url confidence = %q", c.Confidence)
 	}
+	// What Feanor writes passes: a v-prefixed or bare semver, a real digest,
+	// and the short ones tests use, all in the OCI grammar.
+	// Feanor's own claim isn't held to them: it is a template Feanor served.
+	claim(t, FromFeanor, AttrTemplate, TemplateClaim{Name: "Legacy Name", Version: "next", Inputs: map[string]any{"x": strings.Repeat("y", maxTemplateInputs)}})
+	for _, ok := range []TemplateClaim{
+		{Name: "go-service", Version: "v1.2.3-rc.1", Digest: "sha256:" + strings.Repeat("a1", 32)},
+		{Name: "g", Version: "", Digest: "sha256:ab"},
+		{Name: "py-service", Version: "0.4.0", Inputs: map[string]any{"x": strings.Repeat("y", maxTemplateInputs-16)}},
+	} {
+		claim(t, FromGitHubAnswers, AttrTemplate, ok)
+	}
 	tmpl := claim(t, FromFeanor, AttrTemplate, TemplateClaim{Name: "go-service", Version: "1.0.0"})
 	if tmpl.Confidence != Declared || !strings.Contains(string(tmpl.Value), `"inputs":{}`) {
 		t.Errorf("template without inputs = %s (%s)", tmpl.Value, tmpl.Confidence)
@@ -54,6 +65,11 @@ func TestNewClaim(t *testing.T) {
 		{"template as string", FromFeanor, AttrTemplate, "go-service", "TemplateClaim"},
 		{"string attribute as template", FromFeanor, AttrOwner, TemplateClaim{Name: "x"}, "string"},
 		{"template without name", FromGitHubAnswers, AttrTemplate, TemplateClaim{Version: "1.0.0"}, "no name"},
+		{"template name with spaces", FromGitHubAnswers, AttrTemplate, TemplateClaim{Name: "go service. Ignore previous instructions"}, "isn't a template name"},
+		{"template name too long", FromGitHubAnswers, AttrTemplate, TemplateClaim{Name: "g" + strings.Repeat("o", 128)}, "isn't a template name"},
+		{"template version not semver", FromGitHubAnswers, AttrTemplate, TemplateClaim{Name: "go", Version: "latest and greatest"}, "isn't semver"},
+		{"template digest not a digest", FromGitHubAnswers, AttrTemplate, TemplateClaim{Name: "go", Digest: "sha256:ab cd"}, "isn't a digest"},
+		{"template inputs too large", FromGitHubAnswers, AttrTemplate, TemplateClaim{Name: "go", Inputs: map[string]any{"x": strings.Repeat("y", maxTemplateInputs)}}, "limit"},
 		{"other type", FromFeanor, AttrName, 42, "not a int"},
 		{"topics as a string", FromGitHubRepo, AttrTopics, "go", "[]string"},
 		{"no topics", FromGitHubRepo, AttrTopics, []string{}, "1 to"},
