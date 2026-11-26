@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -156,6 +157,66 @@ func TestCoercion(t *testing.T) {
 	}
 	if got["port"] != 9000 || got["with_docker"] != false {
 		t.Errorf("coercion failed: %v", got)
+	}
+}
+
+// Int inputs are bounded, so a template looping over one can't be made to
+// build without end; JSON's floats and strings are held to the same range.
+func TestIntInputBounds(t *testing.T) {
+	m := mustLoad(t, testFS()).Manifest
+	for _, ok := range []any{1_000_000, -1_000_000, float64(1_000_000), "999999"} {
+		if _, err := m.ResolveInputs(map[string]any{"name": "ok", "owner": "o", "port": ok}); err != nil {
+			t.Errorf("%v: %v", ok, err)
+		}
+	}
+	for _, bad := range []any{1_000_001, int64(-1_000_001), float64(35184372088832), float64(1e300), "9223372036854775807", "99999999999999999999"} {
+		// An integer out of range is told the range, however it was spelled.
+		if _, err := m.ResolveInputs(map[string]any{"name": "ok", "owner": "o", "port": bad}); err == nil || !strings.Contains(err.Error(), "from -1000000 to 1000000") {
+			t.Errorf("%v: %v", bad, err)
+		}
+	}
+	if _, err := m.ResolveInputs(map[string]any{"name": "ok", "owner": "o", "port": 1.5}); err == nil {
+		t.Error("1.5 accepted")
+	}
+	// The value is echoed in the error only in part.
+	for _, long := range []string{strings.Repeat("9", 1<<20), strings.Repeat("x", 1<<20)} {
+		_, err := m.ResolveInputs(map[string]any{"name": "ok", "owner": "o", "port": long})
+		switch {
+		case err == nil:
+			t.Errorf("a 1 MiB string %.8q... accepted", long)
+		case len(err.Error()) > 512 || !strings.Contains(err.Error(), strconv.Quote(long[:maxEcho])+"..."):
+			t.Errorf("a 1 MiB string: %d bytes of error, want its first %d and a mark", len(err.Error()), maxEcho)
+		}
+	}
+}
+
+// A render stops at MaxRenderedBytes in all, however its loops are built.
+func TestRenderOutputBounded(t *testing.T) {
+	fsys := testFS()
+	fsys["files/a.txt.tmpl"] = &fstest.MapFile{Data: []byte(`{{ range until 40 }}{{ repeat 1048576 "a" }}{{ end }}`)}
+	fsys["files/b.txt.tmpl"] = &fstest.MapFile{Data: []byte(`{{ range until 40 }}{{ repeat 1048576 "b" }}{{ end }}`)}
+	_, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, Funcs())
+	if !errors.Is(err, errRenderTooLarge) {
+		t.Errorf("80 MiB across two files: %v", err)
+	}
+	delete(fsys, "files/b.txt.tmpl")
+	if _, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, Funcs()); err != nil {
+		t.Errorf("40 MiB: %v", err)
+	}
+	// Files copied as they are count too.
+	fsys["files/big.bin"] = &fstest.MapFile{Data: make([]byte, 30<<20)}
+	if _, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, Funcs()); !errors.Is(err, errRenderTooLarge) {
+		t.Errorf("40 MiB rendered and 30 MiB copied: %v", err)
+	}
+	// A file whose path renders empty is not written, so it doesn't count.
+	delete(fsys, "files/big.bin")
+	fsys[`files/{{ if false }}big.bin{{ end }}`] = &fstest.MapFile{Data: make([]byte, 30<<20)}
+	if _, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, Funcs()); err != nil {
+		t.Errorf("40 MiB rendered and 30 MiB skipped: %v", err)
+	}
+	fsys[`files/{{ if false }}big.txt{{ end }}.tmpl`] = &fstest.MapFile{Data: []byte(`{{ range until 30 }}{{ repeat 1048576 "c" }}{{ end }}`)}
+	if _, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, Funcs()); err != nil {
+		t.Errorf("40 MiB rendered and a 30 MiB template skipped: %v", err)
 	}
 }
 
@@ -382,6 +443,7 @@ func TestGitPathRejected(t *testing.T) {
 	for _, p := range []string{
 		"files/.git/hooks/pre-commit", "files/sub/.git/config", "files/{{ \".git\" }}/config",
 		"files/.GIT/hooks/pre-commit", "files/sub/.Git/config", "files/.git./config", "files/.git /config", "files/{{ \".GIT\" }}/config",
+		"files/.g\u200cit/config", "files/{{ \".gi\u200dt\" }}/config", "files/.\ufeffgit/hooks/x",
 	} {
 		fsys := testFS()
 		fsys[p] = &fstest.MapFile{Data: []byte("x")}
@@ -750,6 +812,23 @@ func TestStrayFeanorYmlBesideFeanorJSON(t *testing.T) {
 	}
 }
 
+// A template whose path renders empty is skipped by the render, so Check
+// only parses it: its code may need values only set when it is included.
+func TestCheckSkipsTemplateWithEmptyPath(t *testing.T) {
+	fsys := fstest.MapFS{
+		ManifestFile: {Data: []byte("name: svc\nversion: 1.0.0\nrepo: {name: svc}\ninputs: [{name: db, default: \"\"}]\n")},
+		"files/a":    {Data: []byte("x")},
+		"files/{{ if .db }}db.yaml{{ end }}.tmpl": {Data: []byte("{{ .db.host }}")},
+	}
+	if err := Check(mustLoad(t, fsys), nil); err != nil {
+		t.Errorf("skipped template executed: %v", err)
+	}
+	fsys["files/{{ if .db }}db.yaml{{ end }}.tmpl"] = &fstest.MapFile{Data: []byte("{{ if .db }}")}
+	if err := Check(mustLoad(t, fsys), nil); err == nil || !strings.Contains(err.Error(), "unexpected EOF") {
+		t.Errorf("skipped template not parsed: %v", err)
+	}
+}
+
 func TestCheckWithoutSamples(t *testing.T) {
 	// A missing example is reported, and every file is still parsed.
 	fsys := fstest.MapFS{
@@ -924,5 +1003,27 @@ func TestFuncs(t *testing.T) {
 	fm["goinitialisms"] = nil
 	if Funcs()["goinitialisms"] == nil {
 		t.Error("Funcs shares its map between calls")
+	}
+}
+
+// go-service writes module_prefix into CODEOWNERS, so its pattern keeps out
+// what would add an owner there.
+func TestGoServiceModulePrefix(t *testing.T) {
+	tpl, err := LoadDir(filepath.Join("..", "..", "templates", "go-service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := func(prefix string) map[string]any {
+		return map[string]any{"name": "billing-api", "owner": "payments", "module_prefix": prefix}
+	}
+	for _, ok := range []string{"github.com/acme", "github.com/acme/", "gitlab.example.com/group/sub", "example.com"} {
+		if _, err := tpl.Manifest.ResolveInputs(in(ok)); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"mallory @acme", "github.com/acme @mallory", "@acme", "github.com/../x y", "github.com/acme\n* @evil", "github.com/acme/..", "github.com/./x"} {
+		if _, err := tpl.Manifest.ResolveInputs(in(bad)); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
 	}
 }

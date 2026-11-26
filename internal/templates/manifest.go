@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"reflect"
 	"regexp"
@@ -36,6 +37,11 @@ import (
 // MaxStringInput bounds a string input. Inputs are names, slugs and one-line
 // descriptions; GitHub caps repo descriptions at 350 characters.
 const MaxStringInput = 1024
+
+// MaxIntInput bounds an int input either way: ports, counts and sizes fit,
+// and a template looping over one (until, repeat) can't be made to build
+// without end.
+const MaxIntInput = 1_000_000
 
 const (
 	// ManifestFile is the manifest's file name at the template root.
@@ -399,24 +405,31 @@ func (in *Input) coerce(v any) (any, error) {
 		}
 		return nil, fmt.Errorf("want a boolean, got %T", v)
 	case TypeInt:
+		var n int64
 		switch x := v.(type) {
 		case int:
-			return x, nil
+			n = int64(x)
 		case int64:
-			return int(x), nil
+			n = x
 		case float64: // JSON numbers
-			if x != float64(int(x)) {
-				return nil, fmt.Errorf("want an integer, got %v", x)
+			if x != math.Trunc(x) || math.Abs(x) > MaxIntInput {
+				return nil, fmt.Errorf("want an integer from %d to %d, got %s", -MaxIntInput, MaxIntInput, strconv.FormatFloat(x, 'f', -1, 64))
 			}
-			return int(x), nil
+			n = int64(x)
 		case string:
-			n, err := strconv.Atoi(x)
-			if err != nil {
-				return nil, fmt.Errorf("want an integer, got %q", x)
+			var err error
+			if n, err = strconv.ParseInt(x, 10, 64); errors.Is(err, strconv.ErrRange) {
+				return nil, fmt.Errorf("want an integer from %d to %d, got %s", -MaxIntInput, MaxIntInput, echo(x))
+			} else if err != nil {
+				return nil, fmt.Errorf("want an integer, got %s", echo(x))
 			}
-			return n, nil
+		default:
+			return nil, fmt.Errorf("want an integer, got %T", v)
 		}
-		return nil, fmt.Errorf("want an integer, got %T", v)
+		if n < -MaxIntInput || n > MaxIntInput {
+			return nil, fmt.Errorf("want an integer from %d to %d, got %d", -MaxIntInput, MaxIntInput, n)
+		}
+		return int(n), nil
 	default:
 		s, ok := v.(string)
 		if !ok {
@@ -424,4 +437,21 @@ func (in *Input) coerce(v any) (any, error) {
 		}
 		return s, nil
 	}
+}
+
+// maxEcho bounds how much of a rejected value an error repeats: enough to
+// recognise it, not the megabytes a caller may have sent.
+const maxEcho = 32
+
+// echo is s quoted and cut to maxEcho runes, marked outside the quotes
+// when cut so the reader doesn't take the prefix for the whole value.
+func echo(s string) string {
+	n := 0
+	for i := range s {
+		if n == maxEcho {
+			return strconv.Quote(s[:i]) + "..."
+		}
+		n++
+	}
+	return strconv.Quote(s)
 }

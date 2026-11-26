@@ -113,7 +113,7 @@ The schema catches most mistakes, but `feanor templates validate` is the final w
 | Field | |
 | --- | --- |
 | `name` | Lowercase letters, digits and `_`, starting with a letter (`module_prefix`, not `module-prefix`). This is the name you use in templates: `{{ .module_prefix }}`. |
-| `type` | `string` (the default), `int` or `bool`. Values are converted, so `"8080"` works for an `int` and `"false"` for a `bool`. |
+| `type` | `string` (the default), `int` or `bool`. Values are converted, so `"8080"` works for an `int` and `"false"` for a `bool`. An `int` is from -1,000,000 to 1,000,000, and a `string` at most 1 KiB. |
 | `description` | The agent shows this to the developer, so say what the input is for and what a good value looks like. |
 | `required` | The developer must give a value. An empty string doesn't count. |
 | `default` | Used when no value is given. It must itself satisfy `pattern` and `enum`. |
@@ -168,7 +168,11 @@ conditions:
 
 ## The template language
 
-Templates use Go's [`text/template`](https://pkg.go.dev/text/template) with the [Sprig](https://masterminds.github.io/sprig/) function library, limited to its deterministic ("hermetic") functions: nothing that reads the clock, the environment or the network, or generates random values or keys. The same inputs always give the same output, which is what lets Feanor check at create time that the template hasn't changed since the developer saw the preview.
+Templates use Go's [`text/template`](https://pkg.go.dev/text/template) with the [Sprig](https://masterminds.github.io/sprig/) function library, limited to its deterministic ("hermetic") functions: nothing that reads the clock, the time zone, the environment, the host or the network, or generates random values or keys. The same inputs always give the same output, which is what lets Feanor check at create time that the template hasn't changed since the developer saw the preview.
+
+That leaves out some of what Sprig calls hermetic: the date functions (`ago`, `toDate`, `mustToDate`, `durationRound`, `unixEpoch`, `mustDateModify`), `randInt`, `shuffle`, `bcrypt`, `htpasswd`, `encryptAES`, the certificate and key generators (`genPrivateKey`, `genCA`, `genSelfSignedCert`, `genSignedCert` and their `WithKey` forms) and the `os` path functions (`osBase`, `osDir` and the rest: use `base`, `dir`, `ext`, `clean` and `isAbs`). A template that calls one fails `feanor templates validate`.
+
+Rendering is bounded, so inputs can't make a template exhaust the server: `repeat`, `indent` and `nindent` build at most 1 MiB, `join`, `replace`, `wrapWith` and the `regexReplaceAll` functions add at most 1 MiB to what they are given, `until`, `untilStep` and `seq` build at most 100,000 numbers, and a project renders to at most 64 MiB in all, files copied as they are included. Past a bound, rendering fails with an error naming it. A template is still code, though: one written to grow a value in a variable on every pass of a loop can use a lot of memory before it writes anything, so review templates as you would code, and sign the ones you serve.
 
 Feanor adds one function of its own: `goinitialisms` spells a value as an exported Go name, with initialisms in capitals (`{{ goinitialisms .name }}` gives `BillingAPI` for `billing-api`, `UserID` for `user_id`). A template that uses it needs a Feanor server that has it, so upgrade every server before publishing one.
 
