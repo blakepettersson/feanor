@@ -387,4 +387,11 @@ func TestTemplatisePrompt(t *testing.T) {
 			t.Errorf("prompt lacks %q:\n%s", want, text)
 		}
 	}
+	// The same text as a tool, for agents, decoded by its wire name.
+	tool := call[struct {
+		Instructions string `json:"instructions"`
+	}](t, cs, "templatise_instructions", map[string]any{"source": "~/src/ledger", "name": "ledger-svc"})
+	if tool.Instructions != text {
+		t.Errorf("templatise_instructions differs from the prompt:\n%s", tool.Instructions)
+	}
 }
