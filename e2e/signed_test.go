@@ -6,8 +6,10 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // TestSignedPackage checks keyless verification against a real signature:
@@ -59,7 +61,26 @@ func TestSignedPackage(t *testing.T) {
 
 	// Trusting someone else: the same package is refused.
 	other := startStdioWith(t, newDB(t), t.TempDir(), "--template-ref", ref, "--trust-policy", policy(`^https://github\.com/someone-else/`))
-	if msg := text(callRaw(t, other, "list_templates", nil)); !strings.Contains(msg, "no signature from a trusted signer") {
+	if msg := settledTemplates(t, other); !strings.Contains(msg, "no signature from a trusted signer") {
 		t.Errorf("package signed by an untrusted identity: %q", msg)
+	}
+}
+
+// settledTemplates returns list_templates' answer once the package has been
+// checked. Verification fetches Sigstore's trust root over the network
+// first, which can outlast list_templates' own wait, so "still loading" is
+// asked again rather than taken as the answer.
+func settledTemplates(t *testing.T, cs *mcp.ClientSession) string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		msg := text(callRaw(t, cs, "list_templates", nil))
+		if !strings.Contains(msg, "still loading") {
+			return msg
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("templates still loading after 2m: %s", msg)
+		}
+		time.Sleep(time.Second)
 	}
 }
