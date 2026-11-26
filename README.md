@@ -55,12 +55,13 @@ With it, Feanor applies any pending schema migrations on start ([goose](https://
 | `link_repo` | Claim a draft once it's pushed: records its `repo_url`. When a configured provider can read the repository, its `.feanor/answers.json` must match (`verified`); otherwise the URL is recorded as given, and `note` says so |
 | `get_project` | One project, with the template version and inputs it came from |
 | `get_context_for` | Map a repo URL, git remote (https, ssh or `git@host:owner/repo`), `owner/repo` or name to its project and owner |
+| `templatise_instructions` | The steps for making a template from an existing project (`instructions`): the `templatise` prompt's text, as a tool, since an agent can't start a prompt itself. Optional `source` and `name` |
 
 ## Prompts
 
 | Prompt | Purpose |
 | --- | --- |
-| `templatise` | Walks the agent through making a template from an existing project with the `feanor` CLI on the user's machine: installing the CLI at the server's version (from the release, checked against its signed checksums) if needed, choosing inputs, `templates init`, fixing leaks with `--spelling` / `--keep`, finishing the manifest, `render --compare`, and publishing with `push --package-out`. Arguments: `source` (a directory or git URL) and `name`, both optional |
+| `templatise` | Walks the agent through making a template from an existing project with the `feanor` CLI on the user's machine: installing the CLI at the server's version (from the release, checked against its signed checksums) if needed, choosing inputs, `templates init`, fixing leaks with `--spelling` / `--keep`, finishing the manifest, `render --compare`, and publishing with `push --package-out`. Arguments: `source` (a directory or git URL) and `name`, both optional. Agents get the same text from the `templatise_instructions` tool |
 
 ## Writing a template
 

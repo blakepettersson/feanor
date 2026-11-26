@@ -28,7 +28,21 @@ const maxPromptArg = 1024
 
 const templatiseDescription = "Turn an existing project (a directory, or a git repository to clone) into a Feanor template with the feanor CLI on the user's machine, check it reproduces the project, and publish it."
 
-func addPrompts(s *mcp.Server, version string) {
+// templatiseIn are the templatise tool's arguments, the prompt's too.
+type templatiseIn struct {
+	Source string `json:"source,omitempty" jsonschema:"the project to start from: a directory on the user's machine, or a git URL to clone"`
+	Name   string `json:"name,omitempty" jsonschema:"the template's name, as developers will ask for it (lowercase letters, digits and dashes)"`
+}
+
+type templatiseOut struct {
+	// Instructions are the steps to follow, the templatise prompt's text.
+	Instructions string `json:"instructions"`
+}
+
+// addTemplatise offers the templatise steps twice, from one text: as a
+// prompt, which a user starts from their client, and as a read-only tool,
+// since an agent can't fetch a prompt itself.
+func addTemplatise(s *mcp.Server, version string) {
 	s.AddPrompt(&mcp.Prompt{
 		Name:        "templatise",
 		Title:       "Make a template from a project",
@@ -39,28 +53,50 @@ func addPrompts(s *mcp.Server, version string) {
 		},
 	}, func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
 		args := req.Params.Arguments
-		for k, v := range args {
+		for k := range args {
 			if k != "source" && k != "name" {
 				return nil, errors.New("templatise takes only the arguments source and name")
 			}
-			if len(v) > maxPromptArg {
-				return nil, fmt.Errorf("argument %s is %d bytes; at most %d", k, len(v), maxPromptArg)
-			}
-			// The values are spliced into the instructions, so a line break
-			// (a control character, or U+2028/U+2029) would let one add steps
-			// of its own.
-			if strings.ContainsFunc(v, func(r rune) bool { return unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp) }) {
-				return nil, fmt.Errorf("argument %s has a line break or control character; give a single-line value", k)
-			}
+		}
+		in := templatiseIn{Source: args["source"], Name: args["name"]}
+		if err := checkTemplatiseArgs(in); err != nil {
+			return nil, err
 		}
 		return &mcp.GetPromptResult{
 			Description: templatiseDescription,
 			Messages: []*mcp.PromptMessage{{
 				Role:    "user",
-				Content: &mcp.TextContent{Text: templatisePrompt(version, args["source"], args["name"])},
+				Content: &mcp.TextContent{Text: templatisePrompt(version, in.Source, in.Name)},
 			}},
 		}, nil
 	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "templatise_instructions",
+		Title:       "How to make a template from a project",
+		Description: "Get the steps for turning an existing project into a Feanor template with the feanor CLI on the user's machine, then follow them with the user. Call it when the user wants a template made from a project of theirs. The same text as the templatise prompt.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in templatiseIn) (*mcp.CallToolResult, templatiseOut, error) {
+		if err := checkTemplatiseArgs(in); err != nil {
+			return nil, templatiseOut{}, err
+		}
+		return nil, templatiseOut{Instructions: templatisePrompt(version, in.Source, in.Name)}, nil
+	})
+}
+
+// checkTemplatiseArgs bounds the arguments spliced into the instructions:
+// a line break (a control character, or U+2028/U+2029) would let one add
+// steps of its own.
+func checkTemplatiseArgs(in templatiseIn) error {
+	for k, v := range map[string]string{"source": in.Source, "name": in.Name} {
+		if len(v) > maxPromptArg {
+			return fmt.Errorf("argument %s is %d bytes; at most %d", k, len(v), maxPromptArg)
+		}
+		if strings.ContainsFunc(v, func(r rune) bool { return unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp) }) {
+			return fmt.Errorf("argument %s has a line break or control character; give a single-line value", k)
+		}
+	}
+	return nil
 }
 
 // templatisePrompt is the templatise prompt's text. It only instructs: the
