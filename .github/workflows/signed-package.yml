@@ -5,10 +5,23 @@
 # (e2e/signed_test.go). Verification uses the public Sigstore instance.
 name: signed-package
 
+# Pull requests run it only when they touch what it proves: the verifier,
+# its dependencies, the test, or this workflow. Every push to main still
+# runs it, so a change outside these paths that breaks verification shows
+# up there.
 on:
   push:
     branches: [main]
   pull_request:
+    paths:
+      - internal/templates/**
+      - cmd/feanor/**
+      - go.mod
+      - go.sum
+      - e2e/signed_test.go
+      - e2e/go.mod
+      - e2e/go.sum
+      - .github/workflows/signed-package.yml
   workflow_dispatch:
 
 permissions:
