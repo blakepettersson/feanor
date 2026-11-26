@@ -15,6 +15,11 @@
 // what the last refresh loaded, so a tool call never waits on a registry.
 // The set of references can change while running (SetRefs), as Package
 // resources come and go.
+//
+// A refresh's scheduling and serving decisions (what is due, what a fetch's
+// outcome means, what to revoke, publish and evict, when to wake) are pure
+// functions in state.go; the Source around them holds the locks, calls
+// registries and logs.
 package oci
 
 import (
@@ -25,7 +30,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"net"
 	"path"
 	"slices"
@@ -421,7 +425,6 @@ func (s *Source) refresh(ctx context.Context) time.Time {
 		s.publish(refs)
 	}
 	now := s.now()
-	var next time.Time
 	keep := map[string]bool{}
 	for _, r := range refs {
 		keep[r.key()] = true
@@ -433,28 +436,19 @@ func (s *Source) refresh(ctx context.Context) time.Time {
 			e = &entry{}
 			s.current[r.key()] = e
 		}
-		if due := !now.Before(e.next) && (!r.pinned || e.tpl == nil); due {
-			tpl, err := s.fetch(ctx, r, now)
-			switch {
-			case err == nil:
-				*e = entry{tpl: tpl, next: now.Add(s.interval)}
-			case ctx.Err() != nil:
-				// Shutting down: not the package's fault, and not worth a warning.
-				e.next = now
-			case e.tpl != nil:
-				slog.Warn("template package unavailable; serving its last good build", "ref", r.raw, "build", e.tpl.Ref(), "err", err)
-				e.err, e.next = err, now.Add(errorRetry)
-			default:
-				slog.Warn("template package unavailable", "ref", r.raw, "err", err)
-				e.err, e.next = err, now.Add(errorRetry)
-			}
-			s.publish(refs)
+		if !due(r, *e, now) {
+			continue
 		}
-		if !r.pinned || e.tpl == nil {
-			if next.IsZero() || e.next.Before(next) {
-				next = e.next
-			}
+		tpl, err := s.fetch(ctx, r, now)
+		var note fetchNote
+		*e, note = afterFetch(*e, tpl, err, ctx.Err() != nil, now, s.interval)
+		switch note {
+		case noteServingLastGood:
+			slog.Warn("template package unavailable; serving its last good build", "ref", r.raw, "build", e.tpl.Ref(), "err", err)
+		case noteUnavailable:
+			slog.Warn("template package unavailable", "ref", r.raw, "err", err)
 		}
+		s.publish(refs)
 	}
 	// A reference that was removed stops pinning its build in the cache.
 	for k := range s.current {
@@ -467,28 +461,18 @@ func (s *Source) refresh(ctx context.Context) time.Time {
 	s.evict()
 	s.mu.Unlock()
 	s.readyOnce.Do(func() { close(s.ready) })
-	return next
+	return nextWake(refs, s.current)
 }
 
-// revoke drops the cached builds of every installation that is gone, and
-// reports whether there was one: a
-// template name no longer configured, or configured under a new ID. It runs
-// before any fetch, so a build loaded for the new installation is never
-// caught. A reference that doesn't parse still names its template: a typo
-// in a Package's ref hides its builds until fixed, rather than revoking them.
-// Called with s.refreshMu held.
-func (s *Source) revoke(refs []reference) (revoked bool) {
-	installed := map[string]string{} // template name -> installation ID
-	for _, r := range refs {
-		installed[r.name] = r.id
-	}
+// revoke drops the cached builds of every installation that is gone (see
+// revoked), and reports whether there was one. It runs before any fetch, so
+// a build loaded for the new installation is never caught. Called with
+// s.refreshMu held.
+func (s *Source) revoke(refs []reference) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for name, id := range s.installed {
-		if now, ok := installed[name]; ok && now == id {
-			continue
-		}
-		revoked = true
+	gone, installed := revoked(s.installed, refs)
+	for _, name := range gone {
 		delete(s.previous, name)
 		for d, b := range s.builds {
 			if b.tpl.Manifest.Name == name {
@@ -497,59 +481,20 @@ func (s *Source) revoke(refs []reference) (revoked bool) {
 		}
 	}
 	s.installed = installed
-	return revoked
+	return len(gone) > 0
 }
 
 // publish makes the builds refs currently resolve to visible to List and
-// Get. A reference not fetched yet is reported as still loading. Called with
-// s.refreshMu held.
+// Get (see view). Called with s.refreshMu held.
 func (s *Source) publish(refs []reference) {
-	var out []*templates.Template
-	var errs []error
-	statuses := make([]RefStatus, 0, len(refs))
-	served := map[string]bool{}
-	for _, r := range refs {
-		if r.parseErr != nil {
-			errs = append(errs, r.parseErr)
-			statuses = append(statuses, RefStatus{Ref: r.in, Err: r.parseErr})
-			continue
-		}
-		served[r.name] = true
-		st := RefStatus{Ref: r.in}
-		if e := s.current[r.key()]; e != nil {
-			st.Template, st.Err = e.tpl, e.err
-		}
-		switch prev, ok := s.previous[r.name]; {
-		case st.Template != nil:
-			s.previous[r.name] = installedBuild{id: r.id, tpl: st.Template}
-		case st.Err != nil:
-			// The new ref failed: the promotion is reported as failed, and
-			// moving the ref again must not bring the old build back.
-			delete(s.previous, r.name)
-		case ok && prev.id == r.id:
-			// Same installation, new ref not fetched yet: keep serving.
-			st.Template, st.Pending = prev.tpl, true
-		}
-		statuses = append(statuses, st)
-		switch {
-		case st.Template == nil && st.Err == nil:
-			errs = append(errs, fmt.Errorf("%s: still loading; try again shortly", r.raw))
-		case st.Template == nil:
-			errs = append(errs, st.Err)
-		case !slices.ContainsFunc(out, func(t *templates.Template) bool { return t.Digest == st.Template.Digest }):
-			// References to the same files list them once: a tag and its pinned
-			// digest, one ref repeated, or two manifests packing the same files
-			// (each push stamps its own creation time, so its own digest).
-			out = append(out, st.Template)
-		}
-	}
-	templates.Sort(out)
+	p := view(refs, s.current, s.previous)
+	s.previous = p.previous
 	s.mu.Lock()
-	s.view, s.viewErrs, s.served = out, errs, served
+	s.view, s.viewErrs, s.served = p.view, p.errs, p.served
 	s.published = true
 	s.mu.Unlock()
 	if s.onPublish != nil {
-		s.onPublish(statuses)
+		s.onPublish(p.statuses)
 	}
 }
 
@@ -639,26 +584,11 @@ func load(ctx context.Context, target oras.ReadOnlyTarget, desc ocispec.Descript
 	return templates.Load(fsys)
 }
 
-// evict trims the cache to maxCachedBuilds, keeping every build a reference
-// currently points at. Called with s.refreshMu and s.mu held.
+// evict trims the cache to maxCachedBuilds (see evictions). Called with
+// s.refreshMu and s.mu held.
 func (s *Source) evict() {
-	if len(s.builds) <= maxCachedBuilds {
-		return
-	}
-	inUse := map[*templates.Template]bool{}
-	for _, e := range s.current {
-		inUse[e.tpl] = true
-	}
-	keys := slices.SortedFunc(maps.Keys(s.builds), func(a, b digest.Digest) int {
-		return s.builds[a].used.Compare(s.builds[b].used)
-	})
-	for _, k := range keys {
-		if len(s.builds) <= maxCachedBuilds {
-			return
-		}
-		if !inUse[s.builds[k].tpl] {
-			delete(s.builds, k)
-		}
+	for _, d := range evictions(s.builds, s.current, maxCachedBuilds) {
+		delete(s.builds, d)
 	}
 }
 
