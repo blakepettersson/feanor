@@ -184,7 +184,7 @@ chmod +x "feanor_${v}_${os}_${arch}" && mv "feanor_${v}_${os}_${arch}" ~/bin/fea
 `make dev` (`tilt up`, needs [Tilt](https://tilt.dev)) runs Feanor the way it runs in a cluster, but as local processes and without Docker:
 
 - **An in-memory OCI registry** on `localhost:5001` holds the bundled templates as packages tagged `dev`, and any you push yourself (`feanor templates push DIR localhost:5001/feanor/NAME:dev --packages .dev/packages.yaml`, which lists it too).
-- **Feanor** runs as a local binary with `--packages .dev/packages.yaml` and `--allow-unsigned`, serving MCP at `http://127.0.0.1:8090/mcp` with the client provider (download links, as a server on another machine gives). The catalog is in memory unless `DATABASE_URL` is set.
+- **Feanor** runs as a local binary with `--packages .dev/packages.yaml` and `--allow-unsigned`, serving MCP at `http://127.0.0.1:8090/mcp` with the client provider (download links, as a server on another machine gives). The catalog is in memory unless `FEANOR_DEV_DB` says otherwise (below).
 
 Editing Go code rebuilds and restarts Feanor; editing a template re-pushes it, and Feanor serves the new build within seconds. Point an MCP client at it with `claude mcp add --transport http feanor-dev http://127.0.0.1:8090/mcp`. `FEANOR_DEV_ADDR` and `FEANOR_DEV_REGISTRY_PORT` move the ports. Other switches:
 
@@ -192,6 +192,8 @@ Editing Go code rebuilds and restarts Feanor; editing a template re-pushes it, a
 | --- | --- |
 | `FEANOR_DEV_PROVIDER=local` | write projects to `.dev/out` instead of handing back a download link |
 | `FEANOR_DEV_PACKAGES=release` | serve a release's `packages.yaml` (`FEANOR_DEV_RELEASE=v0.1.2`, default the latest; downloaded with `gh`): the published packages on GHCR, pulled anonymously as a cluster does |
+| `FEANOR_DEV_DB=container` | keep the catalog in Postgres in Docker (`127.0.0.1:5433`, `FEANOR_DEV_DB_PORT` to move it; user, password and database `feanor`), the version the e2e tests use. Its data lives in the `feanor-dev-pgdata` volume, so it survives restarts; the manual `db-reset` resource empties it and restarts Feanor. `docker volume rm feanor-dev-pgdata` after `make dev-down` removes it |
+| `FEANOR_DEV_DB=host` | keep the catalog in your own Postgres at `DATABASE_URL` (the default when that is set). Feanor verifies TLS unless the URL says otherwise, so a local one without TLS needs `?sslmode=disable` |
 | `FEANOR_DEV_VERIFY=1` | with `release`: check `packages.yaml` with cosign and serve with `deploy/k8s`'s trust policy, so Feanor verifies every package's signature, as in-cluster (unsigned ones, your own included, are refused) |
  `make dev-down` stops it.
 
