@@ -174,8 +174,9 @@ func validate(files []templates.File) error {
 			bad(p, "has a name made only of dots, spaces or invisible characters")
 			continue
 		}
-		// Folded, since .GIT, .git. and .g<ZWNJ>it are all .git somewhere.
-		if slices.Contains(elems, ".git") {
+		// Not just ".git": .GIT, .git., .g<ZWNJ>it, GIT~1 and .git::$DATA
+		// all reach .git somewhere.
+		if slices.ContainsFunc(strings.Split(p, "/"), templates.IsGitDir) {
 			bad(p, "is inside .git")
 			continue
 		}

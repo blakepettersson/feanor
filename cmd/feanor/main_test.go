@@ -171,6 +171,9 @@ func TestTemplatesValidate(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "good", "feanor.yaml"), "name: good\nversion: 1.0.0\nrepo: {name: x}\n")
 	writeFile(t, filepath.Join(root, "good", "files", "README.md.tmpl"), "# {{ ._template.name }}\n")
+	writeFile(t, filepath.Join(root, "good", "files", "docs", "{{ ._template.name }}.md"), "x")
+	writeFile(t, filepath.Join(root, "warned", "feanor.yaml"), "name: warned\nversion: 1.0.0\nrepo: {name: \"{{ .name }}\"}\ninputs:\n  - {name: name, type: string, default: demo}\n")
+	writeFile(t, filepath.Join(root, "warned", "files", "{{ .name }}.txt"), "x")
 	writeFile(t, filepath.Join(root, "typo", "feanor.yaml"), "name: typo\nversion: 1.0.0\nrepo: {name: \"{{ .naame }}\"}\n")
 	writeFile(t, filepath.Join(root, "typo", "files", "x"), "x")
 	// A duplicate that also fails Check: the duplicate must still be reported.
@@ -179,17 +182,22 @@ func TestTemplatesValidate(t *testing.T) {
 	writeFile(t, filepath.Join(root, "not-a-template", "notes.txt"), "ignored")
 
 	out, err := run(t, "templates", "validate", root)
-	if err == nil || err.Error() != "2 of 3 templates failed validation" {
+	if err == nil || err.Error() != "2 of 4 templates failed validation" {
 		t.Errorf("error = %v", err)
 	}
 	for _, want := range []string{
 		"ok   " + filepath.Join(root, "good"),
 		"FAIL " + filepath.Join(root, "typo"), `no entry for key "naame"`,
 		"FAIL " + filepath.Join(root, "zz-dup"), "also defined in",
+		// A warning doesn't fail the template.
+		"ok   " + filepath.Join(root, "warned"), `warning: input "name" is used in the path {{ .name }}.txt but has no pattern`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}
+	}
+	if n := strings.Count(out, "warning:"); n != 1 {
+		t.Errorf("%d warnings, want 1 (only warned's):\n%s", n, out)
 	}
 
 	// A single template directory works too.
@@ -1118,6 +1126,27 @@ func TestServeAllowedHost(t *testing.T) {
 			githubAPI: "https://api.github.com", templatesDir: "./templates", resolveInterval: time.Minute}
 		if err := o.validate(); (err == nil) != tc.ok {
 			t.Errorf("%s %v: err = %v, want ok=%v", tc.transport, tc.hosts, err, tc.ok)
+		}
+	}
+}
+
+// Only a client provider's download links keep a moved-off build creatable
+// longer than two resolve intervals; --delivery-ttl's default must not
+// stretch the window for a server issuing none.
+func TestRetireAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		hasClient bool
+		ttl       time.Duration
+		want      time.Duration
+	}{
+		{"no client provider ignores the delivery TTL", false, time.Hour, 10 * time.Minute},
+		{"a client provider covers a longer link", true, time.Hour, time.Hour},
+		{"a client provider with a short link keeps two intervals", true, 3 * time.Minute, 10 * time.Minute},
+	} {
+		o := serveOptions{resolveInterval: 5 * time.Minute, deliveryTTL: tc.ttl}
+		if got := o.retireAfter(tc.hasClient); got != tc.want {
+			t.Errorf("%s: retireAfter = %s, want %s", tc.name, got, tc.want)
 		}
 	}
 }

@@ -444,6 +444,7 @@ func TestGitPathRejected(t *testing.T) {
 		"files/.git/hooks/pre-commit", "files/sub/.git/config", "files/{{ \".git\" }}/config",
 		"files/.GIT/hooks/pre-commit", "files/sub/.Git/config", "files/.git./config", "files/.git /config", "files/{{ \".GIT\" }}/config",
 		"files/.g\u200cit/config", "files/{{ \".gi\u200dt\" }}/config", "files/.\ufeffgit/hooks/x",
+		"files/GIT~1/hooks/pre-commit", "files/sub/git~1/config", "files/.git::$INDEX_ALLOCATION/config", "files/.Git. :stream/x",
 	} {
 		fsys := testFS()
 		fsys[p] = &fstest.MapFile{Data: []byte("x")}
@@ -456,6 +457,8 @@ func TestGitPathRejected(t *testing.T) {
 	fsys["files/.github/workflows/ci.yml"] = &fstest.MapFile{Data: []byte("x")}
 	fsys["files/.GITIGNORE.d/x"] = &fstest.MapFile{Data: []byte("x")}
 	fsys["files/git/x"] = &fstest.MapFile{Data: []byte("x")}
+	fsys["files/git~2/x"] = &fstest.MapFile{Data: []byte("x")}
+	fsys["files/.gitx:y/x"] = &fstest.MapFile{Data: []byte("x")}
 	if _, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, nil); err != nil {
 		t.Errorf(".gitignore: %v", err)
 	}
@@ -1024,6 +1027,50 @@ func TestGoServiceModulePrefix(t *testing.T) {
 	for _, bad := range []string{"mallory @acme", "github.com/acme @mallory", "@acme", "github.com/../x y", "github.com/acme\n* @evil", "github.com/acme/..", "github.com/./x"} {
 		if _, err := tpl.Manifest.ResolveInputs(in(bad)); err == nil {
 			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+// Warnings names each unpatterned string input used in a path once, at its
+// first path, however it's read there; patterned, enum, int and bool inputs,
+// inputs used only in contents, and paths that don't parse give none.
+func TestWarnings(t *testing.T) {
+	if got := Warnings(mustLoad(t, testFS()), Funcs()); len(got) != 0 {
+		t.Errorf("without unpatterned path inputs: %q", got)
+	}
+	for _, c := range []struct {
+		paths []string
+		want  string // the warned path; empty for no warning
+	}{
+		{[]string{"files/{{ .owner }}/x.txt"}, "{{ .owner }}"}, // the directory, first
+		{[]string{"files/t/{{ $.owner | lower }}.txt"}, "t/{{ $.owner | lower }}.txt"},
+		{[]string{"files/t/{{ if .owner }}x{{ end }}.txt"}, "t/{{ if .owner }}x{{ end }}.txt"},
+		{[]string{"files/t/{{ with $x := 1 }}{{ printf \"%s\" $.owner }}{{ end }}.txt"}, "t/{{ with $x := 1 }}{{ printf \"%s\" $.owner }}{{ end }}.txt"},
+		{[]string{"files/t/{{ range $i, $e := list 1 }}{{ $.owner }}{{ end }}.txt"}, "t/{{ range $i, $e := list 1 }}{{ $.owner }}{{ end }}.txt"},
+		{[]string{"files/a/{{ .owner }}/x.txt", "files/a/{{ .owner }}/y.txt"}, "a/{{ .owner }}"},
+		{[]string{"files/{{ .name }}-{{ .tier }}-{{ .port }}-{{ .with_docker }}.txt"}, ""},
+		{[]string{"files/{{ .owner.txt"}, ""},
+		// Inside with and range, dot is something else: .owner isn't the input.
+		{[]string{"files/t/{{ with .name }}{{ .owner }}{{ end }}.txt"}, ""},
+		{[]string{"files/t/{{ range list 1 }}{{ .owner }}{{ end }}.txt"}, ""},
+		{[]string{"files/t/{{ with .tier }}x{{ else }}{{ .owner }}{{ end }}.txt"}, "t/{{ with .tier }}x{{ else }}{{ .owner }}{{ end }}.txt"},
+		// with . and with $ leave dot as the inputs.
+		{[]string{"files/t/{{ with $ }}{{ .owner }}{{ end }}.txt"}, "t/{{ with $ }}{{ .owner }}{{ end }}.txt"},
+		{[]string{"files/t/{{ with . }}{{ .owner }}{{ end }}.txt"}, "t/{{ with . }}{{ .owner }}{{ end }}.txt"},
+		{[]string{"files/t/{{ with $v := $ }}{{ .owner }}{{ end }}.txt"}, "t/{{ with $v := $ }}{{ .owner }}{{ end }}.txt"},
+		{[]string{"files/t/{{ with $v := . }}{{ .owner }}{{ end }}.txt"}, "t/{{ with $v := . }}{{ .owner }}{{ end }}.txt"},
+		{[]string{"files/t/{{ range list 1 }}{{ with . }}{{ .owner }}{{ end }}{{ end }}.txt"}, ""},
+	} {
+		fsys := testFS()
+		for _, p := range c.paths {
+			fsys[p] = &fstest.MapFile{Data: []byte("x")}
+		}
+		got := Warnings(mustLoad(t, fsys), Funcs())
+		switch {
+		case c.want == "" && len(got) != 0:
+			t.Errorf("%q: Warnings = %q, want none", c.paths, got)
+		case c.want != "" && (len(got) != 1 || !strings.Contains(got[0], `input "owner" is used in the path `+c.want+" but")):
+			t.Errorf("%q: Warnings = %q, want one for owner at %s", c.paths, got, c.want)
 		}
 	}
 }

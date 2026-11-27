@@ -111,6 +111,11 @@ func (o *serveOptions) providerSpecs() ([]providerSpec, error) {
 	return specs, errors.Join(errs...)
 }
 
+// hasKind is whether any provider is of kind.
+func hasKind(specs []providerSpec, kind string) bool {
+	return slices.ContainsFunc(specs, func(p providerSpec) bool { return p.kind == kind })
+}
+
 // buildProviders makes the providers; the first is the default. Client
 // providers record their download links in deliveries.
 func (o *serveOptions) buildProviders(specs []providerSpec, deliveries delivery.Store) (map[string]gitprovider.Provider, string) {

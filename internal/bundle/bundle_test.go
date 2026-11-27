@@ -224,6 +224,8 @@ func TestRefuses(t *testing.T) {
 		{"git, trailing dot", []templates.File{f(".git./config")}, "inside .git"},
 		{"git, trailing space", []templates.File{f(".git /config")}, "inside .git"},
 		{"git, ignorable character", []templates.File{f(".g\u200cit/config")}, "inside .git"},
+		{"git, short name", []templates.File{f("GIT~1/config")}, "inside .git"},
+		{"git, NTFS stream", []templates.File{f(".git::$INDEX_ALLOCATION/config")}, "inside .git"},
 		{"format character between letter and mark", []templates.File{f("caf\u00e9"), f("cafe\u200c\u0301")}, "the same file as \"caf\u00e9\""},
 		{"name of only dots", []templates.File{f(".../x")}, "only of dots, spaces or invisible"},
 		{"name of only a space", []templates.File{f("a/ ")}, "only of dots, spaces or invisible"},

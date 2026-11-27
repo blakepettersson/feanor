@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -318,5 +319,37 @@ func TestReadableLargeFileWithoutText(t *testing.T) {
 	_, err := (&blob{Typename: "Blob", ByteSize: 4 << 20}).readable("CODEOWNERS", catalog.MaxCodeownersBytes)
 	if err == nil || !strings.Contains(err.Error(), "4194304 bytes") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// Field errors that aren't a repository's are reported a few at a time,
+// each cut short: their number and size are the server's to choose.
+func TestReadFilesBoundsOtherFieldErrors(t *testing.T) {
+	long := strings.Repeat("x", 10_000)
+	f := &fakeGitHub{respond: func(_ int, w http.ResponseWriter) bool {
+		var errs []any
+		for i := range 50 {
+			errs = append(errs, map[string]any{"type": "INTERNAL", "message": long, "path": []any{"rateLimit", i}})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"rateLimit": nil, "r0": nil}, "errors": errs})
+		return true
+	}}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	gh := GitHub{ConnectorName: "github", API: srv.URL, Token: "tok", Orgs: []string{"acme"}, Sleep: noSleep}
+	o := obs(t, "R_0", "open")
+	o.Claims = append(o.Claims, headClaim(t, "h"))
+	_, err := gh.ReadFiles(context.Background(), "acme", []catalog.Observation{o})
+	if err == nil {
+		t.Fatal("no error")
+	}
+	if n := strings.Count(err.Error(), "github graphql: [rateLimit"); n != maxGQLErrors {
+		t.Errorf("%d errors reported, want %d", n, maxGQLErrors)
+	}
+	if want := fmt.Sprintf("and %d more errors", 50-maxGQLErrors); !strings.Contains(err.Error(), want) {
+		t.Errorf("err lacks %q", want)
+	}
+	if n, limit := len(err.Error()), maxGQLErrors*700; n > limit {
+		t.Errorf("errors are %d bytes, over %d", n, limit)
 	}
 }
