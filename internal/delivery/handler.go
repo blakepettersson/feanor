@@ -23,6 +23,16 @@ const downloadTimeout = 5 * time.Minute
 // used, registering the draft), which runs even if the client has gone.
 const afterSendTimeout = 10 * time.Second
 
+// prepareTimeout bounds rendering and packing an archive again, which
+// takes seconds.
+const prepareTimeout = 2 * time.Minute
+
+// claimFor is how long a download holds its link: longer than rendering,
+// sending and recording can take together, each bounded above, so a hold
+// never passes while its download runs. A replica that dies mid-download
+// frees the link when it passes.
+const claimFor = prepareTimeout + downloadTimeout + afterSendTimeout + time.Minute
+
 // ErrStale marks a Prepare error that a new preview fixes (the name was
 // taken, the template changed); any other error may pass, so the caller is
 // told to run the command again.
@@ -139,6 +149,26 @@ func archiveRefusal(a bundle.Archive, err error, want string) *refusal {
 	return nil
 }
 
+// claimRefused answers a download that couldn't start (Store.ClaimDelivery).
+func (h Handler) claimRefused(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrUsed):
+		fail(w, http.StatusGone, "this download link was already used; call create_project again for a new one")
+	case errors.Is(err, ErrExpired):
+		fail(w, http.StatusGone, "this download link expired; call create_project again for a new one")
+	case errors.Is(err, ErrBusy):
+		fail(w, http.StatusConflict, "this download link is being downloaded already; wait for that to finish, or run the command again in a few minutes")
+	case errors.Is(err, ErrExhausted):
+		fail(w, http.StatusGone, fmt.Sprintf("this download link was tried %d times; call create_project again for a new one", MaxAttempts))
+	case errors.Is(err, ErrNotFound):
+		nf := notFound
+		fail(w, nf.code, nf.msg)
+	default:
+		h.Log.Error("delivery claim", "err", err)
+		fail(w, http.StatusInternalServerError, "couldn't look up the download link; try again")
+	}
+}
+
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	refuse := func(rf *refusal) bool {
 		if rf == nil {
@@ -169,7 +199,29 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if refuse(linkRefusal(d, h.now())) {
 		return
 	}
-	prep, err := h.Prepare(r.Context(), d.PreviewID, d.CreatedBy)
+	// Held before rendering, so a second request for the link neither sends
+	// it again nor renders it too.
+	now := h.now()
+	until := now.Add(claimFor)
+	if err := h.Store.ClaimDelivery(r.Context(), hash, now, until); err != nil {
+		h.claimRefused(w, err)
+		return
+	}
+	// Until the link is used, any way out gives it back, so it can be tried
+	// again at once.
+	used := false
+	defer func() {
+		if !used {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), afterSendTimeout)
+			defer cancel()
+			if err := h.Store.ReleaseDelivery(ctx, hash, until); err != nil {
+				h.Log.Error("delivery release", "err", err)
+			}
+		}
+	}()
+	pctx, cancel := context.WithTimeout(r.Context(), prepareTimeout)
+	defer cancel()
+	prep, err := h.Prepare(pctx, d.PreviewID, d.CreatedBy)
 	if err != nil {
 		rf, logIt := prepareRefusal(err)
 		if logIt {
@@ -199,10 +251,15 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	completed := err == nil
 	details := map[string]any{"name": d.Name, "archive_digest": d.Digest, "completed": completed}
 	if completed {
+		// The caller has the project: the link is spent even if marking it
+		// fails, so the hold isn't released, and keeps the link until it
+		// passes. Past that, an unmarked link could be fetched again,
+		// within MaxAttempts; the error is logged.
+		used = true
 		// Only a full send uses the link up and registers the project, so a
 		// dropped download can be retried until it expires.
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), afterSendTimeout)
-		if err := h.Store.MarkUsed(ctx, hash, h.now()); err != nil {
+		if err := h.Store.MarkUsed(ctx, hash, h.now(), until); err != nil {
 			h.Log.Error("delivery mark used", "err", err)
 		}
 		if err := prep.Register(ctx); err != nil {

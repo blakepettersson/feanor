@@ -514,7 +514,12 @@ func (s *Service) audit(ctx context.Context, who principal.Principal, action, su
 	// Record the event even if the request was cancelled (e.g. a half-created repo).
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_ = s.Catalog.AppendAudit(ctx, catalog.AuditEvent{
+	err := s.Catalog.AppendAudit(ctx, catalog.AuditEvent{
 		At: s.now(), Principal: who.Subject, Action: action, Subject: subject, Details: details,
 	})
+	if err != nil {
+		// The action happened (a repository may exist) but left no record:
+		// say so where an operator will see it.
+		slog.Error("audit: event not recorded", "action", action, "subject", subject, "principal", who.Subject, "err", err)
+	}
 }

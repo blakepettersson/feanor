@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -205,10 +206,10 @@ func TestPostgresDeliveries(t *testing.T) {
 	}
 
 	// Used once; a second completion keeps the first time.
-	if err := s.MarkUsed(ctx, "b", base.Add(2*time.Minute)); err != nil {
+	if err := s.MarkUsed(ctx, "b", base.Add(2*time.Minute), time.Time{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.MarkUsed(ctx, "b", base.Add(3*time.Minute)); err != nil {
+	if err := s.MarkUsed(ctx, "b", base.Add(3*time.Minute), time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := s.GetDelivery(ctx, "b"); !got.UsedAt.Equal(base.Add(2 * time.Minute)) {
@@ -217,7 +218,7 @@ func TestPostgresDeliveries(t *testing.T) {
 	if n, _ := s.CountUnexpired(ctx, base.Add(5*time.Minute)); n != 3 {
 		t.Errorf("unexpired after use = %d, want 3: a used link is still stored", n)
 	}
-	if err := s.MarkUsed(ctx, "nope", base); !errors.Is(err, delivery.ErrNotFound) {
+	if err := s.MarkUsed(ctx, "nope", base, time.Time{}); !errors.Is(err, delivery.ErrNotFound) {
 		t.Errorf("unknown: %v", err)
 	}
 
@@ -226,6 +227,121 @@ func TestPostgresDeliveries(t *testing.T) {
 	for _, h := range []string{"a", "b", "c"} {
 		if _, err := s.GetDelivery(ctx, h); !errors.Is(err, delivery.ErrNotFound) {
 			t.Errorf("expired %s kept: %v", h, err)
+		}
+	}
+}
+
+// Both stores decide claims alike, and with Postgres two replicas claiming
+// one link at once get it once.
+func TestDeliveryClaims(t *testing.T) {
+	ctx := context.Background()
+	for name, s := range map[string]delivery.Store{"postgres": openStore(t, newDB(t)), "memory": delivery.NewMemoryStore()} {
+		put := func(h string) {
+			if err := s.PutDelivery(ctx, delivery.Delivery{HandleHash: h, PreviewID: "pv2_" + h, Digest: "sha256:" + h, CreatedAt: base, ExpiresAt: base.Add(time.Hour)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		put("a")
+		claim := func(h string, at time.Time) error { return s.ClaimDelivery(ctx, h, at, at.Add(time.Minute)) }
+		if err := claim("a", base); err != nil {
+			t.Fatalf("%s: first claim: %v", name, err)
+		}
+		if err := claim("a", base.Add(30*time.Second)); !errors.Is(err, delivery.ErrBusy) {
+			t.Errorf("%s: while held: %v", name, err)
+		}
+		if err := claim("a", base.Add(time.Minute)); err != nil {
+			t.Errorf("%s: once the hold passed: %v", name, err)
+		}
+		if err := s.ReleaseDelivery(ctx, "a", base.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := s.GetDelivery(ctx, "a"); got.Attempts != 2 || !got.ClaimedUntil.IsZero() {
+			t.Errorf("%s: after release: %+v", name, got)
+		}
+		for i := 2; i < delivery.MaxAttempts; i++ {
+			if err := claim("a", base); err != nil {
+				t.Fatalf("%s: attempt %d: %v", name, i+1, err)
+			}
+			_ = s.ReleaseDelivery(ctx, "a", base.Add(time.Minute))
+		}
+		if err := claim("a", base); !errors.Is(err, delivery.ErrExhausted) {
+			t.Errorf("%s: past MaxAttempts: %v", name, err)
+		}
+
+		put("b")
+		if err := claim("b", base); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.MarkUsed(ctx, "b", base, base.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := s.GetDelivery(ctx, "b"); got.UsedAt.IsZero() || !got.ClaimedUntil.IsZero() {
+			t.Errorf("%s: used: %+v", name, got)
+		}
+		if err := claim("b", base); !errors.Is(err, delivery.ErrUsed) {
+			t.Errorf("%s: a used link: %v", name, err)
+		}
+		put("c")
+		if err := claim("c", base.Add(time.Hour)); !errors.Is(err, delivery.ErrExpired) {
+			t.Errorf("%s: expired: %v", name, err)
+		}
+		if err := claim("nope", base); !errors.Is(err, delivery.ErrNotFound) {
+			t.Errorf("%s: unknown: %v", name, err)
+		}
+		if err := s.ReleaseDelivery(ctx, "nope", base); !errors.Is(err, delivery.ErrNotFound) {
+			t.Errorf("%s: release unknown: %v", name, err)
+		}
+
+		// A download whose hold passed, and was taken by another, releases
+		// and finishes without touching the other's hold.
+		put("e")
+		if err := claim("e", base); err != nil {
+			t.Fatal(err)
+		}
+		if err := claim("e", base.Add(time.Minute)); err != nil { // the first's hold passed
+			t.Fatal(err)
+		}
+		if err := s.ReleaseDelivery(ctx, "e", base.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.MarkUsed(ctx, "e", base.Add(time.Minute), base.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := s.GetDelivery(ctx, "e"); !got.ClaimedUntil.Equal(base.Add(2 * time.Minute)) {
+			t.Errorf("%s: the second download's hold: %v", name, got.ClaimedUntil)
+		}
+		// A held link outlives its expiry until its download ends.
+		put("f")
+		if err := claim("f", base.Add(59*time.Minute+30*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PutDelivery(ctx, delivery.Delivery{HandleHash: "g", PreviewID: "pv2_g", Digest: "sha256:g", CreatedAt: base.Add(time.Hour), ExpiresAt: base.Add(2 * time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.GetDelivery(ctx, "f"); err != nil {
+			t.Errorf("%s: a held, expired link was dropped: %v", name, err)
+		}
+		if _, err := s.GetDelivery(ctx, "c"); !errors.Is(err, delivery.ErrNotFound) {
+			t.Errorf("%s: an expired link nobody holds was kept: %v", name, err)
+		}
+
+		// Many at once: exactly one gets it.
+		put("d")
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		won := 0
+		for range 8 {
+			wg.Go(func() {
+				if claim("d", base) == nil {
+					mu.Lock()
+					won++
+					mu.Unlock()
+				}
+			})
+		}
+		wg.Wait()
+		if won != 1 {
+			t.Errorf("%s: %d concurrent claims won, want 1", name, won)
 		}
 	}
 }

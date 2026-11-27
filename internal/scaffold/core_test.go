@@ -205,8 +205,19 @@ func TestCompareAnswers(t *testing.T) {
 		"inputs":   `{"template":"svc","version":"1.0.0","digest":"sha256:abc","inputs":{"name":"ledger","port":9090}}`,
 		"not json": `not json`,
 	} {
-		if err := compareAnswers([]byte(b), p); !errors.Is(err, ErrRepoMismatch) {
+		err := compareAnswers([]byte(b), p)
+		if !errors.Is(err, ErrRepoMismatch) {
 			t.Errorf("%s: %v", name, err)
+		}
+		// It names what differs, never what the repository says: the server's
+		// token may read repositories the caller can't.
+		if name != "not json" && !strings.HasSuffix(err.Error(), "differ from the draft's (svc@1.0.0): "+name) {
+			t.Errorf("%s: %v doesn't name it", name, err)
+		}
+		for _, secret := range []string{"web", "sha256:other", "1.1.0", "9090", "not json"} {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("%s: %v repeats the repository's %q", name, err, secret)
+			}
 		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/blakepettersson/feanor/internal/safehttp"
 	"github.com/blakepettersson/feanor/internal/templates"
 )
 
@@ -196,12 +198,33 @@ func createFailure(status int, err error, name string) error {
 	switch {
 	case err == nil:
 		return nil
-	case status == http.StatusUnprocessableEntity && strings.Contains(err.Error(), "name already exists"):
+	case status == http.StatusUnprocessableEntity && mentions(err, "name already exists"):
 		return fmt.Errorf("%w: %s (%w)", ErrRepoExists, name, err)
 	case status == 0 || status < 300 || status >= 500:
 		return fmt.Errorf("create repo: unclear whether GitHub created %s; check before retrying: %w", name, err)
 	}
 	return fmt.Errorf("create repo: %w", err)
+}
+
+// apiError is a GitHub API call answered with an error status. Its message
+// goes into tool errors an agent reads, so it quotes the body only in part
+// (GitHub's message is short; a proxy's page isn't); the whole body stays
+// here for matching.
+type apiError struct {
+	call, status string
+	body         []byte
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("%s: %s: %s", e.call, e.status, safehttp.ErrorBody(e.body))
+}
+
+// mentions reports whether err's response body says s, anywhere in it.
+func mentions(err error, s string) bool {
+	if ae, ok := errors.AsType[*apiError](err); ok {
+		return bytes.Contains(ae.body, []byte(s))
+	}
+	return strings.Contains(err.Error(), s)
 }
 
 // branchRetries bounds the wait for a new repository's default branch: its
@@ -264,7 +287,7 @@ func (g GitHub) do(ctx context.Context, method, path string, body, out any) (int
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	resp, err := client.Do(req)
+	resp, err := safehttp.Client(client).Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -274,7 +297,7 @@ func (g GitHub) do(ctx context.Context, method, path string, body, out any) (int
 		return resp.StatusCode, err
 	}
 	if resp.StatusCode >= 300 {
-		return resp.StatusCode, fmt.Errorf("%s %s: %s: %s", method, path, resp.Status, bytes.TrimSpace(data))
+		return resp.StatusCode, &apiError{call: method + " " + path, status: resp.Status, body: data}
 	}
 	if out != nil && len(data) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {

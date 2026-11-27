@@ -22,6 +22,9 @@ func TestCreateFailure(t *testing.T) {
 	}{
 		{"created", http.StatusCreated, nil, false, ""},
 		{"name clash", http.StatusUnprocessableEntity, clash, true, "already exists"},
+		// The clash is found past the part of the body the message quotes.
+		{"name clash deep in a long body", http.StatusUnprocessableEntity, &apiError{call: "POST /orgs/acme/repos", status: "422",
+			body: []byte(`{"message":"Repository creation failed.","errors":[` + strings.Repeat(`{"message":"x"},`, 100) + `{"message":"name already exists on this account"}]}`)}, true, "Repository creation failed"},
 		{"other validation failure", http.StatusUnprocessableEntity, errors.New("422: name is too long"), false, "create repo: 422"},
 		{"no response", 0, errors.New("connection reset"), false, "unclear whether GitHub created svc"},
 		{"server error", http.StatusBadGateway, errors.New("502"), false, "unclear whether"},

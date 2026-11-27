@@ -1,0 +1,16 @@
+# Proposes updates to what is pinned: the Dockerfile's base images (by
+# digest) and the workflows' actions (by commit SHA). Go modules are
+# updated by hand (make tidy across the three modules).
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /
+    schedule: { interval: weekly }
+    # A new Go minor is a Go version change: go.mod in all three modules,
+    # the Dockerfile and the README move together (AGENTS.md), by hand.
+    ignore:
+      - dependency-name: golang
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }

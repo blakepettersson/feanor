@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/blakepettersson/feanor/internal/catalog"
+	"github.com/blakepettersson/feanor/internal/safehttp"
 )
 
 // GitHub lists the repositories of GitHub orgs through the GraphQL API,
@@ -217,11 +218,7 @@ func (g GitHub) post(ctx context.Context, endpoint string, body []byte) (int, ht
 	req.Header.Set("Authorization", "Bearer "+g.Token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "feanor-discovery")
-	client := g.Client
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Do(req)
+	resp, err := safehttp.Client(g.Client).Do(req)
 	if err != nil {
 		return 0, nil, nil, err
 	}
@@ -299,7 +296,7 @@ func decide(status int, header http.Header, gqlErrs []gqlError, netErr error, at
 	case status >= 500:
 		return backoff, more, fmt.Errorf("github graphql: HTTP %d", status)
 	case status != http.StatusOK:
-		return 0, false, fmt.Errorf("github graphql: HTTP %d: %s", status, bytes.TrimSpace(truncate(body, maxErrorBody)))
+		return 0, false, fmt.Errorf("github graphql: HTTP %d: %s", status, safehttp.ErrorBody(body))
 	case len(gqlErrs) > 0:
 		msgs := make([]string, 0, len(gqlErrs))
 		for _, e := range gqlErrs {
@@ -318,17 +315,6 @@ func resetTime(s string) string {
 		return s
 	}
 	return time.Unix(secs, 0).UTC().Format(time.RFC3339)
-}
-
-// maxErrorBody bounds how much of an unexpected response an error quotes:
-// enough for GitHub's message, not a whole HTML error page.
-const maxErrorBody = 512
-
-func truncate(b []byte, n int) []byte {
-	if len(b) > n {
-		return b[:n]
-	}
-	return b
 }
 
 // graphQLURL is the GraphQL endpoint for a REST base URL: api.github.com's

@@ -19,6 +19,37 @@ import (
 // ErrNotFound is returned for a handle no delivery has.
 var ErrNotFound = errors.New("no such delivery")
 
+// Why a download may not start (Claim).
+var (
+	ErrUsed      = errors.New("the link was already used")
+	ErrExpired   = errors.New("the link expired")
+	ErrBusy      = errors.New("another download of the link is in progress")
+	ErrExhausted = errors.New("the link was tried too many times")
+)
+
+// MaxAttempts bounds the downloads one link may start: each renders and
+// packs the project again, so a leaked link can't be made to do it without
+// end. A real caller retries a dropped download a few times at most.
+const MaxAttempts = 10
+
+// Claim decides whether a download of d may start at now: the link unused,
+// unexpired, not held by another download, and tried fewer than
+// MaxAttempts times. Both stores run it on the link as stored, under their
+// lock, so two downloads can't both start.
+func Claim(d Delivery, now time.Time) error {
+	switch {
+	case !d.UsedAt.IsZero():
+		return ErrUsed
+	case !now.Before(d.ExpiresAt):
+		return ErrExpired
+	case now.Before(d.ClaimedUntil):
+		return ErrBusy
+	case d.Attempts >= MaxAttempts:
+		return ErrExhausted
+	}
+	return nil
+}
+
 // Delivery is one download link. The handle itself is never stored, only
 // its hash, so reading the store doesn't give anyone a live link.
 type Delivery struct {
@@ -36,6 +67,11 @@ type Delivery struct {
 	// UsedAt is when the archive was fully sent; zero until then, so a
 	// download that drops halfway can be retried.
 	UsedAt time.Time
+	// ClaimedUntil is when the download holding the link gives it up, if
+	// it hasn't by then (its replica died); zero when none holds it.
+	ClaimedUntil time.Time
+	// Attempts is how many downloads of the link have started.
+	Attempts int
 }
 
 // Store keeps deliveries. Implementations: MemoryStore, and postgres.Store
@@ -48,9 +84,18 @@ type Store interface {
 	PutDelivery(ctx context.Context, d Delivery) error
 	// GetDelivery returns ErrNotFound for an unknown handle hash.
 	GetDelivery(ctx context.Context, handleHash string) (Delivery, error)
-	// MarkUsed records a completed download; a link already used keeps its
-	// first time.
-	MarkUsed(ctx context.Context, handleHash string, at time.Time) error
+	// ClaimDelivery starts a download at now, holding the link until until,
+	// if Claim allows it on the link as stored, and counts the attempt; it
+	// returns Claim's error otherwise, or ErrNotFound.
+	ClaimDelivery(ctx context.Context, handleHash string, now, until time.Time) error
+	// ReleaseDelivery gives up the hold a download took until until, so the
+	// link can be tried again at once. A hold another download has taken
+	// since (this one's having passed) is left alone: until identifies the
+	// hold.
+	ReleaseDelivery(ctx context.Context, handleHash string, until time.Time) error
+	// MarkUsed records a completed download, releasing its hold (until, as
+	// in ReleaseDelivery); a link already used keeps its first time.
+	MarkUsed(ctx context.Context, handleHash string, at, until time.Time) error
 	// CountUnexpired counts the deliveries not expired at now, used or
 	// not: they are what the store holds, so this is what a cap bounds.
 	CountUnexpired(ctx context.Context, now time.Time) (int, error)
@@ -90,7 +135,8 @@ func (s *MemoryStore) PutDelivery(_ context.Context, d Delivery) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for h, o := range s.m {
-		if !o.ExpiresAt.After(d.CreatedAt) {
+		// A held link is kept until its download ends, so it can be marked.
+		if !o.ExpiresAt.After(d.CreatedAt) && !o.ClaimedUntil.After(d.CreatedAt) {
 			delete(s.m, h)
 		}
 	}
@@ -108,7 +154,36 @@ func (s *MemoryStore) GetDelivery(_ context.Context, handleHash string) (Deliver
 	return d, nil
 }
 
-func (s *MemoryStore) MarkUsed(_ context.Context, handleHash string, at time.Time) error {
+func (s *MemoryStore) ClaimDelivery(_ context.Context, handleHash string, now, until time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.m[handleHash]
+	if !ok {
+		return ErrNotFound
+	}
+	if err := Claim(d, now); err != nil {
+		return err
+	}
+	d.ClaimedUntil, d.Attempts = until, d.Attempts+1
+	s.m[handleHash] = d
+	return nil
+}
+
+func (s *MemoryStore) ReleaseDelivery(_ context.Context, handleHash string, until time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.m[handleHash]
+	if !ok {
+		return ErrNotFound
+	}
+	if d.ClaimedUntil.Equal(until) {
+		d.ClaimedUntil = time.Time{}
+	}
+	s.m[handleHash] = d
+	return nil
+}
+
+func (s *MemoryStore) MarkUsed(_ context.Context, handleHash string, at, until time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d, ok := s.m[handleHash]
@@ -117,8 +192,11 @@ func (s *MemoryStore) MarkUsed(_ context.Context, handleHash string, at time.Tim
 	}
 	if d.UsedAt.IsZero() {
 		d.UsedAt = at
-		s.m[handleHash] = d
 	}
+	if d.ClaimedUntil.Equal(until) {
+		d.ClaimedUntil = time.Time{}
+	}
+	s.m[handleHash] = d
 	return nil
 }
 

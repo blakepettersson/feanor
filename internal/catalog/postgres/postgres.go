@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -36,9 +38,15 @@ type Store struct {
 	pool *pgxpool.Pool
 }
 
-// Open connects and applies any pending migrations.
+// Open connects and applies any pending migrations. The connection is
+// encrypted and the server's certificate checked unless url (or the
+// environment) chooses otherwise (WithTLSDefault).
 func Open(ctx context.Context, url string) (*Store, error) {
-	pool, err := pgxpool.New(ctx, url)
+	dsn, err := WithTLSDefault(url, os.Getenv("PGSSLMODE") != "" || os.Getenv("PGSERVICE") != "")
+	if err != nil {
+		return nil, err
+	}
+	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -51,6 +59,82 @@ func Open(ctx context.Context, url string) (*Store, error) {
 		return nil, fmt.Errorf("postgres: migrate: %w", err)
 	}
 	return &Store{pool: pool}, nil
+}
+
+// WithTLSDefault is dsn with sslmode=verify-full added when nothing else
+// chose an sslmode: not dsn, and not the environment (envChose: PGSSLMODE
+// or PGSERVICE, whose service file may set it). pgx's own default, prefer,
+// falls back to plaintext and checks no certificate, so anyone on the
+// network path could read the catalog and its password. A dsn is a URL
+// (postgres://...?sslmode=disable) or key=value pairs (sslmode=disable);
+// setting sslmode, or naming a service, in either is how a local,
+// TLS-less Postgres opts out.
+//
+// A URL it can't read is an error, never passed on as it is: pgx might
+// read it, and connect without the default.
+func WithTLSDefault(dsn string, envChose bool) (string, error) {
+	if envChose {
+		return dsn, nil
+	}
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			// Not err: url's errors quote the URL, password and all.
+			return "", errors.New("postgres: DATABASE_URL isn't a valid URL (postgres://user:password@host:port/database?options); percent-encode special characters in the password")
+		}
+		q := u.Query()
+		if q.Has("sslmode") || q.Has("service") {
+			return dsn, nil
+		}
+		q.Set("sslmode", "verify-full")
+		u.RawQuery = q.Encode()
+		return u.String(), nil
+	}
+	keys := dsnKeys(dsn)
+	if keys["sslmode"] || keys["service"] {
+		return dsn, nil
+	}
+	return strings.TrimSpace(dsn + " sslmode=verify-full"), nil
+}
+
+// dsnKeys is the keys of a key=value connection string, read as libpq
+// reads one: spaces around "=" allowed, a value quoted in '...' with \
+// escapes, so a password holding "sslmode=" is a value, not a key.
+func dsnKeys(dsn string) map[string]bool {
+	keys := map[string]bool{}
+	s := dsn
+	for {
+		s = strings.TrimLeft(s, " \t\n\r")
+		if s == "" {
+			return keys
+		}
+		eq := strings.IndexByte(s, '=')
+		if eq < 0 {
+			return keys
+		}
+		keys[strings.TrimSpace(s[:eq])] = true
+		s = strings.TrimLeft(s[eq+1:], " \t\n\r")
+		quoted := strings.HasPrefix(s, "'")
+		if quoted {
+			s = s[1:]
+		}
+		i := 0
+		for i < len(s) {
+			c := s[i]
+			if c == '\\' {
+				i += 2
+				continue
+			}
+			if (quoted && c == '\'') || (!quoted && (c == ' ' || c == '\t' || c == '\n' || c == '\r')) {
+				break
+			}
+			i++
+		}
+		if quoted && i < len(s) {
+			i++ // the closing quote
+		}
+		s = s[min(i, len(s)):]
+	}
 }
 
 // migrate runs pending migrations. Every replica does this on start, so a
@@ -370,7 +454,9 @@ var _ delivery.Store = (*Store)(nil)
 // PutDelivery drops expired deliveries and stores d, in one transaction.
 func (s *Store) PutDelivery(ctx context.Context, d delivery.Delivery) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `DELETE FROM deliveries WHERE expires_at <= $1`, d.CreatedAt); err != nil {
+		// A held link is kept until its download ends, so it can be marked.
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM deliveries WHERE expires_at <= $1 AND (claimed_until IS NULL OR claimed_until <= $1)`, d.CreatedAt); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, `
@@ -382,35 +468,81 @@ func (s *Store) PutDelivery(ctx context.Context, d delivery.Delivery) error {
 }
 
 func (s *Store) GetDelivery(ctx context.Context, handleHash string) (delivery.Delivery, error) {
-	d := delivery.Delivery{HandleHash: handleHash}
-	var used *time.Time
+	var d delivery.Delivery
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `
-			SELECT preview_id, name, archive_digest, created_at, expires_at, used_at, created_by
-			FROM deliveries WHERE handle_hash = $1`, handleHash).
-			Scan(&d.PreviewID, &d.Name, &d.Digest, &d.CreatedAt, &d.ExpiresAt, &used, &d.CreatedBy)
+		var err error
+		d, err = getDelivery(ctx, tx, handleHash, "")
+		return err
 	})
+	return d, err
+}
+
+// getDelivery reads one delivery in tx, with lock appended to the query
+// (FOR UPDATE, or nothing).
+func getDelivery(ctx context.Context, tx pgx.Tx, handleHash, lock string) (delivery.Delivery, error) {
+	d := delivery.Delivery{HandleHash: handleHash}
+	var used, claimed *time.Time
+	err := tx.QueryRow(ctx, `
+		SELECT preview_id, name, archive_digest, created_at, expires_at, used_at, created_by, claimed_until, attempts
+		FROM deliveries WHERE handle_hash = $1 `+lock, handleHash).
+		Scan(&d.PreviewID, &d.Name, &d.Digest, &d.CreatedAt, &d.ExpiresAt, &used, &d.CreatedBy, &claimed, &d.Attempts)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return delivery.Delivery{}, delivery.ErrNotFound
 	}
 	if used != nil {
 		d.UsedAt = *used
 	}
+	if claimed != nil {
+		d.ClaimedUntil = *claimed
+	}
 	return d, err
 }
 
-// MarkUsed keeps the first time if two downloads finish together.
-func (s *Store) MarkUsed(ctx context.Context, handleHash string, at time.Time) error {
-	var found bool
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `
-			WITH upd AS (UPDATE deliveries SET used_at = $2 WHERE handle_hash = $1 AND used_at IS NULL)
-			SELECT EXISTS (SELECT 1 FROM deliveries WHERE handle_hash = $1)`, handleHash, at).Scan(&found)
+// ClaimDelivery decides with delivery.Claim on the row locked, so two
+// replicas can't both start a download of one link.
+func (s *Store) ClaimDelivery(ctx context.Context, handleHash string, now, until time.Time) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		d, err := getDelivery(ctx, tx, handleHash, "FOR UPDATE")
+		if err != nil {
+			return err
+		}
+		if err := delivery.Claim(d, now); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE deliveries SET claimed_until = $2, attempts = attempts + 1 WHERE handle_hash = $1`, handleHash, pgTime(until))
+		return err
 	})
-	if err == nil && !found {
-		return delivery.ErrNotFound
-	}
-	return err
+}
+
+// pgTime is t as timestamptz stores it (microseconds), so a hold's until
+// compares equal to what was stored.
+func pgTime(t time.Time) time.Time { return t.Truncate(time.Microsecond) }
+
+func (s *Store) ReleaseDelivery(ctx context.Context, handleHash string, until time.Time) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var found bool
+		err := tx.QueryRow(ctx, `
+			WITH upd AS (UPDATE deliveries SET claimed_until = NULL WHERE handle_hash = $1 AND claimed_until = $2)
+			SELECT EXISTS (SELECT 1 FROM deliveries WHERE handle_hash = $1)`, handleHash, pgTime(until)).Scan(&found)
+		if err == nil && !found {
+			return delivery.ErrNotFound
+		}
+		return err
+	})
+}
+
+// MarkUsed keeps the first time if two downloads finish together.
+func (s *Store) MarkUsed(ctx context.Context, handleHash string, at, until time.Time) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE deliveries SET used_at = coalesce(used_at, $2),
+				claimed_until = CASE WHEN claimed_until = $3 THEN NULL ELSE claimed_until END
+			WHERE handle_hash = $1`, handleHash, at, pgTime(until))
+		if err == nil && tag.RowsAffected() == 0 {
+			return delivery.ErrNotFound
+		}
+		return err
+	})
 }
 
 func (s *Store) CountUnexpired(ctx context.Context, now time.Time) (int, error) {

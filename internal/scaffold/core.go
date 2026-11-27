@@ -203,11 +203,26 @@ func linked(p catalog.Project, repoURL string) catalog.Project {
 func compareAnswers(b []byte, p catalog.Project) error {
 	var a templates.Answers
 	if err := json.Unmarshal(b, &a); err != nil {
-		return fmt.Errorf("%w: %s isn't valid JSON: %w", ErrRepoMismatch, templates.AnswersPath, err)
+		return fmt.Errorf("%w: %s isn't valid JSON", ErrRepoMismatch, templates.AnswersPath)
 	}
-	if a.Template != p.TemplateName || a.Version != p.TemplateVersion || a.Digest != p.TemplateDigest || !sameJSON(a.Inputs, p.Inputs) {
-		return fmt.Errorf("%w: it says %s@%s (%s), the draft is %s@%s (%s), or the inputs differ", ErrRepoMismatch,
-			a.Template, a.Version, a.Digest, p.TemplateName, p.TemplateVersion, p.TemplateDigest)
+	// Which fields differ, not what the repository says: link_repo reads it
+	// with the server's token, which may see repositories the caller can't.
+	var differ []string
+	for _, f := range []struct {
+		name string
+		same bool
+	}{
+		{"template", a.Template == p.TemplateName},
+		{"version", a.Version == p.TemplateVersion},
+		{"digest", a.Digest == p.TemplateDigest},
+		{"inputs", sameJSON(a.Inputs, p.Inputs)},
+	} {
+		if !f.same {
+			differ = append(differ, f.name)
+		}
+	}
+	if len(differ) > 0 {
+		return fmt.Errorf("%w: these differ from the draft's (%s@%s): %s", ErrRepoMismatch, p.TemplateName, p.TemplateVersion, strings.Join(differ, ", "))
 	}
 	return nil
 }

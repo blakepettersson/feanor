@@ -1,7 +1,7 @@
 // Command feanor runs the Feanor MCP server.
 //
 //	feanor serve                                     # stdio, for a local MCP client (Claude Code, Cursor, ...)
-//	feanor serve --transport http --addr :8080 --packages packages.yaml --trust-policy trust.yaml --provider github  # in-cluster, Streamable HTTP at /mcp
+//	feanor serve --transport http --addr :8080 --allowed-host feanor --packages packages.yaml --trust-policy trust.yaml --provider github  # in-cluster, Streamable HTTP at /mcp, answering to the Service name
 //	feanor serve --transport http                    # on this machine only (127.0.0.1:8080); a template directory and local providers need loopback
 //	feanor serve --provider local --local-root ~/code --provider work=github,org=acme  # callers choose where
 //	feanor serve --transport http --addr :8080 --packages packages.yaml --trust-policy trust.yaml --provider client --public-url https://feanor.corp.example  # projects go to callers' machines
@@ -16,6 +16,10 @@
 // Environment:
 //
 //	DATABASE_URL   Postgres connection string. Unset: in-memory catalog (lost on restart).
+//	               Verified TLS (sslmode=verify-full) unless it or PGSSLMODE sets sslmode,
+//	               or a pg service is named (PGSERVICE, service=), whose file should then
+//	               set sslmode (unset there, PGSSLMODE applies, or else pgx's default
+//	               prefer, which checks no certificate).
 //	GITHUB_TOKEN   Token for --provider github.
 //	FEANOR_DISCOVERY_TOKEN  Read-only token for --discover and feanor discover (a connector's token-env can name another).
 //	DOCKER_CONFIG  Directory of the Docker config holding registry credentials for --packages, --template-ref

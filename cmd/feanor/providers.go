@@ -12,6 +12,7 @@ import (
 
 	"github.com/blakepettersson/feanor/internal/delivery"
 	"github.com/blakepettersson/feanor/internal/gitprovider"
+	"github.com/blakepettersson/feanor/internal/safehttp"
 )
 
 // providerNameRe is the form of a provider name, which callers pass to
@@ -131,5 +132,5 @@ func (o *serveOptions) buildProviders(specs []providerSpec, deliveries delivery.
 // http only to this machine.
 func secureAPI(api string) bool {
 	u, err := url.Parse(api)
-	return err == nil && u.Host != "" && (u.Scheme == "https" || u.Scheme == "http" && isLoopback(u.Hostname()))
+	return err == nil && u.Host != "" && (u.Scheme == "https" || u.Scheme == "http" && safehttp.IsLoopback(u.Hostname()))
 }
