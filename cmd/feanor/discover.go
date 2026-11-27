@@ -85,8 +85,9 @@ func parseDiscoverSpec(s string) (discoverSpec, error) {
 	return d, nil
 }
 
-// discoverSpecs parses and checks every --discover value.
-func discoverSpecs(values []string) ([]discoverSpec, error) {
+// discoverSpecs parses and checks every --discover value; getenv reads the
+// variables holding connectors' tokens.
+func discoverSpecs(values []string, getenv func(string) string) ([]discoverSpec, error) {
 	var specs []discoverSpec
 	var errs []error
 	seen := map[string]bool{}
@@ -101,7 +102,7 @@ func discoverSpecs(values []string) ([]discoverSpec, error) {
 			continue
 		}
 		seen[d.name] = true
-		if os.Getenv(d.tokenEnv) == "" {
+		if getenv(d.tokenEnv) == "" {
 			errs = append(errs, fmt.Errorf("discovery %s needs %s set to a read-only token (Metadata and Contents read on the org's repositories)", d.name, d.tokenEnv))
 		}
 		// The token goes in every request, so never over plain HTTP to a remote host.
@@ -113,10 +114,10 @@ func discoverSpecs(values []string) ([]discoverSpec, error) {
 	return specs, errors.Join(errs...)
 }
 
-func connectors(specs []discoverSpec) []discovery.Connector {
+func connectors(specs []discoverSpec, getenv func(string) string) []discovery.Connector {
 	out := make([]discovery.Connector, 0, len(specs))
 	for _, d := range specs {
-		out = append(out, discovery.GitHub{ConnectorName: d.name, API: d.api, Token: os.Getenv(d.tokenEnv), Orgs: d.orgs, Filter: d.filter})
+		out = append(out, discovery.GitHub{ConnectorName: d.name, API: d.api, Token: getenv(d.tokenEnv), Orgs: d.orgs, Filter: d.filter})
 	}
 	return out
 }
@@ -154,7 +155,7 @@ token-env names. It exits non-zero if a scan ended early, or if a server is
 scanning the same catalog right now.`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			specs, err := discoverSpecs(args)
+			specs, err := discoverSpecs(args, os.Getenv)
 			if err != nil {
 				return err
 			}
@@ -176,7 +177,7 @@ func runDiscover(ctx context.Context, dbURL string, specs []discoverSpec, out io
 	defer pg.Close()
 	ctx, cancel := context.WithTimeout(ctx, discovery.OnceLimit)
 	defer cancel()
-	cs := connectors(specs)
+	cs := connectors(specs, os.Getenv)
 	results, err := discovery.Scanner{Store: pg, Connectors: cs, Log: log}.ScanOnce(ctx)
 	if err != nil {
 		return err

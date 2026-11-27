@@ -111,7 +111,6 @@ func TestCLINoHintForNonFlagGroup(t *testing.T) {
 }
 
 func TestGitHubAPIMustBeHTTPS(t *testing.T) {
-	t.Setenv("GITHUB_TOKEN", "tok")
 	for _, tc := range []struct {
 		api string
 		ok  bool
@@ -126,7 +125,7 @@ func TestGitHubAPIMustBeHTTPS(t *testing.T) {
 		{"ftp://api.github.com", false},
 		{"api.github.com", false},
 	} {
-		o := serveOptions{transport: "http", addr: ":8080", providers: []string{"github"}, githubAPI: tc.api,
+		o := serveOptions{getenv: tokens, transport: "http", addr: ":8080", providers: []string{"github"}, githubAPI: tc.api,
 			templateRefs: []string{"registry.test/acme/svc:1"}, allowUnsigned: true, resolveInterval: time.Minute}
 		if err := o.validate(); (err == nil) != tc.ok {
 			t.Errorf("%s: err = %v, want ok=%v", tc.api, err, tc.ok)
@@ -633,9 +632,6 @@ func TestTemplatesPushChecksBeforeContactingARegistry(t *testing.T) {
 }
 
 func TestProviderSpecs(t *testing.T) {
-	t.Setenv("GITHUB_TOKEN", "tok")
-	t.Setenv("WORK_TOKEN", "tok2")
-	t.Setenv("EMPTY_TOKEN", "")
 	for _, tc := range []struct {
 		name    string
 		flags   []string
@@ -662,7 +658,7 @@ func TestProviderSpecs(t *testing.T) {
 		{"plain http on loopback is fine", []string{"github,api=http://127.0.0.1:9000"}, "",
 			[]providerSpec{{name: "github", kind: "github", api: "http://127.0.0.1:9000", tokenEnv: "GITHUB_TOKEN"}}, ""},
 	} {
-		o := serveOptions{providers: tc.flags, githubOrg: tc.org, githubAPI: "https://api.github.com"}
+		o := serveOptions{getenv: tokens, providers: tc.flags, githubOrg: tc.org, githubAPI: "https://api.github.com"}
 		got, err := o.providerSpecs()
 		if tc.wantErr != "" {
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
@@ -677,10 +673,14 @@ func TestProviderSpecs(t *testing.T) {
 }
 
 func TestBuildProvidersDefaultIsFirst(t *testing.T) {
-	o := serveOptions{outDir: t.TempDir(), localRoots: []string{"/code"}}
-	got, def := o.buildProviders([]providerSpec{{name: "work", kind: "github", org: "acme"}, {name: "local", kind: "local"}}, nil)
+	o := serveOptions{getenv: tokens, outDir: t.TempDir(), localRoots: []string{"/code"}}
+	got, def := o.buildProviders([]providerSpec{{name: "work", kind: "github", org: "acme", tokenEnv: "WORK_TOKEN"}, {name: "local", kind: "local"}}, nil)
 	if def != "work" || len(got) != 2 {
 		t.Errorf("default %q, providers %v", def, got)
+	}
+	// The token comes from the variable the provider names, through getenv.
+	if g, ok := got["work"].(gitprovider.GitHub); !ok || g.Token != "tok-work" || g.Org != "acme" {
+		t.Errorf("work = %+v", got["work"])
 	}
 	if l, ok := got["local"].(gitprovider.Local); !ok || l.Root != o.outDir || !slices.Equal(l.Roots, []string{"/code"}) {
 		t.Errorf("local = %+v", got["local"])
@@ -688,7 +688,6 @@ func TestBuildProvidersDefaultIsFirst(t *testing.T) {
 }
 
 func TestLocalProviderOnlyOnLoopback(t *testing.T) {
-	t.Setenv("GITHUB_TOKEN", "tok")
 	for _, tc := range []struct {
 		transport, addr string
 		providers       []string
@@ -711,7 +710,7 @@ func TestLocalProviderOnlyOnLoopback(t *testing.T) {
 	} {
 		// Packages, so only the providers decide (a template directory has
 		// its own rule: TestTemplateDirectoryOnlyOnLoopback).
-		o := serveOptions{transport: tc.transport, addr: tc.addr, providers: tc.providers, allowNetLocal: tc.allow, githubAPI: "https://api.github.com",
+		o := serveOptions{getenv: tokens, transport: tc.transport, addr: tc.addr, providers: tc.providers, allowNetLocal: tc.allow, githubAPI: "https://api.github.com",
 			templateRefs: []string{"registry.test/acme/svc:1"}, allowUnsigned: true, resolveInterval: time.Minute}
 		err := o.validate()
 		if (err == nil) != tc.ok {
@@ -732,7 +731,6 @@ func TestLocalProviderOnlyOnLoopback(t *testing.T) {
 // A template directory is a local, unsigned dev mode: a server others can
 // reach serves packages.
 func TestTemplateDirectoryOnlyOnLoopback(t *testing.T) {
-	t.Setenv("GITHUB_TOKEN", "tok")
 	for _, tc := range []struct {
 		transport, addr string
 		packages, allow bool
@@ -747,7 +745,7 @@ func TestTemplateDirectoryOnlyOnLoopback(t *testing.T) {
 		{"http", ":8080", true, false, true},   // packages: any address
 		{"stdio", ":8080", false, true, false}, // the flag is only for http
 	} {
-		o := serveOptions{transport: tc.transport, addr: tc.addr, providers: []string{"github"}, allowNetLocal: tc.allow,
+		o := serveOptions{getenv: tokens, transport: tc.transport, addr: tc.addr, providers: []string{"github"}, allowNetLocal: tc.allow,
 			githubAPI: "https://api.github.com", templatesDir: "./templates", resolveInterval: time.Minute}
 		if tc.packages {
 			o.templateRefs, o.allowUnsigned = []string{"registry.test/acme/svc:1"}, true
@@ -768,9 +766,8 @@ func TestTemplateDirectoryOnlyOnLoopback(t *testing.T) {
 // With no template flag, the refusal says the directory is the default
 // rather than one the caller chose.
 func TestTemplateDirectoryRefusalNamesDefault(t *testing.T) {
-	t.Setenv("GITHUB_TOKEN", "tok")
 	for _, set := range []bool{false, true} {
-		o := serveOptions{transport: "http", addr: ":8080", providers: []string{"github"}, githubAPI: "https://api.github.com",
+		o := serveOptions{getenv: tokens, transport: "http", addr: ":8080", providers: []string{"github"}, githubAPI: "https://api.github.com",
 			templatesDir: "./tpl", templatesSet: set}
 		err := o.validate()
 		if err == nil {
@@ -786,7 +783,6 @@ func TestTemplateDirectoryRefusalNamesDefault(t *testing.T) {
 }
 
 func TestAddrMustBeHostPort(t *testing.T) {
-	t.Setenv("GITHUB_TOKEN", "tok")
 	for _, tc := range []struct {
 		transport, addr string
 		providers       []string
@@ -798,7 +794,7 @@ func TestAddrMustBeHostPort(t *testing.T) {
 		{"http", ":8080", []string{"github"}, true},
 		{"stdio", "8080", []string{"local"}, true},
 	} {
-		o := serveOptions{transport: tc.transport, addr: tc.addr, providers: tc.providers, githubAPI: "https://api.github.com",
+		o := serveOptions{getenv: tokens, transport: tc.transport, addr: tc.addr, providers: tc.providers, githubAPI: "https://api.github.com",
 			templateRefs: []string{"registry.test/acme/svc:1"}, allowUnsigned: true, resolveInterval: time.Minute}
 		err := o.validate()
 		if (err == nil) != tc.ok {
@@ -888,7 +884,6 @@ func TestDeliveryFlagsNeedAClientProvider(t *testing.T) {
 }
 
 func TestLocalRootNeedsALocalProvider(t *testing.T) {
-	t.Setenv("GITHUB_TOKEN", "tok")
 	for _, tc := range []struct {
 		providers []string
 		ok        bool
@@ -897,7 +892,7 @@ func TestLocalRootNeedsALocalProvider(t *testing.T) {
 		{[]string{"github", "local"}, true},
 		{[]string{"laptop=local"}, true},
 	} {
-		o := serveOptions{transport: "stdio", providers: tc.providers, githubAPI: "https://api.github.com", localRoots: []string{"/code"}}
+		o := serveOptions{getenv: tokens, transport: "stdio", providers: tc.providers, githubAPI: "https://api.github.com", localRoots: []string{"/code"}}
 		if err := o.validate(); (err == nil) != tc.ok {
 			t.Errorf("%v: err = %v, want ok=%v", tc.providers, err, tc.ok)
 		}
@@ -1111,7 +1106,6 @@ func TestTemplatesInitLiteral(t *testing.T) {
 
 // --allowed-host is for the HTTP transport, and takes host names only.
 func TestServeAllowedHost(t *testing.T) {
-	t.Setenv("GITHUB_TOKEN", "test-token")
 	for _, tc := range []struct {
 		transport string
 		hosts     []string
@@ -1122,7 +1116,7 @@ func TestServeAllowedHost(t *testing.T) {
 		{"http", []string{"feanor:8080"}, false},
 		{"stdio", []string{"feanor"}, false},
 	} {
-		o := serveOptions{transport: tc.transport, addr: "127.0.0.1:8080", providers: []string{"github"}, allowedHosts: tc.hosts,
+		o := serveOptions{getenv: tokens, transport: tc.transport, addr: "127.0.0.1:8080", providers: []string{"github"}, allowedHosts: tc.hosts,
 			githubAPI: "https://api.github.com", templatesDir: "./templates", resolveInterval: time.Minute}
 		if err := o.validate(); (err == nil) != tc.ok {
 			t.Errorf("%s %v: err = %v, want ok=%v", tc.transport, tc.hosts, err, tc.ok)
@@ -1149,4 +1143,11 @@ func TestRetireAfter(t *testing.T) {
 			t.Errorf("%s: retireAfter = %s, want %s", tc.name, got, tc.want)
 		}
 	}
+}
+
+// tokens is the environment the serve and discover tests check flags
+// against: a distinct token for each variable they name, none for
+// EMPTY_TOKEN or anything else.
+func tokens(key string) string {
+	return map[string]string{"GITHUB_TOKEN": "tok-github", "WORK_TOKEN": "tok-work", "GHE_TOKEN": "tok-ghe", defaultDiscoveryTokenEnv: "tok-discovery"}[key]
 }

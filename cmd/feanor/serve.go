@@ -59,6 +59,18 @@ type serveOptions struct {
 	discover      []string
 	// discoverInterval is --discover-interval: a duration, or "once".
 	discoverInterval string
+	// getenv reads the tokens providers and connectors name; nil means the
+	// process environment. Tests set it, so checking flags needs no
+	// environment changes.
+	getenv func(string) string
+}
+
+// env is the value of the environment variable key, through getenv.
+func (o *serveOptions) env(key string) string {
+	if o.getenv != nil {
+		return o.getenv(key)
+	}
+	return os.Getenv(key)
 }
 
 func newServeCmd() *cobra.Command {
@@ -217,7 +229,7 @@ func (o *serveOptions) validate() error {
 	}
 	o.allowed = allowed
 	if len(o.discover) > 0 {
-		if _, err := discoverSpecs(o.discover); err != nil {
+		if _, err := discoverSpecs(o.discover, o.env); err != nil {
 			return err
 		}
 		if _, err := parseDiscoverInterval(o.discoverInterval); err != nil {
@@ -372,7 +384,7 @@ func (o *serveOptions) run(ctx context.Context) error {
 	// store closes under it.
 	if len(o.discover) > 0 {
 		// validate has checked both.
-		dspecs, _ := discoverSpecs(o.discover)
+		dspecs, _ := discoverSpecs(o.discover, o.env)
 		interval, _ := parseDiscoverInterval(o.discoverInterval)
 		for _, d := range dspecs {
 			log.Info("discovery", "name", d.name, "orgs", d.orgs, "api", d.api, "interval", o.discoverInterval)
@@ -381,7 +393,7 @@ func (o *serveOptions) run(ctx context.Context) error {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			discovery.Scanner{Store: scans, Connectors: connectors(dspecs), Log: log}.Run(dctx, interval)
+			discovery.Scanner{Store: scans, Connectors: connectors(dspecs, o.env), Log: log}.Run(dctx, interval)
 		}()
 		defer func() { stop(); <-done }()
 	}
