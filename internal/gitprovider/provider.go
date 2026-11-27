@@ -144,37 +144,44 @@ type location struct {
 	root, parent string
 }
 
-// target resolves a caller's directory to a location. A directory is
-// absolute, or starts with ~/ for the home directory of the user feanor runs as.
+// target resolves a caller's directory to a location (see resolveTarget),
+// with the roots made absolute and the home directory of the user feanor
+// runs as.
 func (l Local) target(directory string) (location, error) {
-	def, err := filepath.Abs(l.Root)
-	if err != nil {
-		return location{}, err
-	}
-	if directory == "" {
-		return location{root: def, parent: "."}, nil
-	}
-	if rest, ok := strings.CutPrefix(directory, "~/"); ok {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return location{}, err
-		}
-		directory = filepath.Join(home, rest)
-	}
-	if !filepath.IsAbs(directory) {
-		return location{}, fmt.Errorf("directory %q must be an absolute path (or start with ~/)", directory)
-	}
-	directory = filepath.Clean(directory)
-	roots := []string{def}
-	for _, r := range l.Roots {
+	roots := make([]string, 0, len(l.Roots)+1)
+	for _, r := range append([]string{l.Root}, l.Roots...) {
 		abs, err := filepath.Abs(r)
 		if err != nil {
 			return location{}, err
 		}
 		roots = append(roots, abs)
 	}
-	// Lexically inside a root here; os.Root then refuses anything that
-	// leaves it on disk, through .. or a symlink.
+	var home string
+	if strings.HasPrefix(directory, "~/") {
+		var err error
+		if home, err = os.UserHomeDir(); err != nil {
+			return location{}, err
+		}
+	}
+	return resolveTarget(directory, home, roots)
+}
+
+// resolveTarget is where directory puts a project, given home and roots
+// (absolute; the first is the default, for an empty directory). A
+// directory is absolute, or starts with ~/ for home, and lies lexically
+// under a root; os.Root then refuses anything that leaves it on disk,
+// through .. or a symlink.
+func resolveTarget(directory, home string, roots []string) (location, error) {
+	if directory == "" {
+		return location{root: roots[0], parent: "."}, nil
+	}
+	if rest, ok := strings.CutPrefix(directory, "~/"); ok {
+		directory = filepath.Join(home, rest)
+	}
+	if !filepath.IsAbs(directory) {
+		return location{}, fmt.Errorf("directory %q must be an absolute path (or start with ~/)", directory)
+	}
+	directory = filepath.Clean(directory)
 	for _, r := range roots {
 		if rel, err := filepath.Rel(r, directory); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return location{root: r, parent: rel}, nil
@@ -349,26 +356,7 @@ func (l Local) initRepo(ctx context.Context, dir string) (warning string, err er
 	}
 	ctx, cancel := context.WithTimeout(ctx, localGitTimeout)
 	defer cancel()
-	name, email, _ := strings.Cut(strings.TrimSuffix(localCommitter, ">"), " <")
-	// Inherited GIT_* variables can point git at another repository
-	// (GIT_DIR, set inside a git hook), inject config (GIT_CONFIG_PARAMETERS)
-	// or hand it another install's helpers (a hook's GIT_EXEC_PATH belongs to
-	// the git that ran the hook, which may not be this one); none is wanted.
-	env := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "GIT_") })
-	env = append(env,
-		"GIT_CONFIG_GLOBAL="+os.DevNull,
-		"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_AUTHOR_NAME="+name, "GIT_AUTHOR_EMAIL="+email,
-		"GIT_COMMITTER_NAME="+name, "GIT_COMMITTER_EMAIL="+email,
-		// No attributes at all, so no eol conversion or clean filter (LFS,
-		// say) changes the commit: none from the system-wide file, none from
-		// the user's (core.attributesFile, set in run), and none
-		// from a .gitattributes the template ships, which git would
-		// otherwise read from the work tree (GIT_ATTR_SOURCE, git 2.40+, reads
-		// them from the empty tree instead).
-		"GIT_ATTR_NOSYSTEM=1",
-		"GIT_ATTR_SOURCE="+emptyTree,
-	)
+	env := localGitEnv(os.Environ())
 	run := func(sub ...string) error {
 		// Without config git would name the branch master; GitHub uses main.
 		// core.attributesFile: with no config git still reads the user's
@@ -399,4 +387,29 @@ func (l Local) initRepo(ctx context.Context, dir string) (warning string, err er
 		}
 	}
 	return "", nil
+}
+
+// localGitEnv is the environment initRepo runs git in, from the server's
+// own: without any inherited GIT_* variable, which can point git at another
+// repository (GIT_DIR, set inside a git hook), inject config
+// (GIT_CONFIG_PARAMETERS) or hand it another install's helpers (a hook's
+// GIT_EXEC_PATH belongs to the git that ran the hook, which may not be this
+// one); with no global or system config; committing as localCommitter; and
+// reading no attributes at all, so no eol conversion or clean filter (LFS,
+// say) changes the commit: none from the system-wide file, none from the
+// user's (core.attributesFile, set in initRepo), and none from a
+// .gitattributes the template ships, which git would otherwise read from
+// the work tree (GIT_ATTR_SOURCE, git 2.40+, reads them from the empty tree
+// instead).
+func localGitEnv(environ []string) []string {
+	name, email, _ := strings.Cut(strings.TrimSuffix(localCommitter, ">"), " <")
+	env := slices.DeleteFunc(slices.Clone(environ), func(kv string) bool { return strings.HasPrefix(kv, "GIT_") })
+	return append(env,
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_AUTHOR_NAME="+name, "GIT_AUTHOR_EMAIL="+email,
+		"GIT_COMMITTER_NAME="+name, "GIT_COMMITTER_EMAIL="+email,
+		"GIT_ATTR_NOSYSTEM=1",
+		"GIT_ATTR_SOURCE="+emptyTree,
+	)
 }

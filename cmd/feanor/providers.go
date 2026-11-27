@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -95,7 +94,7 @@ func (o *serveOptions) providerSpecs() ([]providerSpec, error) {
 			p.org = cmp.Or(p.org, o.githubOrg)
 			p.api = cmp.Or(p.api, o.githubAPI)
 			p.tokenEnv = cmp.Or(p.tokenEnv, "GITHUB_TOKEN")
-			if os.Getenv(p.tokenEnv) == "" {
+			if o.env(p.tokenEnv) == "" {
 				errs = append(errs, fmt.Errorf("provider %s needs %s set to a token that can create repositories", p.name, p.tokenEnv))
 			}
 			// The token goes in every request, so never over plain HTTP to a remote host.
@@ -125,7 +124,7 @@ func (o *serveOptions) buildProviders(specs []providerSpec, deliveries delivery.
 		case "client":
 			out[p.name] = delivery.Client{Store: deliveries, PublicURL: o.publicURL, TTL: o.deliveryTTL, MaxUnexpired: o.maxDeliveries}
 		case "github":
-			out[p.name] = gitprovider.GitHub{BaseURL: p.api, Token: os.Getenv(p.tokenEnv), Org: p.org}
+			out[p.name] = gitprovider.GitHub{BaseURL: p.api, Token: o.env(p.tokenEnv), Org: p.org}
 		case "local":
 			out[p.name] = gitprovider.Local{Root: o.outDir, Roots: o.localRoots}
 		}

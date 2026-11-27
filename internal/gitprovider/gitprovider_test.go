@@ -543,10 +543,10 @@ func TestLocalDirectory(t *testing.T) {
 		{"under --out", filepath.Join(out, "team"), filepath.Join(out, "team", "demo"), nil, nil, false},
 		{"under another root, made as needed", filepath.Join(extra, "a", "b"), filepath.Join(extra, "a", "b", "demo"), nil, nil, false},
 		{"home", "~/code", filepath.Join(home, "code", "demo"), nil, nil, false},
+		// The lexical rules (relative, climbing out) are TestResolveTarget's;
+		// here, one refusal through Plan and Create, and what only the disk
+		// can tell.
 		{"outside every root", filepath.Join(outside, "x"), "", ErrDirectoryNotAllowed, ErrDirectoryNotAllowed, false},
-		// Not filepath.Join, which would clean the ".." away before target sees it.
-		{"climbing out", extra + string(filepath.Separator) + ".." + string(filepath.Separator) + filepath.Base(outside), "", ErrDirectoryNotAllowed, ErrDirectoryNotAllowed, false},
-		{"relative", "code", "", nil, nil, false},
 		// Create's os.Root error has no sentinel to match; Plan's does.
 		{"through a symlink out", filepath.Join(extra, "escape"), "", ErrDirectoryNotAllowed, nil, false},
 		// Inside a root, so not reported as outside one.
@@ -702,5 +702,67 @@ func TestGitHubReadFile(t *testing.T) {
 	}
 	if !(GitHub{BaseURL: "https://ghe.corp.example/api/v3"}).Owns("https://ghe.corp.example/acme/ledger") {
 		t.Error("GitHub Enterprise: the web host is the API's host")
+	}
+}
+
+// Where a caller's directory puts a project, by the lexical rules alone.
+func TestResolveTarget(t *testing.T) {
+	sep := string(filepath.Separator)
+	// Abs, so the paths are absolute on Windows too (it adds the drive).
+	abs := func(p string) string {
+		a, err := filepath.Abs(filepath.FromSlash(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	root, extra, home := abs("/srv/out"), abs("/data/code"), abs("/home/dev")
+	roots := []string{root, extra, home}
+	for _, tc := range []struct {
+		name, directory string
+		root, parent    string // "" root: refused
+		notAllowed      bool   // refused as outside the roots, not malformed
+	}{
+		{"default", "", root, ".", false},
+		{"under the default root", root + sep + "team", root, "team", false},
+		{"under another root", extra + sep + "a" + sep + "b", extra, filepath.Join("a", "b"), false},
+		{"a root itself", extra, extra, ".", false},
+		{"home", "~/code", home, "code", false},
+		{"cleaned", extra + sep + "a" + sep + ".." + sep + "b" + sep, extra, "b", false},
+		{"outside every root", abs("/etc/x"), "", "", true},
+		// Not filepath.Join, which would clean the ".." away first.
+		{"climbing out", extra + sep + ".." + sep + "secrets", "", "", true},
+		{"a sibling sharing a prefix", extra + "-other", "", "", true},
+		{"relative", "code", "", "", false},
+		{"~user isn't home", "~root/x", "", "", false},
+	} {
+		got, err := resolveTarget(tc.directory, home, roots)
+		switch {
+		case tc.root != "" && (err != nil || got != location{root: tc.root, parent: tc.parent}):
+			t.Errorf("%s: %+v, %v; want %s / %s", tc.name, got, err, tc.root, tc.parent)
+		case tc.root == "" && err == nil:
+			t.Errorf("%s: placed at %+v; want refused", tc.name, got)
+		case tc.root == "" && errors.Is(err, ErrDirectoryNotAllowed) != tc.notAllowed:
+			t.Errorf("%s: %v; want ErrDirectoryNotAllowed %v", tc.name, err, tc.notAllowed)
+		}
+	}
+}
+
+// git runs with none of the server's GIT_* variables and with Feanor's own,
+// the rest of the environment kept.
+func TestLocalGitEnv(t *testing.T) {
+	in := []string{"PATH=/usr/bin", "GIT_DIR=/elsewhere.git", "GIT_EXEC_PATH=/opt/git", "GIT_CONFIG_PARAMETERS='core.hooksPath=/x'", "HOME=/home/dev", "GIT_ATTR_SOURCE=HEAD"}
+	before := slices.Clone(in)
+	env := localGitEnv(in)
+	want := []string{"PATH=/usr/bin", "HOME=/home/dev",
+		"GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_NOSYSTEM=1",
+		"GIT_AUTHOR_NAME=Feanor", "GIT_AUTHOR_EMAIL=feanor@localhost",
+		"GIT_COMMITTER_NAME=Feanor", "GIT_COMMITTER_EMAIL=feanor@localhost",
+		"GIT_ATTR_NOSYSTEM=1", "GIT_ATTR_SOURCE=" + emptyTree}
+	if !slices.Equal(env, want) {
+		t.Errorf("env = %q\nwant %q", env, want)
+	}
+	if !slices.Equal(in, before) {
+		t.Errorf("localGitEnv changed its input: %q", in)
 	}
 }

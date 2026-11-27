@@ -11,9 +11,6 @@ import (
 )
 
 func TestDiscoverSpecs(t *testing.T) {
-	t.Setenv(defaultDiscoveryTokenEnv, "tok")
-	t.Setenv("GHE_TOKEN", "tok2")
-	t.Setenv("EMPTY_TOKEN", "")
 	gh := func(name string, orgs ...string) discoverSpec {
 		return discoverSpec{name: name, kind: "github", orgs: orgs, api: "https://api.github.com", tokenEnv: defaultDiscoveryTokenEnv}
 	}
@@ -38,7 +35,7 @@ func TestDiscoverSpecs(t *testing.T) {
 		{"missing token", []string{"github,org=acme,token-env=EMPTY_TOKEN"}, nil, "needs EMPTY_TOKEN set"},
 		{"plain http to a remote API", []string{"github,org=acme,api=http://ghe.example"}, nil, "must be https"},
 	} {
-		got, err := discoverSpecs(tc.flags)
+		got, err := discoverSpecs(tc.flags, tokens)
 		if tc.wantErr != "" {
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Errorf("%s: err = %v, want %q", tc.name, err, tc.wantErr)
@@ -63,8 +60,7 @@ func TestDiscoverInterval(t *testing.T) {
 		}
 	}
 	// serve checks both before starting.
-	t.Setenv(defaultDiscoveryTokenEnv, "tok")
-	o := serveOptions{transport: "stdio", providers: []string{"local"}, discover: []string{"github,org=acme"}, discoverInterval: "5s"}
+	o := serveOptions{getenv: tokens, transport: "stdio", providers: []string{"local"}, discover: []string{"github,org=acme"}, discoverInterval: "5s"}
 	if err := o.validate(); err == nil || !strings.Contains(err.Error(), "--discover-interval") {
 		t.Errorf("validate: %v", err)
 	}
@@ -97,6 +93,23 @@ func TestReportScans(t *testing.T) {
 		}
 		if got := strings.Count(out.String(), "\n"); got != len(tc.results) {
 			t.Errorf("%s: printed %d lines, want %d", tc.name, got, len(tc.results))
+		}
+	}
+}
+
+// Each connector gets the token from the variable its spec names, through getenv.
+func TestConnectorsTokens(t *testing.T) {
+	cs := connectors([]discoverSpec{
+		{name: "github", orgs: []string{"acme"}, api: "https://api.github.com", tokenEnv: defaultDiscoveryTokenEnv},
+		{name: "ghe", orgs: []string{"corp"}, api: "https://ghe.example/api/v3", tokenEnv: "GHE_TOKEN"},
+	}, tokens)
+	want := []string{"tok-discovery", "tok-ghe"}
+	if len(cs) != len(want) {
+		t.Fatalf("got %d connectors, want %d", len(cs), len(want))
+	}
+	for i, c := range cs {
+		if g, ok := c.(discovery.GitHub); !ok || g.Token != want[i] {
+			t.Errorf("connector %d: %+v, want token %q", i, c, want[i])
 		}
 	}
 }
