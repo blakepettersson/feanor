@@ -3,8 +3,8 @@ package discovery
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -134,24 +134,6 @@ func TestReadFilesLeavesOutForbiddenRepository(t *testing.T) {
 	}
 	if _, ok := got.Files["github.com:R_1"]; ok || claimsOf(got.Files["github.com:R_0"]) == "" || f.fileRequests != 1 {
 		t.Errorf("read %v in %d requests", got.Files, f.fileRequests)
-	}
-}
-
-// A field error outside any repository is reported, not read as nothing;
-// the repositories' files are still read.
-func TestReadFilesReportsOtherFieldErrors(t *testing.T) {
-	f := &fakeGitHub{rateLimitFieldErr: true, files: map[string]map[string]string{"open": {"h:CODEOWNERS": "* @acme/x\n"}}}
-	o := obs(t, "R_0", "open")
-	o.Claims = append(o.Claims, headClaim(t, "h"))
-	srv := httptest.NewServer(f)
-	defer srv.Close()
-	gh := GitHub{ConnectorName: "github", API: srv.URL, Token: "tok", Orgs: []string{"acme"}, Sleep: noSleep}
-	got, err := gh.ReadFiles(context.Background(), "acme", []catalog.Observation{o})
-	if err == nil || !strings.Contains(err.Error(), "cost unavailable") {
-		t.Errorf("err = %v", err)
-	}
-	if claimsOf(got.Files["github.com:R_0"]) == "" {
-		t.Errorf("read %v", got.Files)
 	}
 }
 
@@ -322,34 +304,64 @@ func TestReadableLargeFileWithoutText(t *testing.T) {
 	}
 }
 
-// Field errors that aren't a repository's are reported a few at a time,
-// each cut short: their number and size are the server's to choose.
-func TestReadFilesBoundsOtherFieldErrors(t *testing.T) {
-	long := strings.Repeat("x", 10_000)
-	f := &fakeGitHub{respond: func(_ int, w http.ResponseWriter) bool {
-		var errs []any
-		for i := range 50 {
-			errs = append(errs, map[string]any{"type": "INTERNAL", "message": long, "path": []any{"rateLimit", i}})
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"rateLimit": nil, "r0": nil}, "errors": errs})
-		return true
-	}}
-	srv := httptest.NewServer(f)
-	defer srv.Close()
-	gh := GitHub{ConnectorName: "github", API: srv.URL, Token: "tok", Orgs: []string{"acme"}, Sleep: noSleep}
-	o := obs(t, "R_0", "open")
-	o.Claims = append(o.Claims, headClaim(t, "h"))
-	_, err := gh.ReadFiles(context.Background(), "acme", []catalog.Observation{o})
-	if err == nil {
-		t.Fatal("no error")
+// What a files response says, from the response alone: a repository with
+// a field error is left out whole and named once; other field errors are
+// reported a few at a time, each cut short; the cost is read when present.
+func TestBatchFiles(t *testing.T) {
+	blob := func(text string) json.RawMessage {
+		b, _ := json.Marshal(map[string]any{"__typename": "Blob", "text": text, "byteSize": len(text), "isBinary": false, "isTruncated": false})
+		return b
 	}
-	if n := strings.Count(err.Error(), "github graphql: [rateLimit"); n != maxGQLErrors {
+	repoData := func(codeowners string) json.RawMessage {
+		return json.RawMessage(`{"answers":null,"co0":` + string(blob(codeowners)) + `,"co1":null,"co2":null}`)
+	}
+	ids := map[string]string{"r0": "github.com:R_0", "r1": "github.com:R_1", "r2": "github.com:R_2"}
+	data := map[string]json.RawMessage{
+		"rateLimit": json.RawMessage(`{"cost":3}`),
+		"r0":        repoData("* @acme/x\n"),
+		"r1":        json.RawMessage(`{"answers":null,"co0":null,"co1":null,"co2":null}`),
+		"r2":        json.RawMessage(`null`), // gone since listing, with no error: nothing to say
+	}
+	forbidden := []gqlError{
+		{Type: "FORBIDDEN", Message: "Resource not accessible", Path: []any{"r1", "answers"}},
+		{Type: "FORBIDDEN", Message: "Resource not accessible", Path: []any{"r1", "co0"}},
+	}
+
+	read, errs := batchFiles("acme", ids, data, forbidden)
+	if read.Cost != 3 || claimsOf(read.Files["github.com:R_0"]) == "" || len(read.Files) != 1 {
+		t.Errorf("files %v, cost %d", read.Files, read.Cost)
+	}
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "repository github.com:R_1: Resource not accessible") {
+		t.Errorf("errs = %v; want R_1 named once", errs)
+	}
+	if len(ids) != 3 {
+		t.Errorf("batchFiles changed its ids: %v", ids)
+	}
+
+	// Errors on other fields: the cost is lost, the files still read.
+	long := strings.Repeat("x", 10_000)
+	var others []gqlError
+	for i := range 50 {
+		others = append(others, gqlError{Type: "INTERNAL", Message: long, Path: []any{"rateLimit", i}})
+	}
+	read, errs = batchFiles("acme", map[string]string{"r0": "github.com:R_0"}, map[string]json.RawMessage{"rateLimit": json.RawMessage(`null`), "r0": repoData("* @acme/x\n")}, others)
+	if read.Cost != 0 || claimsOf(read.Files["github.com:R_0"]) == "" {
+		t.Errorf("files %v, cost %d", read.Files, read.Cost)
+	}
+	joined := errors.Join(errs...).Error()
+	if n := strings.Count(joined, "github graphql: [rateLimit"); n != maxGQLErrors {
 		t.Errorf("%d errors reported, want %d", n, maxGQLErrors)
 	}
-	if want := fmt.Sprintf("and %d more errors", 50-maxGQLErrors); !strings.Contains(err.Error(), want) {
-		t.Errorf("err lacks %q", want)
+	if want := fmt.Sprintf("and %d more errors", 50-maxGQLErrors); !strings.Contains(joined, want) {
+		t.Errorf("errors lack %q", want)
 	}
-	if n, limit := len(err.Error()), maxGQLErrors*700; n > limit {
+	if n, limit := len(joined), maxGQLErrors*700; n > limit {
 		t.Errorf("errors are %d bytes, over %d", n, limit)
+	}
+
+	// A repository whose data doesn't decode is reported, not dropped silently.
+	_, errs = batchFiles("acme", map[string]string{"r0": "github.com:R_0"}, map[string]json.RawMessage{"r0": json.RawMessage(`[1]`)}, nil)
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "repository github.com:R_0") {
+		t.Errorf("undecodable: %v", errs)
 	}
 }

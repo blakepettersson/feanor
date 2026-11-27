@@ -322,31 +322,25 @@ func TestRejectsWhatIsNotATemplatePackage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gz := p.gz
-	goodLayer := content.NewDescriptorFromBytes(layerMediaType, gz)
+	goodLayer := content.NewDescriptorFromBytes(layerMediaType, p.gz)
 	for _, tc := range []struct {
 		name         string
 		artifactType string
 		layers       func(*testing.T, oras.Target) []ocispec.Descriptor
 		want         string
 	}{
+		// The shapes themselves are TestManifestShapes'; here, that loading
+		// asks before fetching the layer.
 		{"wrong artifact type", "application/vnd.example.other", func(*testing.T, oras.Target) []ocispec.Descriptor { return []ocispec.Descriptor{goodLayer} }, "not a template package"},
-		{"two layers", ArtifactType, func(*testing.T, oras.Target) []ocispec.Descriptor { return []ocispec.Descriptor{goodLayer, goodLayer} }, "exactly one"},
-		{"uncompressed layer", ArtifactType, func(t *testing.T, target oras.Target) []ocispec.Descriptor {
-			t.Helper()
-			d := content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayer, []byte("tar"))
-			if err := target.Push(ctx, d, bytes.NewReader([]byte("tar"))); err != nil {
-				t.Fatal(err)
-			}
-			return []ocispec.Descriptor{d}
-		}, "exactly one"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reg := &registryFake{}
-			target, _ := reg.open(repo)
-			if err := target.Push(ctx, goodLayer, bytes.NewReader(gz)); err != nil {
+			target, err := reg.open(repo)
+			if err != nil {
 				t.Fatal(err)
 			}
+			// The layer is never pushed, so a load that fetched it before
+			// checking the manifest would fail with "not found" instead.
 			man, err := oras.PackManifest(ctx, target, oras.PackManifestVersion1_1, tc.artifactType, oras.PackManifestOptions{Layers: tc.layers(t, target)})
 			if err != nil {
 				t.Fatal(err)

@@ -471,36 +471,23 @@ func (s *Source) fetch(ctx context.Context, r reference, now time.Time) (*templa
 		tpl.Origin = templates.Origin{Repository: r.repository, ManifestDigest: desc.Digest.String(), Signer: signer}
 		b = &build{tpl: tpl}
 	}
-	// Checked on cache hits too, since the same manifest can be copied into
-	// another repository. Otherwise a package in one repository could stand
-	// in for another template, past the allow-list. Checked before caching,
-	// so a cached build's Origin is always a repository named for it.
-	if b.tpl.Manifest.Name != r.name {
-		return nil, fmt.Errorf("%s: the package declares template %q, but its repository is named %q; they must match", r.raw, b.tpl.Manifest.Name, r.name)
+	cache, err := admit(r, b.tpl, s.verifier != nil)
+	if cache {
+		s.mu.Lock()
+		b.used = now
+		s.builds[desc.Digest] = b
+		s.mu.Unlock()
 	}
-	// Cached before the tag check below: it is verified, and Get serves
-	// only what a reference passing it points at.
-	s.mu.Lock()
-	b.used = now
-	s.builds[desc.Digest] = b
-	s.mu.Unlock()
-	// Checked on cache hits too: a moved tag can land on a build already
-	// cached.
-	if s.verifier != nil && !r.pinned {
-		if err := followedTag(r.ref, b.tpl.Manifest.Version); err != nil {
-			return nil, fmt.Errorf("%s (%s): %w", r.raw, desc.Digest, err)
-		}
+	if err != nil {
+		return nil, fmt.Errorf("%s (%s): %w", r.raw, desc.Digest, err)
 	}
 	return b.tpl, nil
 }
 
 // load reads and validates the package desc names.
 func load(ctx context.Context, target oras.ReadOnlyTarget, desc ocispec.Descriptor) (*templates.Template, error) {
-	if desc.MediaType != ocispec.MediaTypeImageManifest {
-		return nil, fmt.Errorf("not an OCI image manifest (media type %q)", desc.MediaType)
-	}
-	if desc.Size > maxManifestBytes {
-		return nil, fmt.Errorf("manifest is %d bytes; the limit is %d", desc.Size, maxManifestBytes)
+	if err := checkManifest(desc); err != nil {
+		return nil, err
 	}
 	b, err := content.FetchAll(ctx, target, desc)
 	if err != nil {
@@ -510,16 +497,9 @@ func load(ctx context.Context, target oras.ReadOnlyTarget, desc ocispec.Descript
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, fmt.Errorf("parse manifest: %w", err)
 	}
-	// oras writes the type to the config media type for pre-1.1 manifests.
-	if m.ArtifactType != ArtifactType && m.Config.MediaType != ArtifactType {
-		return nil, fmt.Errorf("not a template package: artifactType is %q, want %q", cmp.Or(m.ArtifactType, m.Config.MediaType), ArtifactType)
-	}
-	if len(m.Layers) != 1 || m.Layers[0].MediaType != layerMediaType {
-		return nil, fmt.Errorf("a template package has exactly one %s layer", layerMediaType)
-	}
-	layer := m.Layers[0]
-	if layer.Size > maxLayerBytes {
-		return nil, fmt.Errorf("layer is %d bytes; the limit is %d MiB", layer.Size, maxLayerBytes>>20)
+	layer, err := templateLayer(m)
+	if err != nil {
+		return nil, err
 	}
 	gz, err := content.FetchAll(ctx, target, layer) // verifies size and digest
 	if err != nil {
