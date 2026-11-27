@@ -45,8 +45,6 @@ type fakeGitHub struct {
 	// hugeError answers files queries with a 502 whose page is over the
 	// response limit.
 	hugeError bool
-	// rateLimitFieldErr fails the files response's rateLimit field alone.
-	rateLimitFieldErr bool
 }
 
 func repoNode(id, name string, extra map[string]any) map[string]any {
@@ -152,10 +150,6 @@ func (f *fakeGitHub) serveFiles(w http.ResponseWriter, vars map[string]any) {
 				errs = append(errs, map[string]any{"type": "FORBIDDEN", "message": "Resource not accessible", "path": []any{alias, field}})
 			}
 		}
-	}
-	if f.rateLimitFieldErr {
-		data["rateLimit"] = nil
-		errs = append(errs, map[string]any{"type": "INTERNAL", "message": "cost unavailable", "path": []any{"rateLimit"}})
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"data": data, "errors": errs})
 }

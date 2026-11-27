@@ -2,6 +2,8 @@ package oci
 
 import (
 	"context"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -202,21 +204,8 @@ func TestFollowPackages(t *testing.T) {
 	if got := next(); !slices.Equal(got, []string{goRef, pyRef}) {
 		t.Errorf("after adding python-service: %v", got)
 	}
-	writeFile(t, path, "packages:\n  - ref: ghcr.io/acme/no-tag\n")
-	time.Sleep(20 * time.Millisecond) // many ticks over the broken file
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(20 * time.Millisecond) // and over a missing one
-	select {
-	case got := <-sets:
-		t.Errorf("a broken or missing file was set: %v", got)
-	default:
-	}
-	writeFile(t, path, "packages:\n  - ref: "+pyRef+"\n")
-	if got := next(); !slices.Equal(got, []string{pyRef}) {
-		t.Errorf("after the fix: %v", got)
-	}
+	// Broken, missing and restored files are TestFollowNext's; here, that
+	// a change is read and set, and the loop ends with its context.
 	cancel()
 	select {
 	case <-done:
@@ -225,5 +214,51 @@ func TestFollowPackages(t *testing.T) {
 	}
 	if len(sets) != 0 {
 		t.Errorf("unchanged contents were set again: %v", <-sets)
+	}
+}
+
+// Each check of a packages file, in a sequence: a change is set; a broken
+// or missing file is logged once per distinct problem, never set; the
+// contents set last coming back end the problem; a fix is set.
+func TestFollowNext(t *testing.T) {
+	first := []byte("packages:\n  - ref: " + goRef + "\n")
+	both := []byte("packages:\n  - ref: " + goRef + "\n  - ref: " + pyRef + "\n")
+	broken := []byte("packages:\n  - ref: ghcr.io/acme/no-tag\n")
+	missing := fs.ErrNotExist
+	st := follow{path: "packages.yaml", last: first}
+	describe := func(s followStep) string {
+		switch {
+		case s.set:
+			return fmt.Sprintf("set %d", len(s.refs))
+		case s.problem != nil:
+			return "problem: " + s.problem.Error()
+		case s.recovered:
+			return "recovered"
+		}
+		return "nothing"
+	}
+	for i, tc := range []struct {
+		b    []byte
+		err  error
+		want string // describe's output, or its prefix for a problem
+	}{
+		{first, nil, "nothing"},
+		{both, nil, "set 2"},
+		{both, nil, "nothing"},
+		{broken, nil, "problem: packages file packages.yaml: packages[0]"},
+		{broken, nil, "nothing"}, // the same problem isn't logged again
+		{nil, missing, "problem: file does not exist"},
+		{nil, missing, "nothing"},
+		{both, nil, "recovered"}, // back to what was set: nothing to set
+		{both, nil, "nothing"},
+		{broken, nil, "problem: packages file packages.yaml: packages[0]"},
+		{first, nil, "set 1"},                                              // a fix sets, and ends the problem
+		{broken, nil, "problem: packages file packages.yaml: packages[0]"}, // so the next is logged again
+	} {
+		var step followStep
+		st, step = st.next(tc.b, tc.err)
+		if got := describe(step); !strings.HasPrefix(got, tc.want) {
+			t.Errorf("check %d: %s, want %s", i, got, tc.want)
+		}
 	}
 }

@@ -269,8 +269,8 @@ func listBundles(ctx context.Context, graph content.ReadOnlyGraphStorage, desc o
 }
 
 func (v *Verifier) verifyOne(ctx context.Context, target oras.ReadOnlyTarget, ref ocispec.Descriptor, hexDigest []byte) (string, error) {
-	if ref.Size > maxManifestBytes {
-		return "", fmt.Errorf("referrer manifest is %d bytes", ref.Size)
+	if err := checkReferrer(ref); err != nil {
+		return "", err
 	}
 	mb, err := content.FetchAll(ctx, target, ref)
 	if err != nil {
@@ -280,13 +280,11 @@ func (v *Verifier) verifyOne(ctx context.Context, target oras.ReadOnlyTarget, re
 	if err := json.Unmarshal(mb, &m); err != nil {
 		return "", fmt.Errorf("parse referrer: %w", err)
 	}
-	if len(m.Layers) != 1 || m.Layers[0].MediaType != bundleArtifactType {
-		return "", fmt.Errorf("want one %s layer", bundleArtifactType)
+	layer, err := bundleLayer(m)
+	if err != nil {
+		return "", err
 	}
-	if m.Layers[0].Size > maxBundleBytes {
-		return "", fmt.Errorf("bundle is %d bytes; the limit is %d", m.Layers[0].Size, maxBundleBytes)
-	}
-	b, err := content.FetchAll(ctx, target, m.Layers[0])
+	b, err := content.FetchAll(ctx, target, layer)
 	if err != nil {
 		return "", err
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/blakepettersson/feanor/internal/catalog"
@@ -221,10 +222,22 @@ func (g GitHub) readBatch(ctx context.Context, org string, batch []catalog.Obser
 		*errs = append(*errs, err)
 		return nil
 	}
-	// A repository with an error anywhere in its files (one the token
-	// can't read, or one gone since listing) is left out whole: a field
-	// that failed reads as null, which would otherwise mean the file is
-	// absent and drop its claims.
+	read, failed := batchFiles(org, ids, data, fieldErrs)
+	maps.Copy(out.Files, read.Files)
+	out.Cost += read.Cost
+	*errs = append(*errs, failed...)
+	return nil
+}
+
+// batchFiles is what a files response (data, with the field errors GitHub
+// returned beside it) says, for the repositories ids maps its aliases to:
+// each readable repository's files by external ID and the query's cost,
+// and what failed. A repository with an error anywhere in its files (one the
+// token can't read, or one gone since listing) is left out whole: a field
+// that failed reads as null, which would otherwise mean the file is absent
+// and drop its claims.
+func batchFiles(org string, ids map[string]string, data map[string]json.RawMessage, fieldErrs []gqlError) (read FilesRead, errs []error) {
+	read.Files = map[string]Files{}
 	failed := map[string]bool{}
 	others := 0
 	for _, e := range fieldErrs {
@@ -232,37 +245,41 @@ func (g GitHub) readBatch(ctx context.Context, org string, batch []catalog.Obser
 		switch id, ok := ids[alias]; {
 		case failed[alias]: // its first error is reported already
 		case ok:
-			*errs = append(*errs, fmt.Errorf("repository %s: %s", id, e.message()))
+			errs = append(errs, fmt.Errorf("repository %s: %s", id, e.message()))
 			failed[alias] = true
 		default:
 			// Not a repository's field (rateLimit): say so, rather than
 			// read its null as nothing. Each repository is reported once
 			// above, so only these could grow with the server's response.
 			if others < maxGQLErrors {
-				*errs = append(*errs, fmt.Errorf("github graphql: %s: %s", e.path(), e.message()))
+				errs = append(errs, fmt.Errorf("github graphql: %s: %s", e.path(), e.message()))
 			}
 			others++
 		}
 	}
 	if n := others - maxGQLErrors; n > 0 {
-		*errs = append(*errs, fmt.Errorf("github graphql: and %d more errors", n))
+		errs = append(errs, fmt.Errorf("github graphql: and %d more errors", n))
 	}
-	maps.DeleteFunc(ids, func(alias, _ string) bool { return failed[alias] })
 	var rl rateLimit
 	if err := json.Unmarshal(data["rateLimit"], &rl); err == nil {
-		out.Cost += rl.Cost
+		read.Cost = rl.Cost
 	}
-	for alias, id := range ids {
+	// Sorted, so errors come out in the same order every time.
+	for _, alias := range slices.Sorted(maps.Keys(ids)) {
+		id := ids[alias]
+		if failed[alias] {
+			continue
+		}
 		var f *repoFiles
 		if err := json.Unmarshal(data[alias], &f); err != nil {
-			*errs = append(*errs, fmt.Errorf("repository %s: %w", id, err))
+			errs = append(errs, fmt.Errorf("repository %s: %w", id, err))
 			continue
 		}
 		if f != nil {
-			out.Files[id] = fileClaims(org, *f)
+			read.Files[id] = fileClaims(org, *f)
 		}
 	}
-	return nil
+	return read, errs
 }
 
 // filesQuery reads each repository's files at its head commit, one aliased
