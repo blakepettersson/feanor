@@ -403,12 +403,8 @@ func (o *serveOptions) run(ctx context.Context) error {
 			Store: deliveries,
 			Prepare: func(ctx context.Context, previewID, createdBy string) (delivery.Prepared, error) {
 				d, err := svc.Deliver(ctx, previewID, createdBy)
-				// Only these are fixed by a new preview; others may pass.
-				for _, stale := range []error{scaffold.ErrNameTaken, scaffold.ErrTemplateChanged, scaffold.ErrBadPreview, scaffold.ErrUnknownProvider, scaffold.ErrNotAllowed} {
-					if errors.Is(err, stale) {
-						err = fmt.Errorf("%w: %w", delivery.ErrStale, err)
-						break
-					}
+				if scaffold.FixedByNewPreview(err) {
+					err = fmt.Errorf("%w: %w", delivery.ErrStale, err)
 				}
 				return delivery.Prepared{Files: d.Files, Register: d.Register}, err
 			},

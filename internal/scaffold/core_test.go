@@ -1,7 +1,9 @@
 package scaffold
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -231,5 +233,41 @@ func TestCheckPreviewOptions(t *testing.T) {
 	}
 	if err := checkPreviewOptions("", strings.Repeat("d", maxDirectory+1)); err == nil {
 		t.Error("a long directory was accepted")
+	}
+}
+
+// A read the credentials can't make records the link unchecked; another
+// failure stops it, saying what to do; answers decide the rest.
+func TestJudgeRepo(t *testing.T) {
+	p := catalog.Project{TemplateName: "svc", TemplateVersion: "1.0.0", TemplateDigest: "sha256:abc", Inputs: map[string]any{"name": "ledger"}}
+	const url = "https://github.com/acme/ledger"
+	ok := []byte(`{"template":"svc","version":"1.0.0","digest":"sha256:abc","inputs":{"name":"ledger"}}`)
+	outage := errors.New("HTTP 502")
+
+	c, err := judgeRepo("work", url, nil, fmt.Errorf("private: %w", gitprovider.ErrNotReadable), p)
+	if err != nil || c.verified || !strings.Contains(c.note, "provider work can't read "+url) {
+		t.Errorf("not readable: %+v, %v", c, err)
+	}
+	if c, err := judgeRepo("work", url, nil, outage, p); !errors.Is(err, outage) || !strings.Contains(err.Error(), "push the project first") || c.verified {
+		t.Errorf("read failed: %+v, %v", c, err)
+	}
+	if c, err := judgeRepo("work", url, []byte(`{"template":"web"}`), nil, p); !errors.Is(err, ErrRepoMismatch) || c.verified {
+		t.Errorf("differing answers: %+v, %v", c, err)
+	}
+	if c, err := judgeRepo("work", url, ok, nil, p); err != nil || !c.verified || !strings.Contains(c.note, "matches the draft (provider work)") {
+		t.Errorf("matching answers: %+v, %v", c, err)
+	}
+}
+
+func TestFixedByNewPreview(t *testing.T) {
+	for _, err := range []error{ErrNameTaken, ErrTemplateChanged, ErrBadPreview, ErrUnknownProvider, ErrNotAllowed} {
+		if !FixedByNewPreview(fmt.Errorf("create: %w", err)) {
+			t.Errorf("%v: want fixed by a new preview", err)
+		}
+	}
+	for _, err := range []error{nil, errors.New("github: HTTP 500"), ErrRepoMismatch, context.DeadlineExceeded} {
+		if FixedByNewPreview(err) {
+			t.Errorf("%v: a new preview doesn't fix it", err)
+		}
 	}
 }
