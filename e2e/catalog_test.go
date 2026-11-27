@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/blakepettersson/feanor/internal/catalog"
 	"github.com/blakepettersson/feanor/internal/catalog/postgres"
@@ -227,6 +228,30 @@ func TestPostgresAppendAudit(t *testing.T) {
 	}
 	if action != "project.create" || repoURL != "https://github.com/acme/svc" {
 		t.Errorf("audit row: %s %s", action, repoURL)
+	}
+
+	// Append-only, for anyone connected, the app's own role included.
+	for _, q := range []string{
+		`UPDATE audit_log SET principal = 'someone-else'`,
+		`DELETE FROM audit_log`,
+		`TRUNCATE audit_log`,
+	} {
+		_, err := conn.Exec(ctx, q)
+		// 42501, insufficient_privilege: the code the trigger raises. The
+		// message tells it from a real privilege error, which would mean the
+		// test's role, not the trigger, refused; its TG_OP shows which
+		// trigger fired.
+		op, _, _ := strings.Cut(q, " ")
+		if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != "42501" || !strings.Contains(pgErr.Message, "append-only: "+op+" refused") {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+	if err := s.AppendAudit(ctx, catalog.AuditEvent{At: base, Principal: "e2e", Action: "project.linked", Subject: "p1"}); err != nil {
+		t.Errorf("appending after: %v", err)
+	}
+	var n int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE principal = 'e2e'`).Scan(&n); err != nil || n != 2 {
+		t.Errorf("rows = %d, %v; want both, unchanged", n, err)
 	}
 }
 

@@ -79,6 +79,11 @@ signatures made with cosign v3) or explicitly served unverified with
 --allow-unsigned.
 
 DATABASE_URL selects the Postgres catalog; unset, the catalog is in memory.
+The connection uses TLS and checks the server's certificate unless the URL
+or PGSSLMODE sets sslmode (sslmode=disable for a local Postgres without TLS),
+or a pg service is named (PGSERVICE, service=), whose file should then set
+sslmode (unset there, PGSSLMODE applies, or else pgx's default, prefer,
+which checks no certificate).
 GITHUB_TOKEN is the token for a github provider, unless its token-env names
 another variable.
 

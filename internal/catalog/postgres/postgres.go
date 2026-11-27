@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -36,9 +38,15 @@ type Store struct {
 	pool *pgxpool.Pool
 }
 
-// Open connects and applies any pending migrations.
+// Open connects and applies any pending migrations. The connection is
+// encrypted and the server's certificate checked unless url (or the
+// environment) chooses otherwise (WithTLSDefault).
 func Open(ctx context.Context, url string) (*Store, error) {
-	pool, err := pgxpool.New(ctx, url)
+	dsn, err := WithTLSDefault(url, os.Getenv("PGSSLMODE") != "" || os.Getenv("PGSERVICE") != "")
+	if err != nil {
+		return nil, err
+	}
+	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -51,6 +59,82 @@ func Open(ctx context.Context, url string) (*Store, error) {
 		return nil, fmt.Errorf("postgres: migrate: %w", err)
 	}
 	return &Store{pool: pool}, nil
+}
+
+// WithTLSDefault is dsn with sslmode=verify-full added when nothing else
+// chose an sslmode: not dsn, and not the environment (envChose: PGSSLMODE
+// or PGSERVICE, whose service file may set it). pgx's own default, prefer,
+// falls back to plaintext and checks no certificate, so anyone on the
+// network path could read the catalog and its password. A dsn is a URL
+// (postgres://...?sslmode=disable) or key=value pairs (sslmode=disable);
+// setting sslmode, or naming a service, in either is how a local,
+// TLS-less Postgres opts out.
+//
+// A URL it can't read is an error, never passed on as it is: pgx might
+// read it, and connect without the default.
+func WithTLSDefault(dsn string, envChose bool) (string, error) {
+	if envChose {
+		return dsn, nil
+	}
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			// Not err: url's errors quote the URL, password and all.
+			return "", errors.New("postgres: DATABASE_URL isn't a valid URL (postgres://user:password@host:port/database?options); percent-encode special characters in the password")
+		}
+		q := u.Query()
+		if q.Has("sslmode") || q.Has("service") {
+			return dsn, nil
+		}
+		q.Set("sslmode", "verify-full")
+		u.RawQuery = q.Encode()
+		return u.String(), nil
+	}
+	keys := dsnKeys(dsn)
+	if keys["sslmode"] || keys["service"] {
+		return dsn, nil
+	}
+	return strings.TrimSpace(dsn + " sslmode=verify-full"), nil
+}
+
+// dsnKeys is the keys of a key=value connection string, read as libpq
+// reads one: spaces around "=" allowed, a value quoted in '...' with \
+// escapes, so a password holding "sslmode=" is a value, not a key.
+func dsnKeys(dsn string) map[string]bool {
+	keys := map[string]bool{}
+	s := dsn
+	for {
+		s = strings.TrimLeft(s, " \t\n\r")
+		if s == "" {
+			return keys
+		}
+		eq := strings.IndexByte(s, '=')
+		if eq < 0 {
+			return keys
+		}
+		keys[strings.TrimSpace(s[:eq])] = true
+		s = strings.TrimLeft(s[eq+1:], " \t\n\r")
+		quoted := strings.HasPrefix(s, "'")
+		if quoted {
+			s = s[1:]
+		}
+		i := 0
+		for i < len(s) {
+			c := s[i]
+			if c == '\\' {
+				i += 2
+				continue
+			}
+			if (quoted && c == '\'') || (!quoted && (c == ' ' || c == '\t' || c == '\n' || c == '\r')) {
+				break
+			}
+			i++
+		}
+		if quoted && i < len(s) {
+			i++ // the closing quote
+		}
+		s = s[min(i, len(s)):]
+	}
 }
 
 // migrate runs pending migrations. Every replica does this on start, so a

@@ -12,8 +12,13 @@ stringData:
   # Read-only token for discovery: fine-grained, owned by the org, Metadata and Contents
   # read on all repositories. Never the token above.
   FEANOR_DISCOVERY_TOKEN: "replace-me"
-  # e.g. the app secret from a CloudNativePG Cluster named feanor-db.
-  DATABASE_URL: "postgres://feanor:replace-me@feanor-db-rw:5432/feanor"
+  # e.g. the uri from the app secret of a CloudNativePG Cluster named
+  # feanor-db, with ?sslrootcert=/etc/feanor/db-ca/ca.crt appended: Feanor
+  # connects with TLS and checks the server's certificate
+  # (sslmode=verify-full) unless the URL sets sslmode itself, and the
+  # cluster's certificate is signed by its own CA (CloudNativePG's
+  # feanor-db-ca secret, mounted below), not one the system trusts.
+  DATABASE_URL: "postgres://feanor:replace-me@feanor-db-rw:5432/feanor?sslrootcert=/etc/feanor/db-ca/ca.crt"
 ---
 # Who may sign the template packages this server serves. The bundled
 # templates are signed by this repository's release workflow on a v* tag
@@ -87,6 +92,7 @@ spec:
           volumeMounts:
             - { name: trust, mountPath: /etc/feanor/trust, readOnly: true }
             - { name: packages, mountPath: /etc/feanor/packages, readOnly: true }
+            - { name: db-ca, mountPath: /etc/feanor/db-ca, readOnly: true }
           envFrom:
             - secretRef: { name: feanor }
           ports:
@@ -101,6 +107,15 @@ spec:
           configMap: { name: feanor-trust }
         - name: packages
           configMap: { name: feanor-packages }
+        # The CA that signed the database's certificate (CloudNativePG
+        # creates <cluster>-ca), so verify-full can check it. Optional, so a
+        # database whose certificate the system already trusts (a managed
+        # Postgres) needs no secret; DATABASE_URL then drops sslrootcert.
+        - name: db-ca
+          secret:
+            secretName: feanor-db-ca
+            optional: true
+            items: [{ key: ca.crt, path: ca.crt }]
 ---
 apiVersion: v1
 kind: Service
@@ -112,3 +127,76 @@ spec:
   ports:
     - port: 80
       targetPort: 8080
+---
+# There is no authentication yet, so who can reach Feanor is the access
+# control. Only pods labelled feanor-client: "true" (in any namespace) may
+# connect: label your ingress controller or VPN gateway's pods. kubectl
+# port-forward reaches the pod through the kubelet, which most network
+# plugins don't filter, so it keeps working. Needs a network plugin that
+# enforces NetworkPolicy (Calico, Cilium, ...); others ignore it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: feanor
+spec:
+  podSelector:
+    matchLabels: { app: feanor }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels: { feanor-client: "true" }
+      ports:
+        - { port: 8080, protocol: TCP }
+  egress:
+    # DNS, wherever the cluster resolves it: kube-system's pods, a
+    # node-local cache on a link-local address (NodeLocal DNSCache), or
+    # another namespace (OpenShift's openshift-dns).
+    - ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+    # The catalog, in this namespace. For a CloudNativePG cluster in
+    # another one, add a namespaceSelector for it beside the podSelector.
+    - to:
+        - podSelector:
+            matchLabels: { cnpg.io/cluster: feanor-db }
+      ports:
+        - { port: 5432, protocol: TCP }
+    # GitHub, the template registry and Sigstore, over HTTPS. A
+    # NetworkPolicy can't name hosts, so this is any address; a plugin with
+    # FQDN policies (Cilium, Calico Enterprise) can narrow it to
+    # api.github.com, ghcr.io and the Sigstore hosts. A registry or GitHub
+    # Enterprise on another port (a local registry on 5000) needs its port
+    # added here, e.g. - { port: 5000, protocol: TCP }.
+    - ports:
+        - { port: 443, protocol: TCP }
+---
+# Only Feanor, the cluster's own instances (replication) and the
+# CloudNativePG operator (in cnpg-system; change it if yours runs
+# elsewhere) reach the catalog's database. Anything else that needs it
+# needs a rule: a `feanor discover` CronJob can carry app: feanor, and a
+# Prometheus scraping CloudNativePG's metrics needs port 9187 from its
+# namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: feanor-db
+spec:
+  podSelector:
+    matchLabels: { cnpg.io/cluster: feanor-db }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app: feanor }
+      ports:
+        - { port: 5432, protocol: TCP }
+    - from:
+        - podSelector:
+            matchLabels: { cnpg.io/cluster: feanor-db }
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: cnpg-system }
+      ports:
+        - { port: 5432, protocol: TCP }
+        - { port: 8000, protocol: TCP } # the instance manager's status port

@@ -1,11 +1,13 @@
 package scaffold
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -674,4 +676,34 @@ func TestLinkRepo(t *testing.T) {
 			t.Errorf("the name stayed taken: %v", err)
 		}
 	})
+}
+
+// auditFails is a catalog whose audit log can't be written.
+type auditFails struct{ *catalog.MemoryStore }
+
+func (auditFails) AppendAudit(context.Context, catalog.AuditEvent) error {
+	return errors.New("postgres: connection reset")
+}
+
+// A create whose audit event can't be recorded still succeeds (the
+// repository exists), and says so in the log rather than nowhere.
+func TestCreateLogsAnUnrecordedAudit(t *testing.T) {
+	var logged bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	ctx := context.Background()
+	svc, _, store, _ := newService(t)
+	svc.Catalog = auditFails{store}
+	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "team-pay"}, PreviewOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Create(ctx, who, pv.PreviewID); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if out := logged.String(); !strings.Contains(out, "audit: event not recorded") || !strings.Contains(out, "action=project.create") || !strings.Contains(out, "connection reset") {
+		t.Errorf("log = %q", out)
+	}
 }

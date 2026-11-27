@@ -150,7 +150,7 @@ All changes need tests, and tests must be able to fail: use distinct values per 
 | A flag or env var | The README flags table, the doc comment at the top of `cmd/feanor/main.go` and `feanor serve`'s help text; `deploy/k8s/feanor.yaml` and the `Dockerfile` CMD if in-cluster needs it |
 | A bundled template | Bump its `version` (semver); the digest changes, so earlier previews stop being creatable. `feanor templates validate` (also run by `TestTemplatesValidate`) |
 | Dependencies | `make tidy` (all three modules) |
-| The Go version | `go.mod` in all three modules (the root, `e2e/`, `tools/`), the `Dockerfile` base image, and the README |
+| The Go version | `go.mod` in all three modules (the root, `e2e/`, `tools/`), the `Dockerfile` base image (its tag and digest: `docker buildx imagetools inspect golang:<version>`), and the README |
 
 ## Before you finish
 

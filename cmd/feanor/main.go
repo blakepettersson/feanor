@@ -16,6 +16,10 @@
 // Environment:
 //
 //	DATABASE_URL   Postgres connection string. Unset: in-memory catalog (lost on restart).
+//	               Verified TLS (sslmode=verify-full) unless it or PGSSLMODE sets sslmode,
+//	               or a pg service is named (PGSERVICE, service=), whose file should then
+//	               set sslmode (unset there, PGSSLMODE applies, or else pgx's default
+//	               prefer, which checks no certificate).
 //	GITHUB_TOKEN   Token for --provider github.
 //	FEANOR_DISCOVERY_TOKEN  Read-only token for --discover and feanor discover (a connector's token-env can name another).
 //	DOCKER_CONFIG  Directory of the Docker config holding registry credentials for --packages, --template-ref

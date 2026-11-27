@@ -36,10 +36,10 @@ claude mcp add --transport stdio --env GITHUB_TOKEN="$GITHUB_TOKEN" feanor -- \
 ### Persist the catalog
 
 ```sh
-export DATABASE_URL=postgres://feanor:feanor@localhost:5432/feanor
+export DATABASE_URL='postgres://feanor:feanor@localhost:5432/feanor?sslmode=disable'
 ```
 
-Without `DATABASE_URL` the catalog is in memory and is lost on restart.
+Without `DATABASE_URL` the catalog is in memory and is lost on restart. Feanor connects with TLS and checks the server's certificate (`sslmode=verify-full`) unless the URL or `PGSSLMODE` sets `sslmode`, or a pg service is named (`PGSERVICE`, `service=`), whose file should then set `sslmode` (left unset there, `PGSSLMODE` applies, or else pgx's default `prefer`, which checks no certificate); a local Postgres without TLS needs `sslmode=disable`, as above. For a server with a private CA (CloudNativePG's), add `sslrootcert=<path to ca.crt>`, as `deploy/k8s` does.
 
 With it, Feanor applies any pending schema migrations on start ([goose](https://github.com/pressly/goose), embedded in the binary). Several replicas can start at once: a Postgres advisory lock lets one migrate while the others wait.
 
@@ -130,7 +130,7 @@ feanor version
 | `--discover` | | git host to discover existing repositories in (repeatable): `[name=]github,org=ORG[,org=...]`, with settings `api` (GitHub Enterprise's REST URL, `https`), `token-env` (default `FEANOR_DISCOVERY_TOKEN`), `forks` (default `false`) and `private` (default `true`) |
 | `--discover-interval` | `30m` | how often `--discover` scans (at least `1m`), or `once` for one scan at startup; a scan that outlasts it stops, and the next one starts with the orgs scanned least recently |
 
-Environment: `DATABASE_URL` (Postgres catalog; unset keeps it in memory), `GITHUB_TOKEN` (for `--provider github`), `FEANOR_DISCOVERY_TOKEN` (read-only, for `--discover` and `feanor discover`) and `DOCKER_CONFIG` (where registry credentials for `--packages` and `--template-ref` are read; default `~/.docker`).
+Environment: `DATABASE_URL` (Postgres catalog; unset keeps it in memory; verified TLS unless it or `PGSSLMODE` sets `sslmode`, or a pg service is named, whose file should then set it), `GITHUB_TOKEN` (for `--provider github`), `FEANOR_DISCOVERY_TOKEN` (read-only, for `--discover` and `feanor discover`) and `DOCKER_CONFIG` (where registry credentials for `--packages` and `--template-ref` are read; default `~/.docker`).
 
 ## Development
 
