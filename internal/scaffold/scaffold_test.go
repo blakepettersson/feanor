@@ -613,14 +613,13 @@ func TestLinkRepo(t *testing.T) {
 		if _, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger"); !errors.Is(err, ErrRepoMismatch) {
 			t.Errorf("mismatch: %v", err)
 		}
-		gh.answers = []byte(`not json`)
-		if _, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger"); !errors.Is(err, ErrRepoMismatch) {
-			t.Errorf("bad json: %v", err)
+		readErr := errors.New("HTTP 502")
+		gh.answers, gh.err = nil, readErr
+		if _, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger"); !errors.Is(err, readErr) {
+			t.Errorf("read failed: %v", err)
 		}
-		gh.err = errors.New("404 Not Found")
-		if _, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger"); err == nil || !strings.Contains(err.Error(), "push the project first") {
-			t.Errorf("unreadable: %v", err)
-		}
+		// The verdicts themselves are TestJudgeRepo; here, that a refused
+		// link leaves the draft alone.
 		if p, _ := store.GetProject(ctx, draft.ID); p.State != catalog.StateClient {
 			t.Errorf("a refused link changed the draft: %+v", p)
 		}

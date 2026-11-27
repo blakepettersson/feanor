@@ -456,19 +456,7 @@ func (s *Service) checkRepo(ctx context.Context, p catalog.Project, repoURL stri
 			continue
 		}
 		b, err := r.ReadFile(ctx, repoURL, templates.AnswersPath)
-		if errors.Is(err, gitprovider.ErrNotReadable) {
-			// Pushed somewhere this server's credentials don't reach (a
-			// private repository of the caller's own, say): like a host no
-			// provider reads, it can't be checked, but it can be recorded.
-			return repoCheck{note: "not checked: provider " + name + " can't read " + repoURL + " with its credentials, so the URL is recorded as given"}, nil
-		}
-		if err != nil {
-			return repoCheck{}, fmt.Errorf("couldn't read %s from %s through provider %s (check the URL and push the project first, or try again later if the provider is rate limiting): %w", templates.AnswersPath, repoURL, name, err)
-		}
-		if err := compareAnswers(b, p); err != nil {
-			return repoCheck{}, err
-		}
-		return repoCheck{verified: true, note: "checked: " + repoURL + "'s " + templates.AnswersPath + " matches the draft (provider " + name + ")"}, nil
+		return judgeRepo(name, repoURL, b, err, p)
 	}
 	return repoCheck{note: "not checked: no configured provider can read " + repoURL + ", so the URL is recorded as given"}, nil
 }

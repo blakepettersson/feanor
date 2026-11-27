@@ -234,3 +234,35 @@ func sameJSON(a, b map[string]any) bool {
 	jb, errB := json.Marshal(b)
 	return errA == nil && errB == nil && bytes.Equal(ja, jb)
 }
+
+// judgeRepo is what link_repo makes of reading the repository's answers
+// through provider: b, or readErr. A repository the provider's credentials
+// don't reach (a private one of the caller's own, say) can't be checked,
+// but, like a host no provider reads, can be recorded; any other failure
+// stops the link, and answers that differ from the draft's refuse it.
+func judgeRepo(provider, repoURL string, b []byte, readErr error, p catalog.Project) (repoCheck, error) {
+	switch {
+	case errors.Is(readErr, gitprovider.ErrNotReadable):
+		return repoCheck{note: "not checked: provider " + provider + " can't read " + repoURL + " with its credentials, so the URL is recorded as given"}, nil
+	case readErr != nil:
+		return repoCheck{}, fmt.Errorf("couldn't read %s from %s through provider %s (check the URL and push the project first, or try again later if the provider is rate limiting): %w", templates.AnswersPath, repoURL, provider, readErr)
+	}
+	if err := compareAnswers(b, p); err != nil {
+		return repoCheck{}, err
+	}
+	return repoCheck{verified: true, note: "checked: " + repoURL + "'s " + templates.AnswersPath + " matches the draft (provider " + provider + ")"}, nil
+}
+
+// FixedByNewPreview reports whether err, from Create or Deliver, is one a
+// new preview fixes: the name was taken, the template or its build changed,
+// the preview is unreadable, or its provider or template is no longer
+// offered. A download link's caller is then told to preview again; any
+// other failure (a provider outage) may pass on a retry of the same link.
+func FixedByNewPreview(err error) bool {
+	for _, stale := range []error{ErrNameTaken, ErrTemplateChanged, ErrBadPreview, ErrUnknownProvider, ErrNotAllowed} {
+		if errors.Is(err, stale) {
+			return true
+		}
+	}
+	return false
+}

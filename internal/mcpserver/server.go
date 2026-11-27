@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -318,63 +317,34 @@ type pathOwnersDTO struct {
 	Source string `json:"source"`
 }
 
-// getContextFor matches the catalog by name or repo URL.
+// getContextFor matches the catalog by name or repo URL (see parseRef).
 func (h *handlers) getContextFor(ctx context.Context, _ *mcp.CallToolRequest, in contextIn) (*mcp.CallToolResult, contextOut, error) {
-	// Reduce any URL or remote form (https, ssh://, scp-style, with userinfo or
-	// a port) to lowercase path segments; only owner/repo is compared, since
-	// hosts vary between remote forms (github.com vs ssh.github.com:443).
-	segs := func(s string) []string {
-		s = strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), "/"), ".git")
-		return strings.Split(strings.ReplaceAll(s, ":", "/"), "/")
+	ref, err := parseRef(in.Ref)
+	if err != nil {
+		return nil, contextOut{}, err
 	}
-	ref := segs(in.Ref)
-	name := ref[len(ref)-1]
-	if name == "" {
-		return nil, contextOut{}, errors.New("ref is empty: pass a repository URL (e.g. the output of `git remote get-url origin`), owner/repo, or a project name")
+	path, err := contextPath(in.Path)
+	if err != nil {
+		return nil, contextOut{}, err
 	}
-	path := strings.TrimPrefix(strings.TrimSpace(in.Path), "./")
-	// Matching CODEOWNERS costs about the path's length per rule.
-	if len(path) > catalog.MaxCodeownersPath {
-		return nil, contextOut{}, fmt.Errorf("path is over %d bytes: pass a path relative to the repository root", catalog.MaxCodeownersPath)
-	}
-	ps, err := h.d.Catalog.ListProjects(ctx, catalog.Filter{Name: name, Limit: 5})
+	// Names are unique catalog-wide (projects_name_lower_idx), so at most
+	// one row comes back; the limit only bounds the read. If names become
+	// unique per namespace instead, filter by the ref's owner in the query,
+	// so the right project can't fall outside the first few.
+	ps, err := h.d.Catalog.ListProjects(ctx, catalog.Filter{Name: ref.name(), Limit: 5})
 	if err != nil {
 		return nil, contextOut{}, err
 	}
 	for _, p := range ps {
-		url := segs(p.RepoURL)
-		if len(ref) == 1 || (len(url) >= 2 && url[len(url)-2] == ref[len(ref)-2]) {
-			return h.context(ctx, p, path)
+		if ref.matches(p.RepoURL) {
+			claims, err := h.d.Catalog.Claims(ctx, p.ID)
+			if err != nil {
+				return nil, contextOut{}, err
+			}
+			return nil, contextOf(p, claims, path), nil
 		}
 	}
 	return nil, contextOut{Found: false, Hint: "Not in the catalog. Projects created through Feanor are listed, and, on a server that runs discovery, repositories in the orgs it scans, from the next scan after they are created."}, nil
-}
-
-// context is a found project's context: its claims' conflicts, and path's
-// owners when asked for.
-func (h *handlers) context(ctx context.Context, p catalog.Project, path string) (*mcp.CallToolResult, contextOut, error) {
-	claims, err := h.d.Catalog.Claims(ctx, p.ID)
-	if err != nil {
-		return nil, contextOut{}, err
-	}
-	dto := toDTO(p)
-	out := contextOut{Found: true, Project: &dto}
-	if cs := conflictDTOs(claims); len(cs) > 0 {
-		out.Conflicts = cs
-	}
-	if path == "" {
-		return nil, out, nil
-	}
-	o, ok := catalog.OwnersOf(claims, path)
-	if !ok {
-		out.Hint = "No CODEOWNERS rules are recorded for this repository that this server can read (none in it, or discovery hasn't read it yet), so the project's owner is who to ask about " + path + "."
-		return nil, out, nil
-	}
-	out.PathOwners = &pathOwnersDTO{Path: path, Owners: o.Rule.Owners, Rule: o.Rule.Pattern, Source: o.Source}
-	if out.PathOwners.Owners == nil {
-		out.PathOwners.Owners = []string{}
-	}
-	return nil, out, nil
 }
 
 // claimDTO is the wire form of catalog.Claim, with its value decoded.
