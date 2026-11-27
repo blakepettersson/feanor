@@ -1100,3 +1100,24 @@ func TestTemplatesInitLiteral(t *testing.T) {
 		t.Errorf("--literal without --compare: %v", err)
 	}
 }
+
+// --allowed-host is for the HTTP transport, and takes host names only.
+func TestServeAllowedHost(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "test-token")
+	for _, tc := range []struct {
+		transport string
+		hosts     []string
+		ok        bool
+	}{
+		{"http", []string{"feanor", "feanor.feanor.svc.cluster.local"}, true},
+		{"http", []string{"*"}, true},
+		{"http", []string{"feanor:8080"}, false},
+		{"stdio", []string{"feanor"}, false},
+	} {
+		o := serveOptions{transport: tc.transport, addr: "127.0.0.1:8080", providers: []string{"github"}, allowedHosts: tc.hosts,
+			githubAPI: "https://api.github.com", templatesDir: "./templates", resolveInterval: time.Minute}
+		if err := o.validate(); (err == nil) != tc.ok {
+			t.Errorf("%s %v: err = %v, want ok=%v", tc.transport, tc.hosts, err, tc.ok)
+		}
+	}
+}

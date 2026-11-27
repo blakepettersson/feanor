@@ -431,10 +431,10 @@ func TestMemoryStore(t *testing.T) {
 	if n, _ := s.CountUnexpired(ctx, t0); n != 3 {
 		t.Errorf("unexpired = %d", n)
 	}
-	if err := s.MarkUsed(ctx, "b", t0.Add(time.Minute)); err != nil {
+	if err := s.MarkUsed(ctx, "b", t0.Add(time.Minute), time.Time{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.MarkUsed(ctx, "b", t0.Add(2*time.Minute)); err != nil {
+	if err := s.MarkUsed(ctx, "b", t0.Add(2*time.Minute), time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if d, _ := s.GetDelivery(ctx, "b"); !d.UsedAt.Equal(t0.Add(time.Minute)) {
@@ -444,7 +444,7 @@ func TestMemoryStore(t *testing.T) {
 	if n, _ := s.CountUnexpired(ctx, t0); n != 3 {
 		t.Errorf("unexpired after use = %d", n)
 	}
-	if err := s.MarkUsed(ctx, "zzz", t0); !errors.Is(err, ErrNotFound) {
+	if err := s.MarkUsed(ctx, "zzz", t0, time.Time{}); !errors.Is(err, ErrNotFound) {
 		t.Errorf("unknown: %v", err)
 	}
 
@@ -457,5 +457,155 @@ func TestMemoryStore(t *testing.T) {
 		if _, err := s.GetDelivery(ctx, h); (err == nil) != want {
 			t.Errorf("%s kept = %v, want %v", h, err == nil, want)
 		}
+	}
+}
+
+func TestClaim(t *testing.T) {
+	d := Delivery{ExpiresAt: t0.Add(time.Hour)}
+	used, held, tried := d, d, d
+	used.UsedAt = t0
+	held.ClaimedUntil = t0.Add(time.Minute)
+	tried.Attempts = MaxAttempts
+	for _, tc := range []struct {
+		name string
+		d    Delivery
+		now  time.Time
+		want error
+	}{
+		{"fresh", d, t0, nil},
+		{"used", used, t0, ErrUsed},
+		{"expired", d, t0.Add(time.Hour), ErrExpired},
+		{"held", held, t0, ErrBusy},
+		{"held, but the holder's time passed (its replica died)", held, t0.Add(time.Minute), nil},
+		{"tried too often", tried, t0, ErrExhausted},
+	} {
+		if got := Claim(tc.d, tc.now); (tc.want == nil) != (got == nil) || !errors.Is(got, tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Two downloads of one link at once: one sends it, the other is told it is
+// in progress, and the project is registered once.
+func TestConcurrentDownloadsSendOnce(t *testing.T) {
+	s := newServer(t)
+	link := s.create("/code", "pv2_race")
+	// The first render waits for the second request; any later render
+	// (which the hold should prevent) doesn't, so a regression fails rather
+	// than hangs.
+	release, started := make(chan struct{}), make(chan struct{})
+	// Registered after newServer's, so it runs first: a test that stops
+	// early still lets the first render finish, and the server close.
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	var renders sync.Mutex
+	n := 0
+	s.setFiles(func() ([]templates.File, error) {
+		renders.Lock()
+		n++
+		first := n == 1
+		renders.Unlock()
+		if first {
+			close(started)
+			<-release
+		}
+		return sampleFiles(), nil
+	})
+	// Not get: its t.Fatal would end this goroutine and leave the test
+	// waiting.
+	first := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, link.URL, nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			first <- 0
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		first <- resp.StatusCode
+	}()
+	select {
+	case <-started:
+	case code := <-first:
+		t.Fatalf("the first finished before rendering: %d", code)
+	}
+	if code, body := get(t, link.URL); code != http.StatusConflict || !strings.Contains(body, "being downloaded") {
+		t.Errorf("the second, while the first renders: %d %q", code, body)
+	}
+	unblock()
+	if code := <-first; code != http.StatusOK {
+		t.Errorf("the first: %d", code)
+	}
+	if _, registered := s.settled(1); len(registered) != 1 {
+		t.Errorf("registered %v, want once", registered)
+	}
+	if code, body := get(t, link.URL); code != http.StatusGone || !strings.Contains(body, "already used") {
+		t.Errorf("after: %d %q", code, body)
+	}
+}
+
+// A download that fails gives the link back at once, and a link is tried at
+// most MaxAttempts times.
+func TestFailedDownloadsReleaseUntilExhausted(t *testing.T) {
+	s := newServer(t)
+	link := s.create("/code", "pv2_flaky")
+	s.setFiles(func() ([]templates.File, error) { return nil, errors.New("catalog: connection reset") })
+	for i := range MaxAttempts - 1 {
+		if code, _ := get(t, link.URL); code != http.StatusServiceUnavailable {
+			t.Fatalf("attempt %d: %d", i+1, code)
+		}
+	}
+	s.setFiles(func() ([]templates.File, error) { return sampleFiles(), nil })
+	if code, _ := get(t, link.URL); code != http.StatusOK {
+		t.Errorf("the last attempt, after failures released the link: %d", code)
+	}
+
+	other := s.create("/code", "pv2_broken")
+	s.setFiles(func() ([]templates.File, error) { return nil, errors.New("catalog: connection reset") })
+	for range MaxAttempts {
+		get(t, other.URL)
+	}
+	if code, body := get(t, other.URL); code != http.StatusGone || !strings.Contains(body, "tried") {
+		t.Errorf("past MaxAttempts: %d %q", code, body)
+	}
+}
+
+// markFails is a store whose MarkUsed fails, as a database timing out would.
+type markFails struct{ *MemoryStore }
+
+func (markFails) MarkUsed(context.Context, string, time.Time, time.Time) error {
+	return errors.New("catalog: timeout")
+}
+
+// A download that completed spends its link even if marking it fails: the
+// hold isn't released, so a retry can't send it again.
+func TestCompletedSendKeepsTheHold(t *testing.T) {
+	store := markFails{NewMemoryStore()}
+	clock := func() time.Time { return t0 }
+	h := Handler{
+		Store: store,
+		Prepare: func(context.Context, string, string) (Prepared, error) {
+			return Prepared{Files: sampleFiles(), Register: func(context.Context) error { return nil }}, nil
+		},
+		Audit: func(context.Context, string, string, map[string]any) {},
+		Now:   clock,
+		Log:   slog.New(slog.DiscardHandler),
+	}
+	mux := http.NewServeMux()
+	mux.Handle("GET /deliveries/{handle}", h)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	c := Client{Store: store, PublicURL: srv.URL + "/", TTL: time.Hour, MaxUnexpired: 3, Now: clock}
+	repo, err := c.CreateRepository(t.Context(), templates.RepoSpec{Name: "ledger"}, sampleFiles(), gitprovider.Options{Directory: "/code", Preview: "pv2_x", CreatedBy: "dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := get(t, repo.Download.URL); code != http.StatusOK {
+		t.Fatalf("download: %d", code)
+	}
+	if code, body := get(t, repo.Download.URL); code != http.StatusConflict {
+		t.Errorf("again, after marking failed: %d %q", code, body)
 	}
 }

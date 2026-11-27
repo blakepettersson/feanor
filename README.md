@@ -106,7 +106,7 @@ feanor version
 
 | Flag | Default | |
 | --- | --- | --- |
-| `--transport` | `stdio` | `stdio` or `http` (Streamable HTTP at `/mcp`) |
+| `--transport` | `stdio` | `stdio` or `http` (Streamable HTTP at `/mcp`). Over HTTP there is no authentication yet: a caller may name itself for the audit log and the projects it creates with an `X-Feanor-User` header holding a login or email (letters, digits and `._@+-`, at most 128 bytes); any other value is ignored, and the caller is `anonymous` |
 | `--addr` | `127.0.0.1:8080` | listen address for `http`; `:8080` listens on all interfaces (as in the container image), which a template directory and `local` providers allow only with `--allow-local-on-network` |
 | `--templates` | `./templates` | template directory: a local, unsigned dev mode, allowed over `stdio` or on a loopback `--addr` (or with `--allow-local-on-network`); a server others reach serves packages (`--packages`, `--template-ref`) |
 | `--packages` | | packages file listing the OCI template packages to serve instead of `--templates` (`packages: [{ref: …}]`; see `docs/templates.md`), re-read every 10s: changes take effect while running, and a broken edit is logged while the last good set keeps serving |
@@ -119,6 +119,7 @@ feanor version
 | `--out` | `./out` | default directory for `local` providers (projects go to `<out>/<name>`); always allowed |
 | `--public-url` | | the address callers reach this server at, e.g. `https://feanor.corp.example`; client providers' links are `<public-url>/deliveries/<handle>`. Must be https |
 | `--insecure-public-url` | | allow a plain http `--public-url` (local setups and tests) |
+| `--allowed-host` | | a host name `--transport http` answers to, besides loopback names and `--public-url`'s host (repeatable), e.g. the Service name in-cluster. Requests naming any other host get 403, which stops a web page from reaching the server by pointing its own name at it (DNS rebinding). `*` answers to any host, without that protection |
 | `--delivery-ttl` | `1h` | how long a client provider's download link stays valid |
 | `--draft-ttl` | `720h` | how long a delivered project stays a draft, holding its name, unless claimed with `link_repo`. Only with a client provider |
 | `--max-deliveries` | `1000` | how many download links may exist before they expire (used ones count until they expire), across all callers; over it, `create_project` refuses. Only with a client provider |

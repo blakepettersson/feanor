@@ -1,7 +1,7 @@
 // Command feanor runs the Feanor MCP server.
 //
 //	feanor serve                                     # stdio, for a local MCP client (Claude Code, Cursor, ...)
-//	feanor serve --transport http --addr :8080 --packages packages.yaml --trust-policy trust.yaml --provider github  # in-cluster, Streamable HTTP at /mcp
+//	feanor serve --transport http --addr :8080 --allowed-host feanor --packages packages.yaml --trust-policy trust.yaml --provider github  # in-cluster, Streamable HTTP at /mcp, answering to the Service name
 //	feanor serve --transport http                    # on this machine only (127.0.0.1:8080); a template directory and local providers need loopback
 //	feanor serve --provider local --local-root ~/code --provider work=github,org=acme  # callers choose where
 //	feanor serve --transport http --addr :8080 --packages packages.yaml --trust-policy trust.yaml --provider client --public-url https://feanor.corp.example  # projects go to callers' machines

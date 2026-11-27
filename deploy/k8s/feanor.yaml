@@ -71,7 +71,12 @@ spec:
           # Serves the packages listed in feanor-packages, verified against
           # feanor-trust. A template directory (--templates) is a local,
           # unsigned dev mode, refused here.
+          # --allowed-host: the names callers reach this server by: the
+          # Service's, plus feanor.<namespace>.svc and an ingress host if
+          # callers use them. A request naming any other host is refused,
+          # which stops DNS rebinding.
           args: ["serve", "--transport", "http", "--addr", ":8080",
+                 "--allowed-host", "feanor",
                  "--packages", "/etc/feanor/packages/packages.yaml",
                  "--trust-policy", "/etc/feanor/trust/trust.yaml",
                  "--provider", "github", "--github-org", "your-org",

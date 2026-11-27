@@ -23,6 +23,7 @@ import (
 	"github.com/blakepettersson/feanor/internal/discovery"
 	"github.com/blakepettersson/feanor/internal/mcpserver"
 	"github.com/blakepettersson/feanor/internal/principal"
+	"github.com/blakepettersson/feanor/internal/safehttp"
 	"github.com/blakepettersson/feanor/internal/scaffold"
 	"github.com/blakepettersson/feanor/internal/templates"
 	"github.com/blakepettersson/feanor/internal/templates/oci"
@@ -45,6 +46,7 @@ type serveOptions struct {
 	allowNetLocal   bool
 	publicURL       string
 	insecurePublic  bool
+	allowedHosts    []string
 	// deliverySet is whether --delivery-ttl, --max-deliveries or
 	// --draft-ttl was given, since all have defaults.
 	deliverySet   bool
@@ -118,6 +120,7 @@ create_project returns a single-use link (under --public-url, served at
 	f.StringArrayVar(&o.localRoots, "local-root", nil, "a further directory local providers may create projects under, when a caller names one (repeatable); --out is always allowed")
 	f.StringVar(&o.publicURL, "public-url", "", "the address callers reach this server at, e.g. https://feanor.corp.example; client providers' download links start with it")
 	f.BoolVar(&o.insecurePublic, "insecure-public-url", false, "allow a plain http --public-url (local setups and tests); links then travel unencrypted")
+	f.StringArrayVar(&o.allowedHosts, "allowed-host", nil, "a host name --transport http answers to, besides loopback names and --public-url's host (repeatable), e.g. the Service name in-cluster; requests naming any other host are refused, which stops DNS rebinding. * answers to any")
 	f.DurationVar(&o.deliveryTTL, "delivery-ttl", time.Hour, "how long a client provider's download link stays valid")
 	f.DurationVar(&o.draftTTL, "draft-ttl", scaffold.DefaultDraftTTL, "how long a project a client provider delivered stays a draft in the catalog, holding its name, unless claimed with link_repo")
 	f.IntVar(&o.maxDeliveries, "max-deliveries", 1000, "how many client provider download links may exist before they expire, used or not, across all callers")
@@ -166,6 +169,11 @@ func (o *serveOptions) validate() error {
 		if _, _, err := net.SplitHostPort(o.addr); err != nil {
 			return fmt.Errorf("--addr %q: want host:port, e.g. 127.0.0.1:8080 or :8080: %w", o.addr, err)
 		}
+		if _, err := newHostPolicy(o.allowedHosts, ""); err != nil {
+			return err
+		}
+	} else if len(o.allowedHosts) > 0 {
+		return errors.New("--allowed-host applies only with --transport http")
 	}
 	// A template directory is a local, unsigned dev mode: what a shared
 	// server serves comes from packages, pinned by digest and verifiable.
@@ -396,7 +404,20 @@ func (o *serveOptions) run(ctx context.Context) error {
 			Log: log,
 		}
 	}
-	return serveHTTP(ctx, log, server, o.addr, downloads)
+	hosts, err := newHostPolicy(o.allowedHosts, o.publicURL)
+	if err != nil {
+		return err
+	}
+	// A specific address this server listens on is a name callers may
+	// use; a rebinding page can't make a browser send an IP as Host.
+	hosts, err = hosts.withListenAddr(o.addr)
+	if err != nil {
+		return err
+	}
+	if hosts.anyHost {
+		log.Warn("--allowed-host *: answering to any host name, so a web page that points its own name at this server (DNS rebinding) can call tools")
+	}
+	return serveHTTP(ctx, log, httpHandler(server, downloads, hosts), o.addr)
 }
 
 // listensOnLoopback reports whether a listen address only accepts
@@ -404,15 +425,7 @@ func (o *serveOptions) run(ctx context.Context) error {
 // interface.
 func listensOnLoopback(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
-	return err == nil && host != "" && isLoopback(host)
-}
-
-func isLoopback(host string) bool {
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return err == nil && host != "" && safehttp.IsLoopback(host)
 }
 
 // shutdownTimeout bounds how long in-flight requests (a create can take
@@ -424,26 +437,32 @@ const shutdownTimeout = 25 * time.Second
 // link holder may have gone; it matches scaffold's audit writes.
 const downloadAuditTimeout = 5 * time.Second
 
-// serveHTTP serves MCP at /mcp, and client providers' download links at
-// /deliveries/{handle} when downloads is set.
-func serveHTTP(ctx context.Context, log *slog.Logger, server *mcp.Server, addr string, downloads http.Handler) error {
+// httpHandler serves MCP at /mcp, and client providers' download links at
+// /deliveries/{handle} when downloads is set, both only for the hosts
+// allowed; /healthz answers any host, for probes.
+func httpHandler(server *mcp.Server, downloads http.Handler, hosts hostPolicy) http.Handler {
 	mux := http.NewServeMux()
 	// There is no authentication yet, so a web page in a browser that can reach
 	// this server must not be able to call tools; MCP clients send no Origin.
-	mux.Handle("/mcp", http.NewCrossOriginProtection().Handler(mcp.NewStreamableHTTPHandler(
+	mux.Handle("/mcp", hosts.handler(http.NewCrossOriginProtection().Handler(mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return server },
 		&mcp.StreamableHTTPOptions{Stateless: true},
-	)))
+	))))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 	if downloads != nil {
-		mux.Handle("GET /deliveries/{handle}", downloads)
+		mux.Handle("GET /deliveries/{handle}", hosts.handler(downloads))
 	}
+	return mux
+}
+
+// serveHTTP serves handler on addr until ctx is done.
+func serveHTTP(ctx context.Context, log *slog.Logger, handler http.Handler, addr string) error {
 	// Read timeouts stop slow or idle clients from holding connections; 10s and
 	// 30s are generous for JSON-RPC bodies (capped at 4 MiB by the SDK). No
 	// WriteTimeout: a create makes several GitHub calls and can take a while.
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
