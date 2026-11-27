@@ -44,29 +44,28 @@ func (s *MemoryStore) PutProject(_ context.Context, p Project) error {
 			delete(s.claims, id)
 		}
 	}
-	var extra []Claim
-	absorbedID := "" // removed only once p is written, so a failed put keeps it
-	for id, holder := range s.projects {
-		if id == p.ID || !strings.EqualFold(holder.Name, p.Name) {
-			continue
-		}
-		if absorbed, theirs, ok := Absorb(p, holder, s.claims[id]); ok {
-			p, extra, absorbedID = absorbed, theirs, id
+	var holders []Project
+	for _, h := range s.projects {
+		if h.ID != p.ID && strings.EqualFold(h.Name, p.Name) {
+			holders = append(holders, h)
 		}
 	}
-	claims, p, err := PutProjectClaims(s.claims[p.ID], p, now)
+	plan, err := PlanPut(p, s.claims[p.ID], holders, s.claims, now)
 	if err != nil {
 		return err
 	}
-	claims, p = AddClaims(p, claims, extra)
+	p, claims := plan.Project, plan.Claims
+	// The unique name index's check, on the name the claims resolved to:
+	// another holder, other than one absorbed, makes it taken.
 	for id, existing := range s.projects {
-		if strings.EqualFold(existing.Name, p.Name) && id != p.ID && id != absorbedID {
+		if strings.EqualFold(existing.Name, p.Name) && id != p.ID && id != plan.Absorbed {
 			return ErrConflict
 		}
 	}
-	if absorbedID != "" {
-		delete(s.projects, absorbedID)
-		delete(s.claims, absorbedID)
+	// Removed only once the put can't fail, so a failed put keeps it.
+	if plan.Absorbed != "" {
+		delete(s.projects, plan.Absorbed)
+		delete(s.claims, plan.Absorbed)
 	}
 	s.projects[p.ID], s.claims[p.ID] = p, claims
 	return nil

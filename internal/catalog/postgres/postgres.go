@@ -191,7 +191,6 @@ func (s *Store) PutProject(ctx context.Context, p catalog.Project) error {
 		if err != nil {
 			return err
 		}
-		var extra []catalog.Claim // claims deleted with a holder, written again as p's
 		// A project discovery recorded under this name may be p's own
 		// repository (catalog.Absorb): p takes it over instead of clashing.
 		rows, err := tx.Query(ctx, `SELECT `+cols+` FROM projects WHERE lower(name) = lower($1) AND id <> $2 AND source = $3 FOR UPDATE`,
@@ -211,33 +210,21 @@ func (s *Store) PutProject(ctx context.Context, p catalog.Project) error {
 		if err != nil {
 			return err
 		}
-		// At most one: names are unique.
-		for _, h := range holders {
-			absorbed, theirs, ok := catalog.Absorb(p, h, hc[h.ID])
-			if !ok {
-				continue
-			}
-			if _, err := tx.Exec(ctx, `DELETE FROM projects WHERE id = $1`, h.ID); err != nil {
-				return err
-			}
-			p, extra = absorbed, theirs
-		}
-		next, resolved, err := catalog.PutProjectClaims(current[p.ID], p, time.Now())
+		plan, err := catalog.PlanPut(p, current[p.ID], holders, hc, time.Now())
 		if err != nil {
 			return err
 		}
-		next, resolved = catalog.AddClaims(resolved, next, extra)
-		if err := upsertProjects(ctx, tx, []catalog.Project{resolved}); err != nil {
-			return err
-		}
-		sources := []string{catalog.FromFeanor}
-		for _, c := range extra {
-			if !slices.Contains(sources, c.Source) {
-				sources = append(sources, c.Source)
+		// Deleted with its claims, which the plan writes again as p's.
+		if plan.Absorbed != "" {
+			if _, err := tx.Exec(ctx, `DELETE FROM projects WHERE id = $1`, plan.Absorbed); err != nil {
+				return err
 			}
 		}
-		for _, src := range sources {
-			if err := replaceClaims(ctx, tx, src, map[string][]catalog.Claim{p.ID: next}); err != nil {
+		if err := upsertProjects(ctx, tx, []catalog.Project{plan.Project}); err != nil {
+			return err
+		}
+		for _, src := range plan.Sources {
+			if err := replaceClaims(ctx, tx, src, map[string][]catalog.Claim{plan.Project.ID: plan.Claims}); err != nil {
 				return err
 			}
 		}
