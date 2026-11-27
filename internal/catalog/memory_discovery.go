@@ -7,57 +7,46 @@ import (
 	"time"
 )
 
-// Observe records a page of observed repositories, as the Postgres store
-// does: each matched to its project, to a draft it was pushed from, or added
-// as a new one, and skipped when another project has its name.
+// Observe records a page of observed repositories as PlanObserve decides,
+// as the Postgres store does. The plan is made before anything is written,
+// so a page that fails changes nothing.
 func (s *MemoryStore) Observe(_ context.Context, page []Observation, now time.Time) (ObserveResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res := ObserveResult{Skipped: []Skipped{}, Linked: []Project{}}
-	for _, o := range page {
-		existing := s.match(o)
-		if existing == nil {
-			existing = s.draftFor(o, now)
-		}
-		current, id := []Claim(nil), NewID()
-		if existing != nil {
-			current, id = s.claims[existing.ID], existing.ID
-		}
-		p, claims, err := ObserveProject(existing, current, o, id, now)
-		if err != nil {
-			return ObserveResult{}, err
-		}
-		if other := s.holder(p.Name, p.ID, now); other != "" {
-			res.Skipped = append(res.Skipped, Skipped{ExternalID: o.ExternalID, Name: p.Name, Reason: NameTaken(p.Name, other)})
-			// A recorded repository skipped for its new name is still there:
-			// confirm what it said before, so it isn't marked gone.
-			if existing != nil {
-				for i, c := range s.claims[existing.ID] {
-					if slices.Contains(o.Sources, c.Source) {
-						s.claims[existing.ID][i].ConfirmedAt = now
-					}
-				}
-			}
+	// Drafts expired by the page's time are left out of the plan and deleted
+	// once it succeeds, as the Postgres store deletes them in its transaction:
+	// one left in place would stay listed beside the project that takes its
+	// name while the store's clock is behind the page's.
+	found := make([]Project, 0, len(s.projects))
+	var expired []string
+	for id, p := range s.projects {
+		if p.Expired(now) {
+			expired = append(expired, id)
 			continue
 		}
-		if existing != nil && existing.State == StateClient {
-			res.Linked = append(res.Linked, p)
-		}
-		s.projects[p.ID], s.claims[p.ID] = p, claims
+		found = append(found, p)
 	}
-	return res, nil
-}
-
-// draftFor is the live draft o's repository was pushed from, if any: the
-// draft holding o's name, whose template o's answers.json matches.
-func (s *MemoryStore) draftFor(o Observation, now time.Time) *Project {
-	name := ObservedName(o)
-	for id, p := range s.projects {
-		if strings.EqualFold(p.Name, name) && ClaimsDraft(p, s.claims[id], o, now) {
-			return &p
+	// Sorted, so which project a URL matches doesn't depend on map order.
+	slices.SortFunc(found, func(a, b Project) int { return strings.Compare(a.ID, b.ID) })
+	plan, err := PlanObserve(found, s.claims, page, now, NewID)
+	if err != nil {
+		return ObserveResult{}, err
+	}
+	for _, id := range expired {
+		delete(s.projects, id)
+		delete(s.claims, id)
+	}
+	for _, c := range plan.Confirm {
+		for i, cl := range s.claims[c.ProjectID] {
+			if slices.Contains(c.Sources, cl.Source) {
+				s.claims[c.ProjectID][i].ConfirmedAt = now
+			}
 		}
 	}
-	return nil
+	for _, w := range plan.Writes {
+		s.projects[w.Project.ID], s.claims[w.Project.ID] = w.Project, w.Claims
+	}
+	return plan.Result, nil
 }
 
 // CurrentClaims returns, by external ID, the projects' claims of attribute
@@ -77,32 +66,6 @@ func (s *MemoryStore) CurrentClaims(_ context.Context, externalIDs []string, sou
 		}
 	}
 	return out, nil
-}
-
-// match finds o's project: by external ID, or else the project Feanor
-// created at o's URL before discovery saw it.
-func (s *MemoryStore) match(o Observation) *Project {
-	url := ObservedURL(o)
-	var byURL *Project
-	for _, p := range s.projects {
-		if p.ExternalID == o.ExternalID {
-			return &p
-		}
-		if p.ExternalID == "" && p.State != StateClient && SameRepoURL(p.RepoURL, url) {
-			byURL = &p
-		}
-	}
-	return byURL
-}
-
-// holder is the ID of a live project other than id named name, or "".
-func (s *MemoryStore) holder(name, id string, now time.Time) string {
-	for _, p := range s.projects {
-		if p.ID != id && !p.Expired(now) && strings.EqualFold(p.Name, name) {
-			return p.ID
-		}
-	}
-	return ""
 }
 
 // FinishScan records scan and, when it completes the second complete scan
@@ -129,16 +92,10 @@ func (s *MemoryStore) FinishScan(_ context.Context, scan Scan) (int, error) {
 	}
 	gone := 0
 	for id, p := range s.projects {
-		if p.Namespace != scan.Namespace || p.State == StateGone || p.State == StateClient || !strings.HasPrefix(p.ExternalID, scan.ExternalIDPrefix) {
-			continue
-		}
-		for _, c := range s.claims[id] {
-			if c.Source == scan.Source && c.Attribute == AttrName && c.ConfirmedAt.Before(cutoff) {
-				p.State = StateGone
-				s.projects[id] = p
-				gone++
-				break
-			}
+		if MissedScan(p, s.claims[id], scan, cutoff) {
+			p.State = StateGone
+			s.projects[id] = p
+			gone++
 		}
 	}
 	return gone, nil

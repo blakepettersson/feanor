@@ -276,6 +276,31 @@ func TestPostgresAbsorbsOwnRepository(t *testing.T) {
 	}
 }
 
+// A draft expires by the page's time throughout Observe: one expired by
+// then, though not yet by the database's clock, is deleted rather than left
+// holding the name for the unique index to refuse the page on.
+func TestPostgresObserveExpiresDraftsByPageTime(t *testing.T) {
+	ctx := context.Background()
+	dbURL := newDB(t)
+	s := openStore(t, dbURL)
+	expires := time.Now().Add(time.Hour)
+	if err := s.PutProject(ctx, catalog.Project{ID: "prj_draft", Name: "ledger", Owner: "payments", Source: catalog.SourceFeanor,
+		State: catalog.StateClient, DraftExpiresAt: &expires}); err != nil {
+		t.Fatal(err)
+	}
+	name, _ := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrName, "ledger")
+	url, _ := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrRepoURL, "https://github.com/acme/ledger")
+	res, err := s.Observe(ctx, []catalog.Observation{{ExternalID: "github.com:R_1", Namespace: "acme", Sources: []string{catalog.FromGitHubRepo}, Claims: []catalog.Claim{name, url}}},
+		expires.Add(time.Minute))
+	if err != nil || len(res.Skipped) != 0 {
+		t.Fatalf("observing past the draft's expiry: %+v, %v", res, err)
+	}
+	ps, err := s.ListProjects(ctx, catalog.Filter{Name: "ledger"})
+	if err != nil || len(ps) != 1 || ps[0].ID == "prj_draft" || ps[0].ExternalID != "github.com:R_1" {
+		t.Errorf("projects = %+v, %v", ps, err)
+	}
+}
+
 // A row written by a release before claims, matched by its repository: its
 // owner and template are kept as Feanor's claims, not cleared.
 func TestPostgresObservesClaimlessRow(t *testing.T) {
