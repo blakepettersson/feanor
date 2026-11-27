@@ -7,8 +7,8 @@
 #   lists it for feanor to pick up within seconds; in dev mode the entry
 #   stays across restarts).
 # - feanor runs as a local binary serving MCP over HTTP, with the packages
-#   listed in .dev/packages.yaml. The catalog is in memory unless
-#   DATABASE_URL is set. Editing Go code rebuilds and restarts it.
+#   listed in .dev/packages.yaml, keeping its catalog where FEANOR_DEV_DB
+#   says (below). Editing Go code rebuilds and restarts it.
 # feanor serves packages unsigned unless FEANOR_DEV_VERIFY=1.
 #
 # FEANOR_DEV_PACKAGES picks which packages .dev/packages.yaml lists:
@@ -26,6 +26,17 @@
 # FEANOR_DEV_PROVIDER picks where projects go: client (the default) hands
 # the caller a download link, as a server on another machine must; local
 # writes them to .dev/out.
+#
+# FEANOR_DEV_DB picks where the catalog is kept:
+# - memory (the default unless DATABASE_URL is set): in feanor's process,
+#   empty after every restart.
+# - container: Postgres in Docker on 127.0.0.1:FEANOR_DEV_DB_PORT (5433),
+#   the version the e2e tests use, its data in the feanor-dev-pgdata volume
+#   so it survives restarts (of feanor, the container and Tilt). The db-reset
+#   resource (manual) empties it. Needs Docker.
+# - host: a Postgres you run, at DATABASE_URL (the default when that is
+#   set). feanor verifies TLS unless the URL says otherwise, so a local one
+#   without TLS needs ?sslmode=disable.
 
 registry_port = os.getenv('FEANOR_DEV_REGISTRY_PORT', '5001')  # 5000 is AirPlay on macOS
 registry = 'localhost:' + registry_port
@@ -41,6 +52,21 @@ if packages not in ['dev', 'release']:
 provider = os.getenv('FEANOR_DEV_PROVIDER', 'client')
 if provider not in ['client', 'local']:
     fail('FEANOR_DEV_PROVIDER is %r; use client or local' % provider)
+db = os.getenv('FEANOR_DEV_DB', 'host' if os.getenv('DATABASE_URL', '') else 'memory')
+if db not in ['memory', 'container', 'host']:
+    fail('FEANOR_DEV_DB is %r; use memory, container or host' % db)
+db_port = os.getenv('FEANOR_DEV_DB_PORT', '5433')  # 5432 is a host Postgres's
+db_container = 'feanor-dev-postgres'
+if db == 'container':
+    database_url = 'postgres://feanor:feanor@127.0.0.1:%s/feanor?sslmode=disable' % db_port
+elif db == 'host':
+    database_url = os.getenv('DATABASE_URL', '')
+    if not database_url:
+        fail('FEANOR_DEV_DB=host needs DATABASE_URL, e.g. postgres://user:pass@localhost:5432/feanor?sslmode=disable')
+    if 'sslmode=' not in database_url and 'service=' not in database_url:
+        print('DATABASE_URL has no sslmode: feanor will require verified TLS; add ?sslmode=disable for a local Postgres without it')
+else:
+    database_url = ''
 release = os.getenv('FEANOR_DEV_RELEASE', '')  # empty: the latest release
 verify = os.getenv('FEANOR_DEV_VERIFY', '') == '1'
 if verify and packages != 'release':
@@ -108,6 +134,37 @@ else:
     )
     package_deps = ['packages-release']
 
+# --- database ---------------------------------------------------------------
+
+db_deps = []
+if db == 'container':
+    local_resource(
+        'postgres',
+        # A container left behind by a crash would hold the name.
+        serve_cmd='docker rm -f %s >/dev/null 2>&1; exec docker run --rm --name %s -p 127.0.0.1:%s:5432 -e POSTGRES_USER=feanor -e POSTGRES_PASSWORD=feanor -e POSTGRES_DB=feanor -v feanor-dev-pgdata:/var/lib/postgresql/data postgres:17-alpine' % (
+            db_container, db_container, db_port),
+        # Over TCP: while the image initialises a new volume, its server
+        # listens only on a socket, then restarts.
+        readiness_probe=probe(period_secs=2, exec=exec_action(['docker', 'exec', db_container, 'pg_isready', '-h', '127.0.0.1', '-U', 'feanor', '-d', 'feanor'])),
+        links=[link('postgres://feanor:feanor@127.0.0.1:%s/feanor' % db_port, 'psql')],
+        labels=['database'],
+    )
+    # Drops the database (disconnecting feanor) and makes it again, then
+    # restarts feanor, which migrates the empty one on start.
+    local_resource(
+        'db-reset',
+        cmd=' && '.join([
+            'docker exec %s psql -v ON_ERROR_STOP=1 -U feanor -d postgres -c "DROP DATABASE IF EXISTS feanor WITH (FORCE)" -c "CREATE DATABASE feanor"' % db_container,
+            # This session's Tilt, which listens on TILT_PORT when set.
+            'tilt trigger feanor --port ' + os.getenv('TILT_PORT', '10350'),
+        ]),
+        trigger_mode=TRIGGER_MODE_MANUAL,
+        auto_init=False,
+        resource_deps=['postgres'],
+        labels=['database'],
+    )
+    db_deps = ['postgres']
+
 # --- feanor -----------------------------------------------------------------
 
 local_resource(
@@ -124,7 +181,7 @@ local_resource(
     ] if provider == 'client' else ['--out .dev/out'])),
     serve_env=dict({
         # Empty keeps the catalog in memory.
-        'DATABASE_URL': os.getenv('DATABASE_URL', ''),
+        'DATABASE_URL': database_url,
     }, **({} if packages == 'dev' else {
         # No credentials: the release packages are public, and a cluster
         # pulls them without any, so a stale GHCR login here can't refuse
@@ -134,7 +191,7 @@ local_resource(
     deps=['bin/feanor'],
     # After the packages: the registry starts empty, and a package that
     # isn't there yet is only retried after a back-off.
-    resource_deps=['build', 'registry'] + package_deps,
+    resource_deps=['build', 'registry'] + package_deps + db_deps,
     readiness_probe=probe(period_secs=2, http_get=http_get_action(port=int(addr.split(':')[-1]), path='/healthz')),
     links=[link('http://%s/mcp' % addr, 'MCP endpoint')],
     labels=['feanor'],
