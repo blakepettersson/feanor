@@ -34,7 +34,7 @@ python-service/
     .github/workflows/ci.yml       copied as is
 ```
 
-A templated path is rendered like file contents. Two things to watch: the name must suit the language (`billing-api` isn't a valid Python package, so `snakecase` makes it `billing_api`), and the path must be a valid file name on every system your authors use, so call functions directly (`{{ snakecase .name }}`) rather than piping (`{{ .name | snakecase }}`): `|` and `"` aren't allowed in Windows file names.
+A templated path is rendered like file contents. Two things to watch: the name must suit the language (`billing-api` isn't a valid Python package, so `snakecase` makes it `billing_api`), and the path must be a valid file name on every system your authors use, so call functions directly (`{{ snakecase .name }}`) rather than piping (`{{ .name | snakecase }}`): `|` and `"` aren't allowed in Windows file names. Give a string input used in a path a `pattern` or `enum`; `feanor templates validate` warns about one without. Rendering refuses a path that leaves the project or reaches `.git`, but anything else a caller sends becomes part of the file name, and a `/` makes directories.
 
 ## The manifest: `feanor.yaml`
 
@@ -355,7 +355,7 @@ feanor templates push templates/python-service ghcr.io/acme/feanor-templates/pyt
 Plain oras produces the same package: `oras push --artifact-type application/vnd.feanor.template.v1 REF python-service/`, run from the directory that contains `python-service/`. (Its manifest records when it was pushed, so its digest differs from `feanor templates push`'s, and a version first published with oras needs `--force` to push again with Feanor. Nor does it record its version, so `push` can't tell that tag is a release when another version is pushed to it by name.) Either way:
 
 - **The repository's last path segment must be the template's `name`.** A package that declares another name is refused, so one repository can't stand in for another template.
-- **Serve it** from a packages file with `feanor serve --packages FILE`, plus exactly one of `--trust-policy FILE` (verify signatures, below) or `--allow-unsigned` (don't). (`--template-ref REF`, once per package, serves packages named on the command line instead, for a quick try.) A tag is re-resolved every `--template-resolve-interval` (5 minutes); a reference pinned with `@sha256:…` never is. A preview made before a tag moved can still be created while Feanor has the old build cached.
+- **Serve it** from a packages file with `feanor serve --packages FILE`, plus exactly one of `--trust-policy FILE` (verify signatures, below) or `--allow-unsigned` (don't). (`--template-ref REF`, once per package, serves packages named on the command line instead, for a quick try.) A tag is re-resolved every `--template-resolve-interval` (5 minutes); a reference pinned with `@sha256:…` never is. Only the build each reference points at now is served. Once a tag or the file moves off a build, previews made from it can still be created for twice the resolve interval (10 minutes by default), since another replica may not have re-resolved yet; with a client provider, for `--delivery-ttl` (1 hour by default) if that's longer, since a download link re-renders when it's used. After that the agent is told to preview again, so moving off a bad release retires it within that window. Removing a package from the file retires its builds at once.
 
   ```yaml
   # packages.yaml
@@ -387,6 +387,7 @@ signers:
 - **What counts:** a Sigstore bundle attached to the package's manifest digest (cosign v3's default, through the OCI referrers API) whose `cosign sign` statement covers that digest and whose certificate matches a signer. Each signer sets `issuer` or `issuerRegExp`, and `subject` or `subjectRegExp`; regexps aren't anchored unless you write `^…$`. Unknown keys are errors.
 - **Not accepted:** cosign v2's `.sig` tags, key-based signatures, and attestations other than `cosign sign` (an SBOM attestation from the same signer doesn't approve a package).
 - **When it's checked:** before the package's files are downloaded, once per manifest digest. A refused package is left out of `list_templates`, and asking for it says why.
+- **Tags:** a signature covers a manifest, not the tag that names it, so anyone who can push to the registry could move a tag to another signed build, such as an older release. With a trust policy, a reference that follows a tag must use the package's exact version (`:1.4.0`, as `push` tags it, not `:1.4` or `:stable`), and the tag must name a build of that version. A tag moved to another version is refused, and the build it named before keeps serving. To follow any other tag, pin the reference by digest (`:stable@sha256:…`), as `push --packages` and release `packages.yaml` files do.
 
 `feanor serve --allow python-service,go-service` limits which templates are offered, from either source.
 

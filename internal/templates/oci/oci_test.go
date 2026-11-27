@@ -242,10 +242,16 @@ func TestTagMovesAfterResolveInterval(t *testing.T) {
 	if err != nil || cur.Manifest.Version != "1.0.1" {
 		t.Fatalf("after the interval: got %v, %v; want 1.0.1", cur, err)
 	}
-	// The old build is still served by digest (create after a preview), but
-	// not by name or version.
+	// The old build is still found by digest (create after a preview made
+	// before the move, maybe on a replica not yet re-resolved) for twice the
+	// interval by default, then retired.
+	clk.advance(2*time.Minute - time.Second)
 	if got, err := src.Get(ctx, "svc@"+old.Digest); err != nil || got != old {
-		t.Errorf("by old digest: %v, %v", got, err)
+		t.Errorf("by old digest, within two intervals: %v, %v", got, err)
+	}
+	clk.advance(time.Second)
+	if got, err := src.Get(ctx, "svc@"+old.Digest); !errors.Is(err, templates.ErrTemplateNotFound) {
+		t.Errorf("by old digest, two intervals later: got %v, %v; want not found", got, err)
 	}
 	if _, err := src.Get(ctx, "svc@1.0.0"); !errors.Is(err, templates.ErrTemplateNotFound) {
 		t.Errorf("by old version: want not found, got %v", err)
@@ -1170,5 +1176,30 @@ func TestPushRefPushesUnderTheTag(t *testing.T) {
 	}
 	if desc, err := store.Resolve(t.Context(), "1.0.0"); err != nil || desc.Digest.String() != pushed.Digest {
 		t.Errorf("tag 1.0.0 = %v, %v; pushed %s", desc.Digest, err, pushed.Digest)
+	}
+}
+
+// RetireAfter sets how long a moved-off build stays creatable by digest,
+// as a server issuing longer-lived download links needs.
+func TestRetireAfterOption(t *testing.T) {
+	reg, clk := &registryFake{}, newClock()
+	reg.push(t, repo, templateFS("1.0.0", "old\n"), "1.0")
+	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, ResolveInterval: time.Minute, RetireAfter: time.Hour})
+	old, err := src.Get(t.Context(), "svc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.push(t, repo, templateFS("1.0.1", "new\n"), "1.0")
+	clk.advance(time.Minute)
+	if cur, err := src.Get(t.Context(), "svc"); err != nil || cur.Manifest.Version != "1.0.1" {
+		t.Fatalf("after the move: %v, %v", cur, err)
+	}
+	clk.advance(time.Hour - time.Second)
+	if got, err := src.Get(t.Context(), "svc@"+old.Digest); err != nil || got != old {
+		t.Errorf("within RetireAfter: %v, %v", got, err)
+	}
+	clk.advance(time.Second)
+	if _, err := src.Get(t.Context(), "svc@"+old.Digest); !errors.Is(err, templates.ErrTemplateNotFound) {
+		t.Errorf("after RetireAfter: %v", err)
 	}
 }

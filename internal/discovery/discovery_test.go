@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/blakepettersson/feanor/internal/catalog"
 )
@@ -518,5 +519,63 @@ func TestResetTime(t *testing.T) {
 	}
 	if got := resetTime(""); got != "" {
 		t.Errorf("resetTime(\"\") = %q", got)
+	}
+}
+
+// A server whose next page's cursor repeats (or is empty) would be listed
+// until the scan's time ran out; listing stops at the repeat instead.
+func TestGitHubListStopsOnRepeatedCursor(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cursors []string // the endCursor of each page in turn
+		pages   int      // pages requested before stopping
+	}{
+		{"the same cursor again", []string{"a", "a"}, 2},
+		{"an earlier cursor", []string{"a", "b", "a"}, 3},
+		{"an empty cursor", []string{""}, 1},
+	} {
+		f := &fakeGitHub{respond: func(n int, w http.ResponseWriter) bool {
+			cursor := tc.cursors[min(n, len(tc.cursors))-1]
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"rateLimit": map[string]any{"cost": 1},
+				"organization": map[string]any{"repositories": map[string]any{
+					// Ends after 10 pages, so a listing that doesn't stop fails
+					// rather than hangs.
+					"pageInfo": map[string]any{"hasNextPage": n < 10, "endCursor": cursor},
+					"nodes":    []any{repoNode("R_"+fmt.Sprint(n), "r"+fmt.Sprint(n), nil)},
+				}},
+			}})
+			return true
+		}}
+		srv := httptest.NewServer(f)
+		gh := GitHub{ConnectorName: "github", API: srv.URL, Token: "tok", Orgs: []string{"acme"}, Sleep: noSleep}
+		_, err := gh.List(context.Background(), "acme", func([]catalog.Observation) error { return nil })
+		srv.Close()
+		if err == nil || !strings.Contains(err.Error(), "repeats or is empty") {
+			t.Errorf("%s: err = %v", tc.name, err)
+		}
+		if f.requests != tc.pages {
+			t.Errorf("%s: %d pages requested, want %d", tc.name, f.requests, tc.pages)
+		}
+	}
+}
+
+// What a server says in its errors is reported in part: a few messages,
+// each cut short, however many or long it sends.
+func TestDecideBoundsErrors(t *testing.T) {
+	long := strings.Repeat("é", 4096)
+	var errs []gqlError
+	for range maxGQLErrors + 3 {
+		errs = append(errs, gqlError{Message: long})
+	}
+	_, retry, err := decide(http.StatusOK, http.Header{}, errs, nil, 1, nil)
+	if retry || err == nil {
+		t.Fatalf("retry = %v, err = %v", retry, err)
+	}
+	if !strings.HasSuffix(err.Error(), "; and 3 more") || !utf8.ValidString(err.Error()) {
+		t.Errorf("err ends %q", err.Error()[max(len(err.Error())-40, 0):])
+	}
+	if n, limit := len(err.Error()), maxGQLErrors*600+100; n > limit {
+		t.Errorf("err is %d bytes, over %d", n, limit)
 	}
 }

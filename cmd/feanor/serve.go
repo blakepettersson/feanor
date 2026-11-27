@@ -166,7 +166,7 @@ func (o *serveOptions) validate() error {
 	if err != nil {
 		return err
 	}
-	hasLocal := slices.ContainsFunc(specs, func(p providerSpec) bool { return p.kind == "local" })
+	hasLocal := hasKind(specs, "local")
 	if len(o.localRoots) > 0 && !hasLocal {
 		return errors.New("--local-root needs a local provider (--provider local)")
 	}
@@ -204,7 +204,7 @@ func (o *serveOptions) validate() error {
 		return fmt.Errorf("--addr %s listens beyond loopback, and a local provider would write callers' projects to this machine's disk: "+
 			"listen on 127.0.0.1, use only github providers, or pass --allow-local-on-network if only you can reach this server", o.addr)
 	}
-	if err := o.validateClient(slices.ContainsFunc(specs, func(p providerSpec) bool { return p.kind == "client" })); err != nil {
+	if err := o.validateClient(hasKind(specs, "client")); err != nil {
 		return err
 	}
 	// pflag's CSV parsing keeps spaces and empty entries ("a, b", "a,"), and a
@@ -259,6 +259,18 @@ func (o *serveOptions) validateClient(hasClient bool) error {
 	return nil
 }
 
+// retireAfter is how long a build template references moved off stays
+// creatable by digest. A client provider's download link re-renders its
+// preview when used, so with one a build stays creatable at least as long as
+// a link lives; without one, --delivery-ttl (which has a default) must not
+// keep a bad release creatable any longer.
+func (o *serveOptions) retireAfter(hasClient bool) time.Duration {
+	if !hasClient {
+		return 2 * o.resolveInterval
+	}
+	return max(2*o.resolveInterval, o.deliveryTTL)
+}
+
 func (o *serveOptions) run(ctx context.Context) error {
 	// stdout belongs to the MCP protocol under stdio, so log to stderr.
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -295,7 +307,10 @@ func (o *serveOptions) run(ctx context.Context) error {
 
 	var src templates.Source = templates.DirSource{Root: o.templatesDir}
 	if len(o.templateRefs) > 0 || o.packagesFile != "" {
-		opts := oci.Options{Refs: o.templateRefs, AllowUnsigned: o.allowUnsigned, ResolveInterval: o.resolveInterval}
+		opts := oci.Options{
+			Refs: o.templateRefs, AllowUnsigned: o.allowUnsigned, ResolveInterval: o.resolveInterval,
+			RetireAfter: o.retireAfter(hasKind(specs, "client")),
+		}
 		// Read before anything starts, so a missing or broken file fails
 		// startup; once running, a bad edit keeps the last good set.
 		var listed []string

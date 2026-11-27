@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/opencontainers/go-digest"
+	"golang.org/x/mod/semver"
 
 	"github.com/blakepettersson/feanor/internal/templates"
 )
@@ -90,9 +92,8 @@ func nextWake(refs []reference, current map[string]*entry) time.Time {
 
 // published is what List and Get see after a publish.
 type published struct {
-	view   []*templates.Template // the builds served, sorted, each once
-	errs   []error               // why a reference has no build
-	served map[string]bool       // template names refs name
+	view []*templates.Template // the builds served, sorted, each once
+	errs []error               // why a reference has no build
 	// previous is the build each template name served, for the next publish.
 	previous map[string]*templates.Template
 }
@@ -106,10 +107,7 @@ type published struct {
 // moving the ref again can't bring it back. References to the same files are
 // listed once.
 func view(refs []reference, current map[string]*entry, previous map[string]*templates.Template) published {
-	p := published{
-		served:   map[string]bool{},
-		previous: maps.Clone(previous),
-	}
+	p := published{previous: maps.Clone(previous)}
 	if p.previous == nil { // maps.Clone keeps nil, and view writes to it
 		p.previous = map[string]*templates.Template{}
 	}
@@ -118,7 +116,6 @@ func view(refs []reference, current map[string]*entry, previous map[string]*temp
 			p.errs = append(p.errs, r.parseErr)
 			continue
 		}
-		p.served[r.name] = true
 		var tpl *templates.Template
 		var err error
 		if e := current[r.key()]; e != nil {
@@ -171,4 +168,62 @@ func evictions(builds map[digest.Digest]*build, current map[string]*entry, limit
 		}
 	}
 	return drop
+}
+
+// followedTag checks a tag that a server with a trust policy follows: it
+// must be the version of the package it names. A signature covers a
+// manifest, not the tag pointing at it, so whoever can push to the
+// registry could otherwise move a tag to any other signed build, such as
+// an older release with a known bug. A version tag can only name that
+// version's build, since push never moves one to another. A version tag is
+// spelt as push spells it (spellsVersion), so the two agree on which tags
+// are a version's. To follow another tag, pin the reference by digest
+// instead.
+func followedTag(tag, version string) error {
+	// Build metadata's "+" is spelt "_" in a tag (see spellsVersion).
+	v := "v" + strings.TrimPrefix(strings.Replace(tag, "_", "+", 1), "v")
+	if !semver.IsValid(v) || semver.Canonical(v)+semver.Build(v) != v {
+		return fmt.Errorf("tag %q isn't a version (such as 1.2.0); with a trust policy, follow the package's version tag or pin the reference by digest (@sha256:...), since a signature doesn't cover which tag names it", tag)
+	}
+	if !spellsVersion(tag, version) {
+		return fmt.Errorf("tag %q names a package of version %q; with a trust policy, a version tag must name that version's build", tag, version)
+	}
+	return nil
+}
+
+// retire returns retired updated for the view going from before to after
+// at now: a build that left it is added, one back in it removed, and one
+// that left grace or more ago dropped. Only builds of a template name still
+// configured (names) are kept, so removing a package revokes its builds at
+// once. A build already retired keeps the time it first left; one that
+// comes back is served again, and its grace starts over when it next
+// leaves.
+func retire(before, after []*templates.Template, retired map[*templates.Template]time.Time, names map[string]bool, now time.Time, grace time.Duration) map[*templates.Template]time.Time {
+	out := map[*templates.Template]time.Time{}
+	for t, at := range retired {
+		if now.Sub(at) < grace && names[t.Manifest.Name] {
+			out[t] = at
+		}
+	}
+	for _, t := range before {
+		if _, ok := out[t]; !ok && names[t.Manifest.Name] {
+			out[t] = now
+		}
+	}
+	for _, t := range after {
+		delete(out, t)
+	}
+	return out
+}
+
+// recent are the retired builds still within grace at now, sorted.
+func recent(retired map[*templates.Template]time.Time, now time.Time, grace time.Duration) []*templates.Template {
+	var out []*templates.Template
+	for t, at := range retired {
+		if now.Sub(at) < grace {
+			out = append(out, t)
+		}
+	}
+	templates.Sort(out)
+	return out
 }

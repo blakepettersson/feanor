@@ -327,8 +327,9 @@ func (s *Service) rerender(ctx context.Context, previewID string) (previewed, er
 		return previewed{}, fmt.Errorf("the previewed provider is no longer configured; preview again: %w", err)
 	}
 	// Fetch by digest, not version: the digest pins exactly the files that
-	// were previewed, so a source still holding them can serve them even if
-	// the version now points elsewhere.
+	// were previewed, so a source still serving them can do so even if the
+	// version now points elsewhere (an OCI source does for a while after a
+	// tag moves off them).
 	t, err := s.template(ctx, tok.Template+"@"+tok.Digest)
 	if errors.Is(err, templates.ErrTemplateNotFound) {
 		// Keep the source's error: it says why, e.g. a template that failed to load.

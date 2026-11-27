@@ -226,18 +226,26 @@ func (g GitHub) readBatch(ctx context.Context, org string, batch []catalog.Obser
 	// that failed reads as null, which would otherwise mean the file is
 	// absent and drop its claims.
 	failed := map[string]bool{}
+	others := 0
 	for _, e := range fieldErrs {
 		alias, _ := e.Path[0].(string)
 		switch id, ok := ids[alias]; {
 		case failed[alias]: // its first error is reported already
 		case ok:
-			*errs = append(*errs, fmt.Errorf("repository %s: %s", id, e.Message))
+			*errs = append(*errs, fmt.Errorf("repository %s: %s", id, e.message()))
 			failed[alias] = true
 		default:
 			// Not a repository's field (rateLimit): say so, rather than
-			// read its null as nothing.
-			*errs = append(*errs, fmt.Errorf("github graphql: %v: %s", e.Path, e.Message))
+			// read its null as nothing. Each repository is reported once
+			// above, so only these could grow with the server's response.
+			if others < maxGQLErrors {
+				*errs = append(*errs, fmt.Errorf("github graphql: %s: %s", e.path(), e.message()))
+			}
+			others++
 		}
+	}
+	if n := others - maxGQLErrors; n > 0 {
+		*errs = append(*errs, fmt.Errorf("github graphql: and %d more errors", n))
 	}
 	maps.DeleteFunc(ids, func(alias, _ string) bool { return failed[alias] })
 	var rl rateLimit

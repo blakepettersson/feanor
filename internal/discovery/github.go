@@ -81,6 +81,7 @@ func (g GitHub) List(ctx context.Context, org string, page func([]catalog.Observ
 	}
 	points := 0
 	after := ""
+	seen := map[string]bool{}
 	for {
 		vars := map[string]any{"org": org, "after": nil}
 		if after != "" {
@@ -107,7 +108,13 @@ func (g GitHub) List(ctx context.Context, org string, page func([]catalog.Observ
 		if !repos.PageInfo.HasNextPage {
 			return points, nil
 		}
+		// A cursor already followed would list the same pages again until
+		// the scan's time runs out; an empty one would start over.
 		after = repos.PageInfo.EndCursor
+		if after == "" || seen[after] {
+			return points, fmt.Errorf("org %q: github graphql: the next page's cursor %q repeats or is empty; stopped listing", org, safehttp.ErrorBody([]byte(after)))
+		}
+		seen[after] = true
 	}
 }
 
@@ -143,6 +150,17 @@ type gqlError struct {
 	// one aliased field leaves the others' data good.
 	Path []any `json:"path"`
 }
+
+// maxGQLErrors bounds how many of a response's errors are reported: what
+// the server sends ends up in logs and scan errors, so neither its number
+// of errors nor their size (see message) is the server's to choose.
+const maxGQLErrors = 5
+
+// message is e's message, quoted in part as safehttp.ErrorBody does.
+func (e gqlError) message() string { return string(safehttp.ErrorBody([]byte(e.Message))) }
+
+// path is e's path, bounded the same way.
+func (e gqlError) path() string { return string(safehttp.ErrorBody(fmt.Appendf(nil, "%v", e.Path))) }
 
 // maxAttempts bounds the requests for one page: the first and its retries.
 const maxAttempts = 4
@@ -298,9 +316,12 @@ func decide(status int, header http.Header, gqlErrs []gqlError, netErr error, at
 	case status != http.StatusOK:
 		return 0, false, fmt.Errorf("github graphql: HTTP %d: %s", status, safehttp.ErrorBody(body))
 	case len(gqlErrs) > 0:
-		msgs := make([]string, 0, len(gqlErrs))
-		for _, e := range gqlErrs {
-			msgs = append(msgs, e.Message)
+		msgs := make([]string, 0, min(len(gqlErrs), maxGQLErrors)+1)
+		for _, e := range gqlErrs[:min(len(gqlErrs), maxGQLErrors)] {
+			msgs = append(msgs, e.message())
+		}
+		if n := len(gqlErrs) - maxGQLErrors; n > 0 {
+			msgs = append(msgs, fmt.Sprintf("and %d more", n))
 		}
 		return 0, false, fmt.Errorf("github graphql: %s", strings.Join(msgs, "; "))
 	}

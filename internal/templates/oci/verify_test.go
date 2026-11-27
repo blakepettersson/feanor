@@ -398,11 +398,11 @@ func TestRealBundle(t *testing.T) {
 
 func TestVerifiesEachDigestOnce(t *testing.T) {
 	fs, reg, clk := newFakeSigstore(t), &registryFake{}, newClock()
-	desc := reg.push(t, repo, templateFS("1.0.0", "x\n"), "1")
+	desc := reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0.0")
 	target, _ := reg.open(repo)
 	fs.sign(target, desc, signature{subject: ciSubject, issuer: ghIssuer})
 	src := mustNewVerified(t, Options{
-		Refs: []string{repo + ":1", repo + "@" + desc.Digest.String()},
+		Refs: []string{repo + ":1.0.0", repo + "@" + desc.Digest.String()},
 		Open: reg.open, Now: clk.now, ResolveInterval: time.Second,
 		Verifier: fs.verifier(Signer{Issuer: ghIssuer, Subject: ciSubject}),
 	})
@@ -419,7 +419,7 @@ func TestVerifiesEachDigestOnce(t *testing.T) {
 
 func TestRefusesOversizedBundle(t *testing.T) {
 	fs, reg := newFakeSigstore(t), &registryFake{}
-	desc := reg.push(t, repo, templateFS("1.0.0", "x\n"), "1")
+	desc := reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0.0")
 	target, _ := reg.open(repo)
 	big := bytes.Repeat([]byte("x"), maxBundleBytes+1)
 	layer := content.NewDescriptorFromBytes(bundleArtifactType, big)
@@ -431,7 +431,7 @@ func TestRefusesOversizedBundle(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	src := mustNewVerified(t, Options{Refs: []string{repo + ":1"}, Open: reg.open, Verifier: fs.verifier(Signer{Issuer: ghIssuer, Subject: ciSubject})})
+	src := mustNewVerified(t, Options{Refs: []string{repo + ":1.0.0"}, Open: reg.open, Verifier: fs.verifier(Signer{Issuer: ghIssuer, Subject: ciSubject})})
 	if _, err := src.Get(t.Context(), "svc"); err == nil || !strings.Contains(err.Error(), "the limit is") {
 		t.Errorf("want a size-limit error, got %v", err)
 	}
@@ -448,7 +448,7 @@ func TestVerifyReturnsCertificateSubject(t *testing.T) {
 		{IssuerRegExp: `^https://token\.actions\.`, SubjectRegExp: `^https://github\.com/acme/`},
 	} {
 		fs, reg := newFakeSigstore(t), &registryFake{}
-		desc := reg.push(t, repo, templateFS("1.0.0", "x\n"), "1")
+		desc := reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0.0")
 		target, _ := reg.open(repo)
 		fs.sign(target, desc, signature{subject: ciSubject, issuer: ghIssuer})
 		got, err := fs.verifier(signer).verify(t.Context(), target, desc)
@@ -559,6 +559,66 @@ func TestTUFTransportCheckRetryStopsWhenContextDone(t *testing.T) {
 		}
 		if got := tufTransport(time.Second).CheckRetry(req, nil, timeout); got != c.want {
 			t.Errorf("%s: CheckRetry = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// With a trust policy, a followed tag can't be moved to another signed
+// build: a version tag moved to an older release is refused (the last good
+// build keeps serving), and a tag that isn't a version is refused unless the
+// reference is pinned. Without one, tags are followed as they are.
+func TestTrustPolicyLocksTagsToVersions(t *testing.T) {
+	fs, reg, clk := newFakeSigstore(t), &registryFake{}, newClock()
+	target, _ := reg.open(repo)
+	old := reg.push(t, repo, templateFS("1.0.0", "old\n"), "1.0.0")
+	fs.sign(target, old, signature{subject: ciSubject, issuer: ghIssuer})
+	cur := reg.push(t, repo, templateFS("1.1.0", "new\n"), "1.1.0")
+	fs.sign(target, cur, signature{subject: ciSubject, issuer: ghIssuer})
+	if err := target.Tag(t.Context(), cur, "stable"); err != nil {
+		t.Fatal(err)
+	}
+	verifier := fs.verifier(Signer{Issuer: ghIssuer, Subject: ciSubject})
+
+	src := mustNewVerified(t, Options{Refs: []string{repo + ":1.1.0"}, Open: reg.open, Now: clk.now, ResolveInterval: time.Minute, Verifier: verifier})
+	first, err := src.Get(t.Context(), "svc")
+	if err != nil || first.Manifest.Version != "1.1.0" {
+		t.Fatalf("before the move: %v, %v", first, err)
+	}
+	// Someone who can push, but not sign, rolls the tag back.
+	if err := target.Tag(t.Context(), old, "1.1.0"); err != nil {
+		t.Fatal(err)
+	}
+	clk.advance(time.Hour)
+	if got, err := src.Get(t.Context(), "svc"); err != nil || got != first {
+		t.Errorf("after the tag moved to 1.0.0: %v, %v; want 1.1.0's build kept", got, err)
+	}
+	if _, err := src.Get(t.Context(), "svc@1.0.0"); !errors.Is(err, templates.ErrTemplateNotFound) {
+		t.Errorf("the older build was served: %v", err)
+	}
+
+	for _, c := range []struct {
+		name, ref string
+		verified  bool
+		wantErr   string
+	}{
+		{"a tag that isn't a version", repo + ":stable", true, `tag "stable" isn't a version`},
+		{"the same tag, pinned", repo + ":stable@" + cur.Digest.String(), true, ""},
+		{"the same tag, unsigned allowed", repo + ":stable", false, ""},
+	} {
+		o := Options{Refs: []string{c.ref}, Open: reg.open}
+		var s testSource
+		if c.verified {
+			o.Verifier = verifier
+			s = mustNewVerified(t, o)
+		} else {
+			s = mustNew(t, o)
+		}
+		got, err := s.Get(t.Context(), "svc")
+		switch {
+		case c.wantErr == "" && (err != nil || got.Manifest.Version != "1.1.0"):
+			t.Errorf("%s: %v, %v; want 1.1.0", c.name, got, err)
+		case c.wantErr != "" && (err == nil || !strings.Contains(err.Error(), c.wantErr)):
+			t.Errorf("%s: %v; want an error containing %q", c.name, err, c.wantErr)
 		}
 	}
 }

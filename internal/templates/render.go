@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"text/template"
+	"text/template/parse"
 	"unicode"
 
 	"golang.org/x/text/cases"
@@ -155,7 +156,7 @@ func renderResolved(t *Template, resolved map[string]any, funcs template.FuncMap
 			return nil
 		}
 		// Writing into .git would plant hooks or config in the new repo.
-		if slices.ContainsFunc(strings.Split(clean, "/"), isGitDir) {
+		if slices.ContainsFunc(strings.Split(clean, "/"), IsGitDir) {
 			r.fail(fmt.Errorf("%s: path %q is inside .git", rel, clean))
 			return nil
 		}
@@ -396,19 +397,141 @@ func Check(t *Template, funcs template.FuncMap) error {
 	return errors.Join(errs...)
 }
 
-// isGitDir reports whether a path element names .git on some filesystem:
-// macOS and Windows ignore case, and Windows drops trailing dots and spaces,
-// so .GIT and ".git." are .git there and a file under them lands in the
-// repository's own .git.
-func isGitDir(elem string) bool { return FoldPath(elem) == ".git" }
+// Warnings are what Check lets through but an author should hear about:
+// string inputs used in a file path with neither a pattern nor an enum.
+// Render refuses a path that escapes the project or reaches .git, but any
+// other value lands in a file name as sent, so a slash makes directories
+// and odd characters make names some systems can't check out. A path that
+// doesn't parse is Check's to report, so it gives no warning here.
+func Warnings(t *Template, funcs template.FuncMap) []string {
+	open := map[string]bool{}
+	for _, in := range t.Manifest.Inputs {
+		if in.Type == TypeString && in.Pattern == "" && len(in.Enum) == 0 {
+			open[in.Name] = true
+		}
+	}
+	// A walk error is Check's to report; the paths before it still count.
+	var paths []string
+	_ = fs.WalkDir(t.FS, FilesDir, func(p string, _ fs.DirEntry, err error) error {
+		if rel := strings.TrimPrefix(p, FilesDir+"/"); err == nil && p != FilesDir && strings.Contains(rel, "{{") {
+			paths = append(paths, rel)
+		}
+		return err
+	})
+	first := map[string]string{} // input -> the first path using it
+	for _, rel := range paths {
+		tpl := template.New(rel)
+		if funcs != nil {
+			tpl = tpl.Funcs(funcs)
+		}
+		if _, err := tpl.Parse(strings.TrimSuffix(rel, TemplateSuffix)); err != nil {
+			continue
+		}
+		used := map[string]bool{}
+		inputsIn(tpl.Root, true, used)
+		for name := range used {
+			if _, seen := first[name]; open[name] && !seen {
+				first[name] = rel
+			}
+		}
+	}
+	out := make([]string, 0, len(first))
+	for _, name := range slices.Sorted(maps.Keys(first)) {
+		out = append(out, fmt.Sprintf("input %q is used in the path %s but has no pattern or enum, so a caller's value becomes a file name as sent (a slash makes directories); add a pattern", name, first[name]))
+	}
+	return out
+}
+
+// rebindsToInputs is whether a with's pipe leaves dot as the inputs in its
+// body: {{ with $ }}, or {{ with . }} where dot already was. A declaration
+// ({{ with $x := . }}) still sets dot to the pipe's value, so it counts too.
+func rebindsToInputs(pipe *parse.PipeNode, root bool) bool {
+	if pipe == nil || len(pipe.Cmds) != 1 || len(pipe.Cmds[0].Args) != 1 {
+		return false
+	}
+	switch a := pipe.Cmds[0].Args[0].(type) {
+	case *parse.DotNode:
+		return root
+	case *parse.VariableNode:
+		return len(a.Ident) == 1 && a.Ident[0] == "$"
+	}
+	return false
+}
+
+// inputsIn adds to used the names of the top-level fields node reads
+// (.name, $.name), which are the inputs. root is whether dot is still the
+// inputs there: range and with rebind it in their bodies (unless a with's
+// pipe is the inputs again), so a .name there is a field of something else,
+// while $.name still names an input.
+func inputsIn(node parse.Node, root bool, used map[string]bool) {
+	switch n := node.(type) {
+	case *parse.ListNode:
+		if n != nil {
+			for _, c := range n.Nodes {
+				inputsIn(c, root, used)
+			}
+		}
+	case *parse.ActionNode:
+		inputsIn(n.Pipe, root, used)
+	case *parse.PipeNode:
+		if n != nil {
+			for _, c := range n.Cmds {
+				inputsIn(c, root, used)
+			}
+		}
+	case *parse.CommandNode:
+		for _, a := range n.Args {
+			inputsIn(a, root, used)
+		}
+	case *parse.FieldNode:
+		if root {
+			used[n.Ident[0]] = true
+		}
+	case *parse.VariableNode:
+		if len(n.Ident) > 1 && n.Ident[0] == "$" {
+			used[n.Ident[1]] = true
+		}
+	case *parse.ChainNode:
+		inputsIn(n.Node, root, used)
+	case *parse.IfNode:
+		inputsIn(n.Pipe, root, used)
+		inputsIn(n.List, root, used)
+		inputsIn(n.ElseList, root, used)
+	case *parse.RangeNode:
+		inputsIn(n.Pipe, root, used)
+		inputsIn(n.List, false, used)
+		inputsIn(n.ElseList, root, used)
+	case *parse.WithNode:
+		inputsIn(n.Pipe, root, used)
+		inputsIn(n.List, rebindsToInputs(n.Pipe, root), used)
+		inputsIn(n.ElseList, root, used)
+	case *parse.TemplateNode:
+		inputsIn(n.Pipe, root, used)
+	}
+}
+
+// IsGitDir reports whether a path element names .git on some filesystem,
+// so a file under it would land in the repository's own .git: macOS and
+// Windows ignore case, and Windows drops trailing dots and spaces (.GIT,
+// ".git."); NTFS reads "name:stream" as a stream of name, so
+// ".git::$INDEX_ALLOCATION" is .git's own directory; and its 8.3 short
+// name is GIT~1. These are the spellings Git itself refuses (its
+// core.protectNTFS). Render and bundle both use it, so they agree.
+func IsGitDir(elem string) bool {
+	f := FoldPath(elem)
+	if name, _, ok := strings.Cut(f, ":"); ok {
+		f = strings.TrimRight(name, ". ")
+	}
+	return f == ".git" || f == "git~1"
+}
 
 // FoldPath maps p to the name a case-insensitive filesystem sees: format
 // characters dropped (HFS+ ignores some, such as U+200C), then Unicode case
 // folding between NFC passes (APFS and HFS+ ignore normalization), then
 // trailing dots and spaces trimmed from each element (Windows drops them).
 // Format characters go first because one can sit between a letter and its
-// combining mark, and only once it is gone does NFC see the pair. Render's
-// .git check and bundle's collision check both use it, so they agree.
+// combining mark, and only once it is gone does NFC see the pair. IsGitDir
+// and bundle's collision check both use it, so they agree.
 func FoldPath(p string) string {
 	p = strings.Map(func(r rune) rune {
 		if unicode.Is(unicode.Cf, r) {

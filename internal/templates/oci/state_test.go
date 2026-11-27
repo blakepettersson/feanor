@@ -146,9 +146,6 @@ func TestView(t *testing.T) {
 	if len(p.errs) != 1 || p.errs[0].Error() != "bad ref" {
 		t.Errorf("errs = %v", p.errs)
 	}
-	if !p.served["go-service"] || !p.served["python-service"] || len(p.served) != 2 {
-		t.Errorf("served = %v", p.served)
-	}
 	if previous["go-service"] != v1 || len(previous) != 1 {
 		t.Errorf("view changed its input: %v", previous)
 	}
@@ -206,5 +203,67 @@ func TestEvictions(t *testing.T) {
 	// Builds in use are never dropped, even over the limit.
 	if got := evictions(map[digest.Digest]*build{"sha256:cur": builds["sha256:cur"]}, current, 0); got != nil {
 		t.Errorf("only an in-use build: %v", got)
+	}
+}
+
+func TestFollowedTag(t *testing.T) {
+	for _, c := range []struct {
+		tag, version string
+		ok           bool
+	}{
+		{"1.2.0", "1.2.0", true},
+		{"v1.2.0", "1.2.0", true},
+		{"1.2.0", "v1.2.0", true},
+		{"1.2.0-rc.1", "1.2.0-rc.1", true},
+		{"1.2.0_build.7", "1.2.0+build.7", true}, // a tag can't hold "+", so push spells it "_"
+		{"1.2.0", "1.2.0+build.7", false},        // push doesn't treat it as that version's tag, so may move it
+		{"1.2.0_build.8", "1.2.0+build.7", false},
+		{"1.2.0_build_7", "1.2.0+build.7", false},
+		{"1.1.0", "1.2.0", false},
+		{"1.2.0", "1.2.0-rc.1", false},
+		{"1.2", "1.2.0", false}, // shorthand: it could follow any 1.2.x
+		{"1", "1.0.0", false},
+		{"latest", "1.2.0", false},
+		{"dev", "1.2.0", false},
+	} {
+		if err := followedTag(c.tag, c.version); (err == nil) != c.ok {
+			t.Errorf("followedTag(%q, %q) = %v, want ok %v", c.tag, c.version, err, c.ok)
+		}
+	}
+}
+
+func TestRetire(t *testing.T) {
+	v1, v2 := tpl("svc", "1.0.0", "sha256:one"), tpl("svc", "2.0.0", "sha256:two")
+	other := tpl("other", "1.0.0", "sha256:other")
+	names := map[string]bool{"svc": true, "other": true}
+	t0, grace := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC), time.Minute
+
+	// v1 leaves the view: retired from now; what stays isn't.
+	r := retire([]*templates.Template{v1, other}, []*templates.Template{v2, other}, nil, names, t0, grace)
+	if len(r) != 1 || !r[v1].Equal(t0) {
+		t.Fatalf("after v1 left: %v", r)
+	}
+	if got := recent(r, t0.Add(grace-time.Second), grace); !slices.Equal(got, []*templates.Template{v1}) {
+		t.Errorf("within grace: %v", got)
+	}
+	if got := recent(r, t0.Add(grace), grace); len(got) != 0 {
+		t.Errorf("after grace: %v", got)
+	}
+
+	// Back in the view, it isn't retired; leaving again later restarts it.
+	if back := retire([]*templates.Template{v2}, []*templates.Template{v1}, r, names, t0.Add(time.Second), grace); len(back) != 1 || !back[v2].Equal(t0.Add(time.Second)) {
+		t.Errorf("v1 back, v2 left: %v", back)
+	}
+	// A build already retired keeps the time it first left.
+	if again := retire([]*templates.Template{v1}, nil, r, names, t0.Add(30*time.Second), grace); !again[v1].Equal(t0) {
+		t.Errorf("left again while retired: %v", again)
+	}
+	// Past grace, an entry is dropped.
+	if late := retire(nil, nil, r, names, t0.Add(grace), grace); len(late) != 0 {
+		t.Errorf("past grace: %v", late)
+	}
+	// A template no longer configured keeps nothing: removal revokes at once.
+	if gone := retire([]*templates.Template{v1, other}, nil, r, map[string]bool{"other": true}, t0, grace); len(gone) != 1 || gone[other].IsZero() {
+		t.Errorf("svc removed: %v", gone)
 	}
 }

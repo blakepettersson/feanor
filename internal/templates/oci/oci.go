@@ -4,11 +4,16 @@
 // to a manifest digest, and that same digest is then fetched, so the content
 // can't change between resolving and reading. Tags are re-resolved after
 // ResolveInterval; a reference pinned with @sha256: never is. Builds are
-// cached by manifest digest, which also lets create_project fetch a build a
-// tag has since moved away from.
+// cached by manifest digest, so a tag that moves back costs no download.
+// Only the builds references currently point at are served, except that a
+// build they moved off stays creatable by digest for RetireAfter (see
+// retire): replicas re-resolve tags on their own timers, so another may
+// still preview it for a while, and a download link re-renders its preview
+// when used.
 //
 // With a Verifier, a package is used only once a Sigstore bundle attached
-// to its manifest digest verifies against the trust policy; otherwise
+// to its manifest digest verifies against the trust policy, and a tag it
+// follows must be the package's version (see followedTag); otherwise
 // unsigned packages must be allowed explicitly.
 //
 // Registry calls happen only in Run, in the background: List and Get read
@@ -59,8 +64,8 @@ const (
 	// registryTimeout bounds one reference's resolve and fetch.
 	registryTimeout = 30 * time.Second
 	// maxCachedBuilds bounds the cache. Builds no reference points at any
-	// more are evicted first, least recently used; they only serve previews
-	// made before a tag moved.
+	// more are evicted first, least recently used; they aren't served, and
+	// only save a download if a reference moves back.
 	maxCachedBuilds = 64
 	// maxReadyWait bounds how long a read waits for the first refresh: long
 	// enough for a first pass over a few packages, short enough for a tool call.
@@ -85,6 +90,12 @@ type Options struct {
 	// ResolveInterval is how often tags are re-resolved; 0 means
 	// DefaultResolveInterval.
 	ResolveInterval time.Duration
+	// RetireAfter is how long a build references moved off stays
+	// creatable by digest; 0 means twice ResolveInterval, the longest
+	// another replica may still preview it while its own re-resolve comes
+	// due. A server issuing download links that re-render later sets at
+	// least their lifetime.
+	RetireAfter time.Duration
 	// Open opens repositories; nil means Remote.
 	Open Opener
 	// Now is the clock; nil means time.Now.
@@ -122,7 +133,9 @@ type Source struct {
 	open     Opener
 	verifier *Verifier // nil: unsigned packages are allowed
 	interval time.Duration
-	now      func() time.Time
+	// retireAfter is Options.RetireAfter, defaulted.
+	retireAfter time.Duration
+	now         func() time.Time
 
 	// refreshMu serializes refreshes, and so registry calls, and guards current.
 	refreshMu sync.Mutex
@@ -142,11 +155,9 @@ type Source struct {
 	view      []*templates.Template    // the last refresh's builds, sorted
 	viewErrs  []error                  // the last refresh's refs with no build
 	published bool                     // view has been set at least once
-	// served holds the template names of the references last refreshed;
-	// cached builds are served by digest only under these names. Not keyed
-	// by repository: a cached build keeps the repository it was first loaded
-	// from, so a package copied to another repository still matches.
-	served map[string]bool
+	// retired are builds the view served and no longer does, by when they
+	// left it; Get still finds them by digest for retireAfter (see retire).
+	retired map[*templates.Template]time.Time
 	// installed is the configured template names as of the last refresh,
 	// for revoke.
 	installed map[string]bool
@@ -166,20 +177,21 @@ func New(o Options) (*Source, error) {
 	if (o.Verifier == nil) == !o.AllowUnsigned {
 		return nil, errors.New("choose one: a trust policy to verify template packages, or allow unsigned packages")
 	}
-	if o.ResolveInterval < 0 {
-		return nil, fmt.Errorf("resolve interval %s must not be negative", o.ResolveInterval)
+	if o.ResolveInterval < 0 || o.RetireAfter < 0 {
+		return nil, fmt.Errorf("resolve interval %s and retire-after %s must not be negative", o.ResolveInterval, o.RetireAfter)
 	}
 	s := &Source{
-		open:      o.Open,
-		verifier:  o.Verifier,
-		interval:  cmp.Or(o.ResolveInterval, DefaultResolveInterval),
-		now:       o.Now,
-		current:   map[string]*entry{},
-		previous:  map[string]*templates.Template{},
-		builds:    map[digest.Digest]*build{},
-		ready:     make(chan struct{}),
-		kick:      make(chan struct{}, 1),
-		readyWait: maxReadyWait,
+		open:        o.Open,
+		verifier:    o.Verifier,
+		interval:    cmp.Or(o.ResolveInterval, DefaultResolveInterval),
+		retireAfter: cmp.Or(o.RetireAfter, 2*cmp.Or(o.ResolveInterval, DefaultResolveInterval)),
+		now:         o.Now,
+		current:     map[string]*entry{},
+		previous:    map[string]*templates.Template{},
+		builds:      map[digest.Digest]*build{},
+		ready:       make(chan struct{}),
+		kick:        make(chan struct{}, 1),
+		readyWait:   maxReadyWait,
 	}
 	if s.open == nil {
 		var err error
@@ -309,47 +321,24 @@ func (s *Source) List(ctx context.Context) ([]*templates.Template, error) {
 	return current, nil
 }
 
-// Get resolves ref as templates.Source documents. A digest ref also matches
-// cached builds a tag has moved away from, so a preview made before the move
-// can still be created.
+// Get resolves ref as templates.Source documents, among the builds
+// references currently point at. A digest ref also finds a build they moved
+// off within retireAfter (see retire), so a preview made on a replica that
+// hadn't re-resolved yet, or a download link, still works; after that, a
+// moved-off build (a bad release) can't be created, and the preview is made
+// again.
 func (s *Source) Get(ctx context.Context, ref string) (*templates.Template, error) {
 	if err := s.waitReady(ctx); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
 	current, errs := slices.Clone(s.view), slices.Clone(s.viewErrs)
-	s.mu.Unlock()
 	if _, v, _ := strings.Cut(ref, "@"); strings.HasPrefix(v, templates.DigestPrefix) {
-		return s.findBuild(ref, errs)
+		current = append(current, recent(s.retired, s.now(), s.retireAfter)...)
+		templates.Sort(current)
 	}
+	s.mu.Unlock()
 	return templates.Find(current, ref, errs)
-}
-
-// findBuild resolves a digest ref among the cached builds and marks the match
-// used, so eviction spares builds that outstanding previews still name. Only
-// builds of a template name still configured count, from any repository;
-// revoke drops the rest, so removing a package revokes its builds for good.
-func (s *Source) findBuild(ref string, errs []error) (*templates.Template, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	all := make([]*templates.Template, 0, len(s.builds))
-	for _, b := range s.builds {
-		if s.served[b.tpl.Manifest.Name] {
-			all = append(all, b.tpl)
-		}
-	}
-	templates.Sort(all)
-	t, err := templates.Find(all, ref, errs)
-	if err != nil {
-		return nil, err
-	}
-	now := s.now()
-	for _, b := range s.builds {
-		if b.tpl == t {
-			b.used = now
-		}
-	}
-	return t, nil
 }
 
 // refresh resolves the references that are due and publishes each one's
@@ -441,7 +430,8 @@ func (s *Source) publish(refs []reference) {
 	p := view(refs, s.current, s.previous)
 	s.previous = p.previous
 	s.mu.Lock()
-	s.view, s.viewErrs, s.served = p.view, p.errs, p.served
+	s.retired = retire(s.view, p.view, s.retired, s.installed, s.now(), s.retireAfter)
+	s.view, s.viewErrs = p.view, p.errs
 	s.published = true
 	s.mu.Unlock()
 }
@@ -483,14 +473,24 @@ func (s *Source) fetch(ctx context.Context, r reference, now time.Time) (*templa
 	}
 	// Checked on cache hits too, since the same manifest can be copied into
 	// another repository. Otherwise a package in one repository could stand
-	// in for another template, past the allow-list.
+	// in for another template, past the allow-list. Checked before caching,
+	// so a cached build's Origin is always a repository named for it.
 	if b.tpl.Manifest.Name != r.name {
 		return nil, fmt.Errorf("%s: the package declares template %q, but its repository is named %q; they must match", r.raw, b.tpl.Manifest.Name, r.name)
 	}
+	// Cached before the tag check below: it is verified, and Get serves
+	// only what a reference passing it points at.
 	s.mu.Lock()
 	b.used = now
 	s.builds[desc.Digest] = b
 	s.mu.Unlock()
+	// Checked on cache hits too: a moved tag can land on a build already
+	// cached.
+	if s.verifier != nil && !r.pinned {
+		if err := followedTag(r.ref, b.tpl.Manifest.Version); err != nil {
+			return nil, fmt.Errorf("%s (%s): %w", r.raw, desc.Digest, err)
+		}
+	}
 	return b.tpl, nil
 }
 

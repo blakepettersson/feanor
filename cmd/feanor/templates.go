@@ -132,6 +132,9 @@ Exits non-zero if any template fails, so it can run in CI.`,
 					continue
 				}
 				_, _ = fmt.Fprintf(out, "ok   %s  %s  %s\n", dir, t.Ref(), t.Digest)
+				for _, w := range templates.Warnings(t, templates.Funcs()) {
+					_, _ = fmt.Fprintf(out, "     warning: %s\n", w)
+				}
 			}
 			if failed > 0 {
 				return fmt.Errorf("%d of %d templates failed validation", failed, len(dirs))
