@@ -25,6 +25,19 @@ func semverOf(v string) string {
 	return "v" + v
 }
 
+// ValidVersion reports whether v is a semver version, with or without the
+// "v" prefix, as a manifest's version must be.
+func ValidVersion(v string) bool { return semver.IsValid(semverOf(v)) }
+
+// CanonicalVersion is v as semver spells it in full ("1.0" and "v1.0.0+build"
+// are both "v1.0.0"), so two spellings of one version compare equal as
+// strings; "" when v isn't semver.
+func CanonicalVersion(v string) string { return semver.Canonical(semverOf(v)) }
+
+// CompareVersions compares two versions as semver: -1, 0 or +1. A version
+// that isn't semver compares less than any that is.
+func CompareVersions(a, b string) int { return semver.Compare(semverOf(a), semverOf(b)) }
+
 // Template is a loaded, validated template.
 type Template struct {
 	Manifest *Manifest
@@ -242,7 +255,7 @@ func Sort(ts []*Template) {
 		if pa, pb := semver.Prerelease(va) != "", semver.Prerelease(vb) != ""; pa != pb {
 			return pb
 		}
-		return semver.Compare(va, vb) > 0
+		return CompareVersions(a.Version, b.Version) > 0
 	})
 }
 

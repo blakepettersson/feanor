@@ -31,7 +31,6 @@ import (
 	"unicode"
 
 	"go.yaml.in/yaml/v3"
-	"golang.org/x/mod/semver"
 )
 
 // MaxStringInput bounds a string input. Inputs are names, slugs and one-line
@@ -242,7 +241,7 @@ func (m *Manifest) validate() error {
 	}
 	if m.Version == "" {
 		errs = append(errs, errors.New("version is required"))
-	} else if !semver.IsValid(semverOf(m.Version)) {
+	} else if !ValidVersion(m.Version) {
 		errs = append(errs, fmt.Errorf("version %q must be semver (e.g. 1.2.0)", m.Version))
 	}
 	if strings.TrimSpace(m.Repo.Name) == "" {

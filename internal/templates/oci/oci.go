@@ -234,6 +234,23 @@ func (s *Source) SetRefs(refs []string) error {
 	return errors.Join(errs...)
 }
 
+// RefTemplate is the template a package reference names, its repository's
+// last path segment, or why the reference can't be served.
+func RefTemplate(raw string) (string, error) {
+	r := parseRef(raw)
+	return r.name, r.parseErr
+}
+
+// RefPin is the digest a package reference is pinned by, or "" when it names
+// a tag or doesn't parse.
+func RefPin(raw string) string {
+	r := parseRef(raw)
+	if r.parseErr != nil || !r.pinned {
+		return ""
+	}
+	return r.ref
+}
+
 func parseRef(raw string) reference {
 	out := reference{raw: raw}
 	r, err := registry.ParseReference(raw)
