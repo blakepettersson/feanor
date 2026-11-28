@@ -1074,3 +1074,21 @@ func TestWarnings(t *testing.T) {
 		}
 	}
 }
+
+func TestCanonicalVersion(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"1.0.0", "v1.0.0"},
+		{"v1.0.0", "v1.0.0"},
+		{"1.0", "v1.0.0"},
+		{"v2", "v2.0.0"},
+		{"1.0.0+build.7", "v1.0.0"},
+		{"1.2.3-rc.1", "v1.2.3-rc.1"},
+		{"latest", ""},
+		{"", ""},
+	}
+	for _, tt := range tests {
+		if got := CanonicalVersion(tt.in); got != tt.want {
+			t.Errorf("CanonicalVersion(%q) = %q; want %q", tt.in, got, tt.want)
+		}
+	}
+}

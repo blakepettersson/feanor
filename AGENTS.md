@@ -17,10 +17,11 @@ The developer starting a project. Success = from "I need a new service" to a wor
 cmd/feanor/                 cobra CLI: `serve` (flags, wiring, stdio or Streamable HTTP), `templates validate|render|schema|push|init` (`render --compare`), `version`
 internal/templates/        manifest parsing (YAML), input validation, deterministic rendering, Check, template sources
 internal/templates/oci/    OCI template packages: Source (background refresh, resolve, verify, pull, unpack with limits, cache by digest), Push, the packages file (parse, edit, follow)
+internal/templates/packagelist/ the package list as append-only revisions in a database: the pure core (validation, what each kind of write makes of the list, diffs), the Store interface and MemoryStore; storetest/ is the suite every Store passes (Postgres in e2e)
 internal/templatise/       templates made from, and checked against, an existing project: source selection (git tracked files or a walk), init's rewrite plan, secret detection (gitleaks' rules, embedded as gitleaks.json), round trip, leak check
 internal/scaffold/         the use case: ListTemplates, Preview, Create
 internal/catalog/          Project, Store interface, MemoryStore, audit events; claims (what each source says, with observed time and confidence) and the resolver that turns them into projects
-internal/catalog/postgres/ Postgres Store (pgx); goose migrations in migrations/, embedded and applied on start
+internal/catalog/postgres/ Postgres Store (pgx), and the package list's (PackageList); goose migrations in migrations/, embedded and applied on start
 internal/discovery/        repositories that already exist: connectors (GitHub GraphQL, stdlib only) list a host's repositories as observations, and the scanner records them on a schedule under the store's scan lease
 internal/delivery/         the client provider: single-use download links (Store, MemoryStore; Postgres in catalog/postgres), the download handler, and the one-liner callers run
 internal/bundle/           reproducible tar.gz of a rendered project, validated for unpacking on a caller's machine (client provider)
@@ -35,7 +36,7 @@ e2e/                       separate Go module: Docker-backed tests (testcontaine
 tools/                     separate Go module for dev tools run with `go tool -modfile=tools/go.mod` (goreleaser), so their dependencies stay out of feanor's go.mod
 ```
 
-Dependency direction: `mcpserver` → `scaffold` → `templates`, `catalog`, `gitprovider`, `principal`; `templatise` → `templates`, `bundle`; `delivery` → `gitprovider`, `bundle` (wired in by `cmd/feanor`, so `scaffold` never imports it), and `catalog/postgres` → `delivery` for its Store; `discovery` → `catalog` (wired in by `cmd/feanor`). Core packages must not import the MCP SDK.
+Dependency direction: `mcpserver` → `scaffold` → `templates`, `catalog`, `gitprovider`, `principal`; `templatise` → `templates`, `bundle`; `delivery` → `gitprovider`, `bundle` (wired in by `cmd/feanor`, so `scaffold` never imports it), and `catalog/postgres` → `delivery` and `templates/packagelist` for its stores; `discovery` → `catalog` (wired in by `cmd/feanor`). Core packages must not import the MCP SDK.
 
 ## Commands
 
