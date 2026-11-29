@@ -2,8 +2,10 @@ package templatise
 
 import (
 	"slices"
-	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/blakepettersson/feanor/internal/templates"
 )
@@ -12,52 +14,42 @@ import (
 func TestFormsRender(t *testing.T) {
 	for _, v := range []string{"billing-api", "payments", "user_id"} {
 		for _, f := range Forms {
-			if got := renderString(t, f.Action("name"), map[string]any{"name": v}); got != f.Apply(v) {
-				t.Errorf("%s of %q: action renders %q, Apply says %q", f, v, got, f.Apply(v))
-			}
+			got := renderString(t, f.Action("name"), map[string]any{"name": v})
+			assert.Equal(t, f.Apply(v), got, "%s of %q: what the action renders", f, v)
 		}
 	}
 	want := map[Form]string{FormPlain: "billing-api", FormSnake: "billing_api", FormCamel: "BillingApi", FormLowerCamel: "billingApi", FormUpperSnake: "BILLING_API", FormGo: "BillingAPI"}
 	for f, w := range want {
-		if got := f.Apply("billing-api"); got != w {
-			t.Errorf("%s: %q, want %q", f, got, w)
-		}
+		assert.Equal(t, w, f.Apply("billing-api"), "%s", f)
 	}
 }
 
 func TestParseFormAndSpelling(t *testing.T) {
-	if f, err := ParseForm("go-initialisms"); err != nil || f != FormGo {
-		t.Errorf("ParseForm = %v, %v", f, err)
-	}
-	if _, err := ParseForm("kebab"); err == nil || !strings.Contains(err.Error(), "lower-camel") {
-		t.Errorf("unknown form: %v", err)
-	}
+	f, err := ParseForm("go-initialisms")
+	require.NoError(t, err)
+	assert.Equal(t, FormGo, f)
+	_, err = ParseForm("kebab")
+	require.ErrorContains(t, err, "lower-camel", "unknown form")
 	got, err := ParseSpelling("Billing=API=name:camel")
-	if want := (Replacement{Value: "Billing=API", Input: "name", Type: templates.TypeString, Form: FormCamel}); err != nil || got != want {
-		t.Errorf("ParseSpelling = %+v, %v", got, err)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, Replacement{Value: "Billing=API", Input: "name", Type: templates.TypeString, Form: FormCamel}, got)
 	for _, bad := range []string{"BillingAPI=name", "=name:camel", "BillingAPI=:camel", "BillingAPI=name:kebab"} {
-		if _, err := ParseSpelling(bad); err == nil {
-			t.Errorf("ParseSpelling(%q) accepted", bad)
-		}
+		_, err := ParseSpelling(bad)
+		assert.Error(t, err, "ParseSpelling(%q) accepted", bad)
 	}
 }
 
 func TestAutoForms(t *testing.T) {
 	// Several words: every form but go-initialisms.
-	if got := autoForms("billing-api"); !slices.Equal(got, []Form{FormPlain, FormSnake, FormCamel, FormLowerCamel, FormUpperSnake}) {
-		t.Errorf("billing-api: %v", got)
-	}
+	assert.Equal(t, []Form{FormPlain, FormSnake, FormCamel, FormLowerCamel, FormUpperSnake}, autoForms("billing-api"), "billing-api")
 	// Already snake_case is still two words.
-	if got := autoForms("my_svc"); !slices.Contains(got, FormCamel) || !slices.Contains(got, FormUpperSnake) {
-		t.Errorf("my_svc: %v", got)
-	}
+	got := autoForms("my_svc")
+	assert.Contains(t, got, FormCamel, "my_svc")
+	assert.Contains(t, got, FormUpperSnake, "my_svc")
 	// One word: Payments and PAYMENTS wait for --spelling, and so does
 	// payments when the value is Payments.
 	for _, v := range []string{"payments", "Payments"} {
-		if got := autoForms(v); !slices.Equal(got, []Form{FormPlain}) {
-			t.Errorf("%s: %v", v, got)
-		}
+		assert.Equal(t, []Form{FormPlain}, autoForms(v), v)
 	}
 }
 
@@ -82,22 +74,12 @@ func TestCheckReplacementsSpellings(t *testing.T) {
 		{Value: "BillingAPI", Input: "name", Form: FormGo},
 		{Value: "PAYMENTS", Input: "owner", Form: FormUpperSnake},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, want := spellingsOf(rs, "name"), []string{"BILLING_API:upper-snake", "BillingAPI:go-initialisms", "BillingApi:camel", "billing-api:plain", "billingApi:lower-camel", "billing_api:snake"}; !slices.Equal(got, want) {
-		t.Errorf("name: %v, want %v", got, want)
-	}
-	if got, want := spellingsOf(rs, "owner"), []string{"PAYMENTS:upper-snake", "payments:plain"}; !slices.Equal(got, want) {
-		t.Errorf("owner: %v, want %v", got, want)
-	}
-	if got := spellingsOf(rs, "port"); !slices.Equal(got, []string{"8081:plain"}) {
-		t.Errorf("port: %v", got)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, []string{"BILLING_API:upper-snake", "BillingAPI:go-initialisms", "BillingApi:camel", "billing-api:plain", "billingApi:lower-camel", "billing_api:snake"}, spellingsOf(rs, "name"), "name")
+	assert.Equal(t, []string{"PAYMENTS:upper-snake", "payments:plain"}, spellingsOf(rs, "owner"), "owner")
+	assert.Equal(t, []string{"8081:plain"}, spellingsOf(rs, "port"), "port")
 	for i := 1; i < len(rs.reps); i++ {
-		if len(rs.reps[i].Value) > len(rs.reps[i-1].Value) {
-			t.Errorf("not longest first: %v", rs.reps)
-		}
+		assert.LessOrEqual(t, len(rs.reps[i].Value), len(rs.reps[i-1].Value), "not longest first: %v", rs.reps)
 	}
 
 	// An automatic spelling that clashes with one the author gave is left
@@ -107,34 +89,22 @@ func TestCheckReplacementsSpellings(t *testing.T) {
 		{Value: "billing-api", Input: "name", Type: templates.TypeString},
 		{Value: "billing_api", Input: "team", Type: templates.TypeString},
 	}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, want := spellingsOf(rs, "name"), []string{"BILLING_API:upper-snake", "BillingApi:camel", "billing-api:plain", "billingApi:lower-camel"}; !slices.Equal(got, want) {
-		t.Errorf("name: %v, want %v", got, want)
-	}
-	if got := spellingsOf(rs, "team"); !slices.Equal(got, []string{"billing_api:plain"}) {
-		t.Errorf("team: %v", got)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, []string{"BILLING_API:upper-snake", "BillingApi:camel", "billing-api:plain", "billingApi:lower-camel"}, spellingsOf(rs, "name"), "name")
+	assert.Equal(t, []string{"billing_api:plain"}, spellingsOf(rs, "team"), "team")
 	// One warning per pair of inputs, naming every spelling left out.
 	want := []string{
 		`spellings of name left as they are, being spellings of team too: "billing_api"`,
 		`spellings of team left as they are, being spellings of name too: "BillingApi", "billingApi", "BILLING_API"`,
 	}
-	if !slices.Equal(rs.warnings, want) {
-		t.Errorf("warnings = %q, want %q", rs.warnings, want)
-	}
+	assert.Equal(t, want, rs.warnings)
 	// A capitalised one-word value leaves its lower-case spelling alone.
 	rs, err = checkReplacements([]Replacement{
 		{Value: "billing-api", Input: "name", Type: templates.TypeString},
 		{Value: "Payments", Input: "owner", Type: templates.TypeString},
 	}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := spellingsOf(rs, "owner"); !slices.Equal(got, []string{"Payments:plain"}) {
-		t.Errorf("owner: %v", got)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Payments:plain"}, spellingsOf(rs, "owner"), "owner")
 
 	for _, tc := range []struct {
 		reps, spellings []Replacement
@@ -147,9 +117,8 @@ func TestCheckReplacementsSpellings(t *testing.T) {
 		{append(slices.Clone(reps), Replacement{Value: "billing_api", Input: "team", Type: templates.TypeString}), []Replacement{{Value: "billing_api", Input: "name", Form: FormSnake}}, `--spelling billing_api=name:snake: "billing_api" is also a spelling of team (plain)`},
 		{append(slices.Clone(reps), Replacement{Value: "billing", Input: "name"}), nil, "take --spelling"},
 	} {
-		if _, err := checkReplacements(tc.reps, tc.spellings); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%+v: %v, want %q", tc.spellings, err, tc.want)
-		}
+		_, err := checkReplacements(tc.reps, tc.spellings)
+		assert.ErrorContains(t, err, tc.want, "%+v", tc.spellings)
 	}
 }
 
@@ -162,65 +131,51 @@ func TestPlanInitSpellings(t *testing.T) {
 	})
 	opts := InitOptions{Name: "svc", Replacements: []Replacement{{Value: "billing-api", Input: "name", Type: templates.TypeString}}}
 	plan, err := PlanInit(src, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	rep, err := CheckPlan(plan, src, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !rep.RoundTrip.OK() {
-		t.Errorf("round trip: %+v", rep.RoundTrip)
-	}
-	if want := []Leak{{Path: "main.go", Input: "name", Value: "BillingAPI", Form: FormGo, Line: 3}}; !slices.Equal(rep.LeakCheck.Leaks, want) {
-		t.Errorf("leaks = %+v, want %+v", rep.LeakCheck.Leaks, want)
-	}
-	if !slices.ContainsFunc(plan.Hits, func(h Hit) bool { return h.Value == "BILLING_API" && h.Form == FormUpperSnake && h.Count == 2 }) {
-		t.Errorf("hits = %+v", plan.Hits)
-	}
+	require.NoError(t, err)
+	assert.True(t, rep.RoundTrip.OK(), "round trip: %+v", rep.RoundTrip)
+	assert.Equal(t, []Leak{{Path: "main.go", Input: "name", Value: "BillingAPI", Form: FormGo, Line: 3}}, rep.LeakCheck.Leaks)
+	assert.True(t, slices.ContainsFunc(plan.Hits, func(h Hit) bool { return h.Value == "BILLING_API" && h.Form == FormUpperSnake && h.Count == 2 }), "hits = %+v", plan.Hits)
 
 	opts.Spellings = []Replacement{{Value: "BillingAPI", Input: "name", Form: FormGo}, {Value: "BillingNope", Input: "name", Form: FormPlain}}
-	if _, err := PlanInit(src, opts); err == nil {
-		t.Error("a --spelling its form doesn't make was accepted")
-	}
+	_, err = PlanInit(src, opts)
+	require.Error(t, err, "a --spelling its form doesn't make was accepted")
 	opts.Spellings = opts.Spellings[:1]
 	plan, err = PlanInit(src, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rep, err := CheckPlan(plan, src, nil, nil); err != nil || !rep.OK() {
-		t.Errorf("with --spelling: %+v, %v", rep, err)
-	}
+	require.NoError(t, err)
+	rep, err = CheckPlan(plan, src, nil, nil)
+	require.NoError(t, err, "with --spelling")
+	assert.True(t, rep.OK(), "with --spelling: %+v", rep)
 }
 
 func TestSuggest(t *testing.T) {
 	s, err := Suggest([]byte(`{"template":"go-service","version":"0.3.0","inputs":{"app":"web","owner":"payments","name":"ledger","port":8081,"ratio":0.5,"with_docker":true,"description":""}}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s.Template != "go-service@0.3.0" || !slices.Equal(s.Replace, []string{"ledger=name", "web=app", "payments=owner", "8081=port:int"}) || !slices.Equal(s.Input, []string{"with_docker:bool=true"}) || !slices.Equal(s.ByHand, []string{"description", "ratio"}) {
-		t.Errorf("suggestions = %+v", s)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "go-service@0.3.0", s.Template)
+	assert.Equal(t, []string{"ledger=name", "web=app", "payments=owner", "8081=port:int"}, s.Replace)
+	assert.Equal(t, []string{"with_docker:bool=true"}, s.Input)
+	assert.Equal(t, []string{"description", "ratio"}, s.ByHand)
 	// An int sharing a string input's value is added by hand too.
 	s, err = Suggest([]byte(`{"template":"t","version":"1","inputs":{"name":"8081","port":8081}}`))
-	if err != nil || !slices.Equal(s.Replace, []string{"8081=name"}) || len(s.Input) != 0 || !slices.Equal(s.ByHand, []string{"port"}) {
-		t.Errorf("shared int value: %+v, %v", s, err)
-	}
-	if s, err := Suggest(nil); err != nil || s.Template != "" {
-		t.Errorf("no answers: %+v, %v", s, err)
-	}
-	if _, err := Suggest([]byte("{")); err == nil {
-		t.Error("bad JSON was accepted")
-	}
-	if _, err := Suggest([]byte(`{"inputs":{"name":"ledger"}}`)); err == nil {
-		t.Error("answers naming no template were accepted")
-	}
+	require.NoError(t, err, "shared int value")
+	assert.Equal(t, []string{"8081=name"}, s.Replace, "shared int value")
+	assert.Empty(t, s.Input, "shared int value")
+	assert.Equal(t, []string{"port"}, s.ByHand, "shared int value")
+	s, err = Suggest(nil)
+	require.NoError(t, err, "no answers")
+	assert.Empty(t, s.Template, "no answers")
+	_, err = Suggest([]byte("{"))
+	require.Error(t, err, "bad JSON was accepted")
+	_, err = Suggest([]byte(`{"inputs":{"name":"ledger"}}`))
+	require.Error(t, err, "answers naming no template were accepted")
 	// Neither flag takes a value given twice, so the second input sharing
 	// it is added by hand.
 	s, err = Suggest([]byte(`{"template":"t","version":"1.0.0","inputs":{"name":"ledger","app":"ledger","owner":"books"}}`))
-	if err != nil || !slices.Equal(s.Replace, []string{"ledger=name", "books=owner"}) || len(s.Input) != 0 || !slices.Equal(s.ByHand, []string{"app"}) {
-		t.Errorf("shared value: %+v, %v", s, err)
-	}
+	require.NoError(t, err, "shared value")
+	assert.Equal(t, []string{"ledger=name", "books=owner"}, s.Replace, "shared value")
+	assert.Empty(t, s.Input, "shared value")
+	assert.Equal(t, []string{"app"}, s.ByHand, "shared value")
 }
 
 // The made-up sample's camel and go-initialisms spellings differ, so a path
@@ -228,14 +183,10 @@ func TestSuggest(t *testing.T) {
 func TestBackMapperGoInitialisms(t *testing.T) {
 	m := &templates.Manifest{Inputs: []templates.Input{{Name: "name", Type: templates.TypeString}}}
 	s, err := Samples(m, map[string]any{"name": "billing-api"}, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	back := backMapper(s.Values)
 	sample := s.Values[0].Sample
 	for f, want := range map[Form]string{FormCamel: "cmd/BillingApi/x.go", FormGo: "cmd/BillingAPI/x.go"} {
-		if got := back.Replace("cmd/" + f.Apply(sample) + "/x.go"); got != want {
-			t.Errorf("%s: %s, want %s", f, got, want)
-		}
+		assert.Equal(t, want, back.Replace("cmd/"+f.Apply(sample)+"/x.go"), "%s", f)
 	}
 }

@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+
 	"github.com/blakepettersson/feanor/internal/bundle"
 )
 
@@ -28,13 +30,17 @@ func TestRequestRefusal(t *testing.T) {
 		{http.MethodGet, good[1:] + "/", http.StatusNotFound},
 	} {
 		got := requestRefusal(tc.method, tc.handle)
-		if (got == nil) != (tc.code == 0) || (got != nil && got.code != tc.code) {
-			t.Errorf("%s %q: %+v, want %d", tc.method, tc.handle, got, tc.code)
+		if tc.code == 0 {
+			assert.Nil(t, got, "%s %q", tc.method, tc.handle)
+			continue
 		}
+		if !assert.NotNil(t, got, "%s %q", tc.method, tc.handle) {
+			continue
+		}
+		assert.Equal(t, tc.code, got.code, "%s %q", tc.method, tc.handle)
 		// A refused method says which one is allowed; nothing else does.
-		if got != nil && (got.allow == http.MethodGet) != (tc.code == http.StatusMethodNotAllowed) {
-			t.Errorf("%s %q: %d with Allow %q, want %q only on a %d", tc.method, tc.handle, got.code, got.allow, http.MethodGet, http.StatusMethodNotAllowed)
-		}
+		assert.Equal(t, tc.code == http.StatusMethodNotAllowed, got.allow == http.MethodGet,
+			"%s %q: %d with Allow %q, want %q only on a %d", tc.method, tc.handle, got.code, got.allow, http.MethodGet, http.StatusMethodNotAllowed)
 	}
 }
 
@@ -51,8 +57,13 @@ func TestLinkRefusal(t *testing.T) {
 		{"used and expired", Delivery{ExpiresAt: now.Add(-time.Hour), UsedAt: now.Add(-2 * time.Hour)}, "already used"},
 	} {
 		got := linkRefusal(tc.d, now)
-		if (got == nil) != (tc.want == "") || (got != nil && (got.code != http.StatusGone || !strings.Contains(got.msg, tc.want))) {
-			t.Errorf("%s: %+v, want %q", tc.name, got, tc.want)
+		if tc.want == "" {
+			assert.Nil(t, got, tc.name)
+			continue
+		}
+		if assert.NotNil(t, got, tc.name) {
+			assert.Equal(t, http.StatusGone, got.code, tc.name)
+			assert.Contains(t, got.msg, tc.want, tc.name)
 		}
 	}
 }
@@ -73,21 +84,24 @@ func TestPrepareRefusal(t *testing.T) {
 		{errors.New("postgres: connection refused"), http.StatusServiceUnavailable, true, "run the command again"},
 	} {
 		got, logIt := prepareRefusal(tc.err)
-		if got.code != tc.code || logIt != tc.log || !strings.Contains(got.msg, tc.want) || (tc.log && strings.Contains(got.msg, "postgres")) {
-			t.Errorf("%v: %+v, log %v", tc.err, got, logIt)
+		assert.Equal(t, tc.code, got.code, "%v", tc.err)
+		assert.Equal(t, tc.log, logIt, "%v: log", tc.err)
+		assert.Contains(t, got.msg, tc.want, "%v", tc.err)
+		if tc.log {
+			assert.NotContains(t, got.msg, "postgres", "%v", tc.err)
 		}
 	}
 }
 
 func TestArchiveRefusal(t *testing.T) {
 	a := bundle.Archive{Digest: "sha256:right"}
-	if got := archiveRefusal(a, nil, "sha256:right"); got != nil {
-		t.Errorf("matching digest: %+v", got)
+	assert.Nil(t, archiveRefusal(a, nil, "sha256:right"), "matching digest")
+	if got := archiveRefusal(a, nil, "sha256:shown"); assert.NotNil(t, got, "changed digest") {
+		assert.Equal(t, http.StatusConflict, got.code, "changed digest")
+		assert.Contains(t, got.msg, "no longer matches", "changed digest")
 	}
-	if got := archiveRefusal(a, nil, "sha256:shown"); got == nil || got.code != http.StatusConflict || !strings.Contains(got.msg, "no longer matches") {
-		t.Errorf("changed digest: %+v", got)
-	}
-	if got := archiveRefusal(bundle.Archive{}, errors.New("too many files"), "sha256:shown"); got == nil || got.code != http.StatusConflict || !strings.Contains(got.msg, "too many files") {
-		t.Errorf("unpackable: %+v", got)
+	if got := archiveRefusal(bundle.Archive{}, errors.New("too many files"), "sha256:shown"); assert.NotNil(t, got, "unpackable") {
+		assert.Equal(t, http.StatusConflict, got.code, "unpackable")
+		assert.Contains(t, got.msg, "too many files", "unpackable")
 	}
 }

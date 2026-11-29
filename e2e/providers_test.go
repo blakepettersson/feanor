@@ -1,10 +1,11 @@
 package e2e
 
 import (
-	"os"
 	"path/filepath"
-	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestChooseWhereToCreate runs the binary with a local provider that may
@@ -23,29 +24,27 @@ func TestChooseWhereToCreate(t *testing.T) {
 			Where   string `json:"where"`
 		} `json:"providers"`
 	}](t, cs, "list_providers", nil).Providers
-	if len(ps) != 1 || ps[0].Name != "laptop" || ps[0].Kind != "local" || !ps[0].Default || !strings.Contains(ps[0].Where, code) {
-		t.Fatalf("list_providers = %+v", ps)
-	}
+	require.Len(t, ps, 1, "list_providers = %+v", ps)
+	require.Equal(t, "laptop", ps[0].Name, "list_providers")
+	require.Equal(t, "local", ps[0].Kind, "list_providers")
+	require.True(t, ps[0].Default, "list_providers = %+v", ps)
+	require.Contains(t, ps[0].Where, code, "list_providers")
 
 	dir := filepath.Join(code, "payments")
 	inputs := map[string]any{"name": "ledger", "owner": "payments"}
 	pv := call[previewOut](t, cs, "preview_project", map[string]any{"template": "go-service", "inputs": inputs, "provider": "laptop", "directory": dir})
-	if pv.Provider != "laptop" || pv.Destination != filepath.Join(dir, "ledger") || len(pv.Warnings) != 1 {
-		t.Errorf("preview: provider %q, destination %q, warnings %v", pv.Provider, pv.Destination, pv.Warnings)
-	}
+	assert.Equal(t, "laptop", pv.Provider, "preview's provider")
+	assert.Equal(t, filepath.Join(dir, "ledger"), pv.Destination, "preview's destination")
+	assert.Len(t, pv.Warnings, 1, "preview's warnings")
 	call[struct {
 		Project projectOut `json:"project"`
 	}](t, cs, "create_project", map[string]any{"preview_id": pv.PreviewID})
-	if _, err := os.Stat(filepath.Join(dir, "ledger", "README.md")); err != nil {
-		t.Errorf("project not in the chosen directory: %v", err)
-	}
+	assert.FileExists(t, filepath.Join(dir, "ledger", "README.md"), "project not in the chosen directory")
 
 	// Outside the allowed roots, or an unknown provider: refused at preview.
 	inputs = map[string]any{"name": "other", "owner": "payments"}
-	if msg := toolError(t, cs, "preview_project", map[string]any{"template": "go-service", "inputs": inputs, "directory": t.TempDir()}); !strings.Contains(msg, "outside the directories") {
-		t.Errorf("directory outside the roots: %q", msg)
-	}
-	if msg := toolError(t, cs, "preview_project", map[string]any{"template": "go-service", "inputs": inputs, "provider": "github"}); !strings.Contains(msg, "laptop") {
-		t.Errorf("unknown provider: %q", msg)
-	}
+	msg := toolError(t, cs, "preview_project", map[string]any{"template": "go-service", "inputs": inputs, "directory": t.TempDir()})
+	assert.Contains(t, msg, "outside the directories", "directory outside the roots")
+	msg = toolError(t, cs, "preview_project", map[string]any{"template": "go-service", "inputs": inputs, "provider": "github"})
+	assert.Contains(t, msg, "laptop", "unknown provider")
 }

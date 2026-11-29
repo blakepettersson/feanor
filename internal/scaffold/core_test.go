@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/blakepettersson/feanor/internal/catalog"
 	"github.com/blakepettersson/feanor/internal/gitprovider"
 	"github.com/blakepettersson/feanor/internal/templates"
@@ -33,36 +36,30 @@ func rendered(inputs map[string]any) *templates.Rendered {
 }
 
 func TestNameTaken(t *testing.T) {
-	if err := nameTaken("ledger", nil); err != nil {
-		t.Errorf("a free name: %v", err)
-	}
+	require.NoError(t, nameTaken("ledger", nil), "a free name")
 	err := nameTaken("ledger", []catalog.Project{{Name: "ledger", RepoURL: "https://github.com/acme/ledger"}})
-	if !errors.Is(err, ErrNameTaken) || !strings.Contains(err.Error(), "https://github.com/acme/ledger") {
-		t.Errorf("a project: %v", err)
-	}
+	require.ErrorIs(t, err, ErrNameTaken, "a project")
+	require.ErrorContains(t, err, "https://github.com/acme/ledger", "a project")
 	expires := coreNow.Add(time.Hour)
 	err = nameTaken("ledger", []catalog.Project{{Name: "ledger", State: catalog.StateClient, DraftExpiresAt: &expires}})
-	if !errors.Is(err, ErrNameTaken) || !strings.Contains(err.Error(), "2026-11-22T01:00:00Z unless claimed with link_repo") {
-		t.Errorf("a draft: %v", err)
-	}
+	require.ErrorIs(t, err, ErrNameTaken, "a draft")
+	assert.ErrorContains(t, err, "2026-11-22T01:00:00Z unless claimed with link_repo", "a draft")
 }
 
 func TestNewPreview(t *testing.T) {
 	p := newPreview("pv2_x", rendered(map[string]any{"name": "ledger"}), "work", gitprovider.Destination{Location: "acme/ledger", ArchiveDigest: "sha256:arch"})
-	if p.PreviewID != "pv2_x" || p.Provider != "work" || p.Destination != "acme/ledger" || p.ArchiveDigest != "sha256:arch" {
-		t.Errorf("preview = %+v", p)
-	}
+	assert.Equal(t, "pv2_x", p.PreviewID)
+	assert.Equal(t, "work", p.Provider)
+	assert.Equal(t, "acme/ledger", p.Destination)
+	assert.Equal(t, "sha256:arch", p.ArchiveDigest)
 	// Never nil in output, so agents see [] rather than null.
-	if p.Warnings == nil || len(p.Warnings) != 0 || len(p.Files) != 3 || p.Files[2] != (FileInfo{Path: "main.go", Bytes: 12}) {
-		t.Errorf("warnings %v, files %+v", p.Warnings, p.Files)
-	}
-	if w := newPreview("pv2_y", rendered(nil), "work", gitprovider.Destination{Warnings: []string{"no teams"}}).Warnings; !slices.Equal(w, []string{"no teams"}) {
-		t.Errorf("provider warnings = %v", w)
-	}
+	assert.NotNil(t, p.Warnings)
+	assert.Empty(t, p.Warnings)
+	require.Len(t, p.Files, 3)
+	assert.Equal(t, FileInfo{Path: "main.go", Bytes: 12}, p.Files[2])
+	assert.Equal(t, []string{"no teams"}, newPreview("pv2_y", rendered(nil), "work", gitprovider.Destination{Warnings: []string{"no teams"}}).Warnings, "provider warnings")
 	// Key files are inline only when small.
-	if got := slices.Sorted(maps.Keys(p.KeyFiles)); !slices.Equal(got, []string{"README.md"}) {
-		t.Errorf("key files = %v", got)
-	}
+	assert.Equal(t, []string{"README.md"}, slices.Sorted(maps.Keys(p.KeyFiles)), "key files")
 }
 
 func TestNewProjectAndDraft(t *testing.T) {
@@ -73,23 +70,20 @@ func TestNewProjectAndDraft(t *testing.T) {
 		TemplateName: "svc", TemplateVersion: "1.0.0", TemplateDigest: "sha256:abc", Inputs: r.Inputs,
 		Source: catalog.SourceFeanor, CreatedBy: "dev", CreatedAt: coreNow,
 	}
-	if !sameProject(p, want) {
-		t.Errorf("project = %+v, want %+v", p, want)
-	}
+	assert.True(t, sameProject(p, want), "project = %+v, want %+v", p, want)
 	// Without an owner input, the caller owns it.
-	if p := newProject("prj_2", rendered(map[string]any{"name": "ledger"}), "", "dev", coreNow); p.Owner != "dev" {
-		t.Errorf("owner = %q", p.Owner)
-	}
+	assert.Equal(t, "dev", newProject("prj_2", rendered(map[string]any{"name": "ledger"}), "", "dev", coreNow).Owner)
 
 	d := newDraft("prj_3", r, "dev", coreNow, time.Hour)
-	if d.State != catalog.StateClient || d.RepoURL != "" || d.DraftExpiresAt == nil || !d.DraftExpiresAt.Equal(coreNow.Add(time.Hour)) {
-		t.Errorf("draft = %+v", d)
-	}
+	assert.Equal(t, catalog.StateClient, d.State)
+	assert.Empty(t, d.RepoURL)
+	require.NotNil(t, d.DraftExpiresAt)
+	assert.WithinDuration(t, coreNow.Add(time.Hour), *d.DraftExpiresAt, 0)
 	// An unset TTL falls back to the default rather than expiring at once.
 	for _, ttl := range []time.Duration{0, -time.Hour} {
-		if d := newDraft("prj_4", r, "dev", coreNow, ttl); !d.DraftExpiresAt.Equal(coreNow.Add(DefaultDraftTTL)) {
-			t.Errorf("ttl %v: expires %v", ttl, d.DraftExpiresAt)
-		}
+		d := newDraft("prj_4", r, "dev", coreNow, ttl)
+		require.NotNil(t, d.DraftExpiresAt, "ttl %v", ttl)
+		assert.WithinDuration(t, coreNow.Add(DefaultDraftTTL), *d.DraftExpiresAt, 0, "ttl %v", ttl)
 	}
 }
 
@@ -104,19 +98,20 @@ func TestCreateFailed(t *testing.T) {
 	cause := errors.New("boom")
 	tpl := &templates.Template{Manifest: &templates.Manifest{Name: "svc", Version: "1.0.0"}}
 	// Nothing was created: the provider's error as it is, unwrapped.
-	if err := createFailed(cause, ""); !errors.Is(err, cause) || err.Error() != "boom" {
-		t.Errorf("nothing created: %v", err)
-	}
-	err := createFailed(cause, "https://github.com/acme/ledger")
-	if !errors.Is(err, cause) || !strings.Contains(err.Error(), "repository https://github.com/acme/ledger was created") || !strings.Contains(err.Error(), "delete it before retrying") {
-		t.Errorf("half created: %v", err)
-	}
-	if d := createFailedDetails(cause, "", tpl, "work"); d["error"] != "boom" || d["template"] != "svc@1.0.0" || d["provider"] != "work" || d["repo_url"] != nil {
-		t.Errorf("details = %v", d)
-	}
-	if d := createFailedDetails(cause, "https://github.com/acme/ledger", tpl, "work"); d["repo_url"] != "https://github.com/acme/ledger" {
-		t.Errorf("details = %v", d)
-	}
+	err := createFailed(cause, "")
+	require.ErrorIs(t, err, cause, "nothing created")
+	require.EqualError(t, err, "boom", "nothing created")
+	err = createFailed(cause, "https://github.com/acme/ledger")
+	require.ErrorIs(t, err, cause, "half created")
+	require.ErrorContains(t, err, "repository https://github.com/acme/ledger was created", "half created")
+	require.ErrorContains(t, err, "delete it before retrying", "half created")
+	d := createFailedDetails(cause, "", tpl, "work")
+	assert.Equal(t, "boom", d["error"])
+	assert.Equal(t, "svc@1.0.0", d["template"])
+	assert.Equal(t, "work", d["provider"])
+	assert.Nil(t, d["repo_url"])
+	d = createFailedDetails(cause, "https://github.com/acme/ledger", tpl, "work")
+	assert.Equal(t, "https://github.com/acme/ledger", d["repo_url"])
 }
 
 func TestAuditDetails(t *testing.T) {
@@ -128,22 +123,24 @@ func TestAuditDetails(t *testing.T) {
 	p := newProject("prj_1", rendered(nil), "https://github.com/acme/ledger", "dev", coreNow)
 
 	d := createdDetails(p, tpl, "work", nil)
-	if d["repo_url"] != p.RepoURL || d["digest"] != "sha256:abc" || d["warnings"] != nil || d["manifest_digest"] != nil {
-		t.Errorf("created = %v", d)
-	}
+	assert.Equal(t, p.RepoURL, d["repo_url"], "created")
+	assert.Equal(t, "sha256:abc", d["digest"], "created")
+	assert.Nil(t, d["warnings"], "created")
+	assert.Nil(t, d["manifest_digest"], "created")
 	d = createdDetails(p, signed, "work", []string{"no teams"})
-	if d["manifest_digest"] != "sha256:man" || d["signer"] != "ci@acme" || d["package_repository"] != "ghcr.io/acme/svc" || !slices.Equal(asStrings(d["warnings"]), []string{"no teams"}) {
-		t.Errorf("created, signed = %v", d)
-	}
+	assert.Equal(t, "sha256:man", d["manifest_digest"], "created, signed")
+	assert.Equal(t, "ci@acme", d["signer"], "created, signed")
+	assert.Equal(t, "ghcr.io/acme/svc", d["package_repository"], "created, signed")
+	assert.Equal(t, []string{"no teams"}, asStrings(d["warnings"]), "created, signed")
 
 	dl := &gitprovider.Download{Digest: "sha256:arch", ExpiresAt: coreNow}
-	if d := deliveryDetails("ledger", tpl, "laptop", dl); d["archive_digest"] != "sha256:arch" || d["expires_at"] != "2026-11-22T00:00:00Z" {
-		t.Errorf("delivery = %v", d)
-	}
+	d = deliveryDetails("ledger", tpl, "laptop", dl)
+	assert.Equal(t, "sha256:arch", d["archive_digest"], "delivery")
+	assert.Equal(t, "2026-11-22T00:00:00Z", d["expires_at"], "delivery")
 	draft := newDraft("prj_2", rendered(nil), "dev", coreNow, time.Hour)
-	if d := draftDetails(draft, signed, "laptop"); d["draft_expires_at"] != "2026-11-22T01:00:00Z" || d["signer"] != "ci@acme" {
-		t.Errorf("draft = %v", d)
-	}
+	d = draftDetails(draft, signed, "laptop")
+	assert.Equal(t, "2026-11-22T01:00:00Z", d["draft_expires_at"], "draft")
+	assert.Equal(t, "ci@acme", d["signer"], "draft")
 }
 
 func asStrings(v any) []string {
@@ -152,9 +149,7 @@ func asStrings(v any) []string {
 }
 
 func TestCheckLinkInput(t *testing.T) {
-	if err := checkLinkInput("ledger", "https://github.com/acme/ledger"); err != nil {
-		t.Errorf("valid: %v", err)
-	}
+	require.NoError(t, checkLinkInput("ledger", "https://github.com/acme/ledger"), "valid")
 	for _, tc := range []struct{ name, url, want string }{
 		{"ledger", "http://github.com/acme/ledger", "https URL"},
 		{"ledger", "https://tok@github.com/acme/ledger", "https URL"},
@@ -167,41 +162,33 @@ func TestCheckLinkInput(t *testing.T) {
 		{strings.Repeat("a", maxLinkName+1), "https://github.com/acme/ledger", "too long"},
 		{"ledger", "https://github.com/" + strings.Repeat("a", maxLinkURL), "too long"},
 	} {
-		if err := checkLinkInput(tc.name, tc.url); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%q %q: %v, want %q", tc.name, tc.url, err, tc.want)
-		}
+		assert.ErrorContains(t, checkLinkInput(tc.name, tc.url), tc.want, "%q %q", tc.name, tc.url)
 	}
 }
 
 func TestClaimable(t *testing.T) {
-	if _, err := claimable("ledger", nil); !errors.Is(err, ErrNoDraft) {
-		t.Errorf("none: %v", err)
-	}
-	_, err := claimable("billing", []catalog.Project{{Name: "billing", RepoURL: "https://github.com/acme/billing"}})
-	if !errors.Is(err, ErrNoDraft) || !strings.Contains(err.Error(), "already linked to https://github.com/acme/billing") {
-		t.Errorf("a project with a repository: %v", err)
-	}
+	_, err := claimable("ledger", nil)
+	require.ErrorIs(t, err, ErrNoDraft, "none")
+	_, err = claimable("billing", []catalog.Project{{Name: "billing", RepoURL: "https://github.com/acme/billing"}})
+	require.ErrorIs(t, err, ErrNoDraft, "a project with a repository")
+	require.ErrorContains(t, err, "already linked to https://github.com/acme/billing", "a project with a repository")
 	draft := newDraft("prj_1", rendered(nil), "dev", coreNow, time.Hour)
 	got, err := claimable("ledger", []catalog.Project{draft})
-	if err != nil || got.ID != "prj_1" {
-		t.Errorf("a draft: %+v, %v", got, err)
-	}
+	require.NoError(t, err, "a draft")
+	assert.Equal(t, "prj_1", got.ID, "a draft")
 	l := linked(got, "https://github.com/acme/ledger")
-	if l.State != "" || l.DraftExpiresAt != nil || l.RepoURL != "https://github.com/acme/ledger" || l.ID != "prj_1" {
-		t.Errorf("linked = %+v", l)
-	}
-	if draft.State != catalog.StateClient {
-		t.Error("linked changed the draft it was given")
-	}
+	assert.Empty(t, l.State, "linked")
+	assert.Nil(t, l.DraftExpiresAt, "linked")
+	assert.Equal(t, "https://github.com/acme/ledger", l.RepoURL, "linked")
+	assert.Equal(t, "prj_1", l.ID, "linked")
+	assert.Equal(t, catalog.StateClient, draft.State, "linked changed the draft it was given")
 }
 
 func TestCompareAnswers(t *testing.T) {
 	// Inputs as the catalog holds them: numbers decode as float64 there.
 	p := catalog.Project{TemplateName: "svc", TemplateVersion: "1.0.0", TemplateDigest: "sha256:abc", Inputs: map[string]any{"name": "ledger", "port": float64(8080)}}
 	ok := `{"template":"svc","version":"1.0.0","digest":"sha256:abc","inputs":{"name":"ledger","port":8080}}`
-	if err := compareAnswers([]byte(ok), p); err != nil {
-		t.Errorf("matching: %v", err)
-	}
+	require.NoError(t, compareAnswers([]byte(ok), p), "matching")
 	for name, b := range map[string]string{
 		"template": `{"template":"web","version":"1.0.0","digest":"sha256:abc","inputs":{"name":"ledger","port":8080}}`,
 		"digest":   `{"template":"svc","version":"1.0.0","digest":"sha256:other","inputs":{"name":"ledger","port":8080}}`,
@@ -210,32 +197,22 @@ func TestCompareAnswers(t *testing.T) {
 		"not json": `not json`,
 	} {
 		err := compareAnswers([]byte(b), p)
-		if !errors.Is(err, ErrRepoMismatch) {
-			t.Errorf("%s: %v", name, err)
-		}
+		require.ErrorIs(t, err, ErrRepoMismatch, name)
 		// It names what differs, never what the repository says: the server's
 		// token may read repositories the caller can't.
-		if name != "not json" && !strings.HasSuffix(err.Error(), "differ from the draft's (svc@1.0.0): "+name) {
-			t.Errorf("%s: %v doesn't name it", name, err)
+		if name != "not json" {
+			assert.True(t, strings.HasSuffix(err.Error(), "differ from the draft's (svc@1.0.0): "+name), "%s: %v doesn't name it", name, err)
 		}
 		for _, secret := range []string{"web", "sha256:other", "1.1.0", "9090", "not json"} {
-			if strings.Contains(err.Error(), secret) {
-				t.Errorf("%s: %v repeats the repository's %q", name, err, secret)
-			}
+			assert.NotContains(t, err.Error(), secret, "%s: repeats the repository's value", name)
 		}
 	}
 }
 
 func TestCheckPreviewOptions(t *testing.T) {
-	if err := checkPreviewOptions("work", "/code"); err != nil {
-		t.Errorf("valid: %v", err)
-	}
-	if err := checkPreviewOptions(strings.Repeat("p", maxProviderName+1), ""); err == nil {
-		t.Error("a long provider name was accepted")
-	}
-	if err := checkPreviewOptions("", strings.Repeat("d", maxDirectory+1)); err == nil {
-		t.Error("a long directory was accepted")
-	}
+	require.NoError(t, checkPreviewOptions("work", "/code"), "valid")
+	require.Error(t, checkPreviewOptions(strings.Repeat("p", maxProviderName+1), ""), "a long provider name was accepted")
+	assert.Error(t, checkPreviewOptions("", strings.Repeat("d", maxDirectory+1)), "a long directory was accepted")
 }
 
 // A read the credentials can't make records the link unchecked; another
@@ -247,29 +224,27 @@ func TestJudgeRepo(t *testing.T) {
 	outage := errors.New("HTTP 502")
 
 	c, err := judgeRepo("work", url, nil, fmt.Errorf("private: %w", gitprovider.ErrNotReadable), p)
-	if err != nil || c.verified || !strings.Contains(c.note, "provider work can't read "+url) {
-		t.Errorf("not readable: %+v, %v", c, err)
-	}
-	if c, err := judgeRepo("work", url, nil, outage, p); !errors.Is(err, outage) || !strings.Contains(err.Error(), "push the project first") || c.verified {
-		t.Errorf("read failed: %+v, %v", c, err)
-	}
-	if c, err := judgeRepo("work", url, []byte(`{"template":"web"}`), nil, p); !errors.Is(err, ErrRepoMismatch) || c.verified {
-		t.Errorf("differing answers: %+v, %v", c, err)
-	}
-	if c, err := judgeRepo("work", url, ok, nil, p); err != nil || !c.verified || !strings.Contains(c.note, "matches the draft (provider work)") {
-		t.Errorf("matching answers: %+v, %v", c, err)
-	}
+	require.NoError(t, err, "not readable")
+	assert.False(t, c.verified, "not readable")
+	assert.Contains(t, c.note, "provider work can't read "+url, "not readable")
+	c, err = judgeRepo("work", url, nil, outage, p)
+	require.ErrorIs(t, err, outage, "read failed")
+	require.ErrorContains(t, err, "push the project first", "read failed")
+	assert.False(t, c.verified, "read failed")
+	c, err = judgeRepo("work", url, []byte(`{"template":"web"}`), nil, p)
+	require.ErrorIs(t, err, ErrRepoMismatch, "differing answers")
+	assert.False(t, c.verified, "differing answers")
+	c, err = judgeRepo("work", url, ok, nil, p)
+	require.NoError(t, err, "matching answers")
+	assert.True(t, c.verified, "matching answers")
+	assert.Contains(t, c.note, "matches the draft (provider work)", "matching answers")
 }
 
 func TestFixedByNewPreview(t *testing.T) {
 	for _, err := range []error{ErrNameTaken, ErrTemplateChanged, ErrBadPreview, ErrUnknownProvider, ErrNotAllowed} {
-		if !FixedByNewPreview(fmt.Errorf("create: %w", err)) {
-			t.Errorf("%v: want fixed by a new preview", err)
-		}
+		assert.True(t, FixedByNewPreview(fmt.Errorf("create: %w", err)), "%v: want fixed by a new preview", err)
 	}
 	for _, err := range []error{nil, errors.New("github: HTTP 500"), ErrRepoMismatch, context.DeadlineExceeded} {
-		if FixedByNewPreview(err) {
-			t.Errorf("%v: a new preview doesn't fix it", err)
-		}
+		assert.False(t, FixedByNewPreview(err), "%v: a new preview doesn't fix it", err)
 	}
 }

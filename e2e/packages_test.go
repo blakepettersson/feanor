@@ -12,6 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+
+	"github.com/stretchr/testify/require"
+
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/testcontainers/testcontainers-go"
 	tcregistry "github.com/testcontainers/testcontainers-go/modules/registry"
@@ -32,23 +36,13 @@ func (c *configMapDir) write(t *testing.T, body string) {
 	t.Helper()
 	c.version++
 	v := filepath.Join(c.dir, "..v"+strconv.Itoa(c.version))
-	if err := os.Mkdir(v, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(v, "packages.yaml"), []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Mkdir(v, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(v, "packages.yaml"), []byte(body), 0o644))
 	tmp := filepath.Join(c.dir, "..data_tmp")
-	if err := os.Symlink(filepath.Base(v), tmp); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(tmp, filepath.Join(c.dir, "..data")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Symlink(filepath.Base(v), tmp))
+	require.NoError(t, os.Rename(tmp, filepath.Join(c.dir, "..data")))
 	if c.version == 1 {
-		if err := os.Symlink(filepath.Join("..data", "packages.yaml"), c.path()); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Symlink(filepath.Join("..data", "packages.yaml"), c.path()))
 	}
 }
 
@@ -70,29 +64,23 @@ func TestPackagesFile(t *testing.T) {
 	ctx := t.Context()
 	reg, err := tcregistry.Run(ctx, tcregistry.DefaultImage)
 	t.Cleanup(func() { _ = testcontainers.TerminateContainer(reg) })
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	host, err := reg.HostAddress(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	refs := map[string]string{}
 	for _, name := range []string{"go-service", "python-service"} {
 		refs[name] = host + "/feanor/" + name + ":0.1"
-		if out, err := exec.CommandContext(ctx, feanorBin, "templates", "push",
-			filepath.Join(repoRoot, "templates", name), refs[name]).CombinedOutput(); err != nil {
-			t.Fatalf("templates push %s: %v\n%s", name, err, out)
-		}
+		out, err := exec.CommandContext(ctx, feanorBin, "templates", "push",
+			filepath.Join(repoRoot, "templates", name), refs[name]).CombinedOutput()
+		require.NoError(t, err, "templates push %s:\n%s", name, out)
 	}
 
 	cm := &configMapDir{dir: t.TempDir()}
 	cm.write(t, "packages:\n  - ref: "+host+"/feanor/no-tag\n")
 	out, err := exec.CommandContext(ctx, feanorBin, "serve", "--packages", cm.path(), "--allow-unsigned").CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "packages[0]") {
-		t.Fatalf("serve with a broken packages file: %v\n%s", err, out)
-	}
+	require.Error(t, err, "serve with a broken packages file:\n%s", out)
+	require.Contains(t, string(out), "packages[0]", "serve with a broken packages file")
 
 	cm.write(t, packagesYAML(refs["go-service"]))
 	cs := startStdioWith(t, newDB(t), t.TempDir(), "--packages", cm.path(), "--allow-unsigned")
@@ -104,26 +92,22 @@ func TestPackagesFile(t *testing.T) {
 	// A broken edit is refused whole; what was served stays.
 	cm.write(t, packagesYAML(refs["python-service"])+"  - ref: ''\n")
 	time.Sleep(12 * time.Second) // past a check of the file
-	if got := templateNames(t, cs); !slices.Equal(got, []string{"go-service", "python-service"}) {
-		t.Errorf("after a broken edit: %v, want both still served", got)
-	}
+	assert.Equal(t, []string{"go-service", "python-service"}, templateNames(t, cs), "after a broken edit, want both still served")
 
 	cm.write(t, packagesYAML(refs["python-service"]))
 	waitForTemplates(t, cs, []string{"python-service"})
 	cm.write(t, packagesYAML())
 	waitForTemplates(t, cs, []string{})
 	// An empty list says why, and a file has no revision to report.
-	if l := call[listTemplatesOut](t, cs, "list_templates", nil); l.PackageListRevision != 0 || !strings.Contains(l.Note, "its packages file, which names none") {
-		t.Errorf("list_templates with an empty packages file: %+v", l)
-	}
+	l := call[listTemplatesOut](t, cs, "list_templates", nil)
+	assert.Zero(t, l.PackageListRevision, "list_templates with an empty packages file")
+	assert.Contains(t, l.Note, "its packages file, which names none", "list_templates with an empty packages file")
 }
 
 func templateNames(t *testing.T, cs *mcp.ClientSession) []string {
 	t.Helper()
 	res := callRaw(t, cs, "list_templates", nil)
-	if res.IsError {
-		t.Fatalf("list_templates: tool error: %s", text(res))
-	}
+	require.False(t, res.IsError, "list_templates: tool error: %s", text(res))
 	return namesOf(t, res)
 }
 
@@ -134,12 +118,8 @@ func namesOf(t *testing.T, res *mcp.CallToolResult) []string {
 		Templates []templateOut `json:"templates"`
 	}
 	b, err := json.Marshal(res.StructuredContent)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(b, &out); err != nil {
-		t.Fatalf("list_templates: decode %s: %v", b, err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(b, &out), "list_templates: decode %s", b)
 	names := []string{}
 	for _, tpl := range out.Templates {
 		names = append(names, tpl.Name)

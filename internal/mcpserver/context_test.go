@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/blakepettersson/feanor/internal/catalog"
 )
 
@@ -34,32 +37,27 @@ func TestParseRefMatches(t *testing.T) {
 		{"evil/my-svc", "my-svc", false},
 		{"  acme/svc  ", "svc", true}, // the name is the catalog's to match
 	} {
-		r, err := parseRef(tc.ref)
-		if err != nil {
-			t.Errorf("%q: %v", tc.ref, err)
-			continue
-		}
-		if r.name() != tc.name || r.matches(url) != tc.match {
-			t.Errorf("%q: name %q, matches %v; want %q, %v", tc.ref, r.name(), r.matches(url), tc.name, tc.match)
-		}
+		t.Run(tc.ref, func(t *testing.T) {
+			r, err := parseRef(tc.ref)
+			require.NoError(t, err)
+			assert.Equal(t, tc.name, r.name(), "name")
+			assert.Equal(t, tc.match, r.matches(url), "matches")
+		})
 	}
-	if r, _ := parseRef("acme/my-svc"); r.matches("not a url") {
-		t.Error("an owner/repo ref matched a URL without an owner")
-	}
+	r, _ := parseRef("acme/my-svc")
+	assert.False(t, r.matches("not a url"), "an owner/repo ref matched a URL without an owner")
 	for _, ref := range []string{"", "  ", ".git", "/"} {
-		if _, err := parseRef(ref); err == nil {
-			t.Errorf("%q: want error", ref)
-		}
+		_, err := parseRef(ref)
+		assert.Error(t, err, "%q", ref)
 	}
 }
 
 func TestContextPath(t *testing.T) {
-	if p, err := contextPath("  ./src/main.go "); err != nil || p != "src/main.go" {
-		t.Errorf("got %q, %v", p, err)
-	}
-	if _, err := contextPath(strings.Repeat("a", catalog.MaxCodeownersPath+1)); err == nil {
-		t.Error("an oversized path was accepted")
-	}
+	p, err := contextPath("  ./src/main.go ")
+	require.NoError(t, err)
+	assert.Equal(t, "src/main.go", p)
+	_, err = contextPath(strings.Repeat("a", catalog.MaxCodeownersPath+1))
+	assert.Error(t, err, "an oversized path was accepted")
 }
 
 // The handler finds a project through the catalog by name, then owner.
@@ -70,9 +68,7 @@ func TestGetContextFor(t *testing.T) {
 		{ID: "1", Name: "my-svc", RepoURL: "https://github.com/acme/my-svc"},
 		{ID: "2", Name: "other", RepoURL: "https://github.com/acme/other"},
 	} {
-		if err := store.PutProject(ctx, p); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, store.PutProject(ctx, p))
 	}
 	h := &handlers{d: Deps{Catalog: store}}
 	for _, tc := range []struct {
@@ -83,22 +79,19 @@ func TestGetContextFor(t *testing.T) {
 		{"evil/my-svc", ""},
 		{"svc", ""},
 	} {
-		_, out, err := h.getContextFor(ctx, nil, contextIn{Ref: tc.ref})
-		if err != nil {
-			t.Errorf("%s: %v", tc.ref, err)
-			continue
-		}
-		got := ""
-		if out.Project != nil {
-			got = out.Project.ID
-		}
-		if got != tc.wantID || out.Found != (tc.wantID != "") {
-			t.Errorf("%s: got %q (found=%v), want %q", tc.ref, got, out.Found, tc.wantID)
-		}
+		t.Run(tc.ref, func(t *testing.T) {
+			_, out, err := h.getContextFor(ctx, nil, contextIn{Ref: tc.ref})
+			require.NoError(t, err)
+			got := ""
+			if out.Project != nil {
+				got = out.Project.ID
+			}
+			assert.Equal(t, tc.wantID, got)
+			assert.Equal(t, tc.wantID != "", out.Found, "found")
+		})
 	}
-	if _, _, err := h.getContextFor(ctx, nil, contextIn{Ref: " "}); err == nil {
-		t.Error("an empty ref was accepted")
-	}
+	_, _, err := h.getContextFor(ctx, nil, contextIn{Ref: " "})
+	assert.Error(t, err, "an empty ref was accepted")
 }
 
 // A discovered repository's CODEOWNERS answers for a path, and sources that
@@ -106,18 +99,14 @@ func TestGetContextFor(t *testing.T) {
 func TestContextPathOwnersAndConflicts(t *testing.T) {
 	ctx := t.Context()
 	store := catalog.NewMemoryStore()
-	if err := store.PutProject(ctx, catalog.Project{ID: "prj_1", Name: "ledger", Owner: "payments", RepoURL: "https://github.com/acme/ledger", Source: catalog.SourceFeanor}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, store.PutProject(ctx, catalog.Project{ID: "prj_1", Name: "ledger", Owner: "payments", RepoURL: "https://github.com/acme/ledger", Source: catalog.SourceFeanor}))
 	cl := func(source, attr string, v any) catalog.Claim {
 		c, err := catalog.NewClaim(source, attr, v)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return c
 	}
 	rules := []catalog.CodeownersRule{{Pattern: "*", Owners: []string{"ledger-team"}}, {Pattern: "/billing/", Owners: []string{"payments", "@alice"}}, {Pattern: "/vendor/"}}
-	if _, err := store.Observe(ctx, []catalog.Observation{{
+	_, err := store.Observe(ctx, []catalog.Observation{{
 		ExternalID: "github.com:R_1", Namespace: "acme",
 		Sources: []string{catalog.FromGitHubRepo, catalog.FromGitHubCodeowners}, Claims: []catalog.Claim{
 			cl(catalog.FromGitHubRepo, catalog.AttrName, "ledger"),
@@ -126,36 +115,41 @@ func TestContextPathOwnersAndConflicts(t *testing.T) {
 			cl(catalog.FromGitHubCodeowners, catalog.AttrOwner, "ledger-team"),
 			cl(catalog.FromGitHubCodeowners, catalog.AttrOwnersByPath, rules),
 		},
-	}}, time.Now()); err != nil {
-		t.Fatal(err)
-	}
+	}}, time.Now())
+	require.NoError(t, err)
 	h := &handlers{d: Deps{Catalog: store}}
 
 	// Through the handler once; contextOf's table has the rest.
 	for _, tc := range []struct{ path, want string }{
 		{"./billing/api.go", "/billing/ [payments @alice]"},
 	} {
-		_, out, err := h.getContextFor(ctx, nil, contextIn{Ref: "acme/ledger", Path: tc.path})
-		if err != nil || out.PathOwners == nil {
-			t.Fatalf("%s: %+v, %v", tc.path, out, err)
-		}
-		if got := out.PathOwners.Rule + " " + fmt.Sprint(out.PathOwners.Owners); got != tc.want || out.PathOwners.Owners == nil || out.PathOwners.Source != catalog.FromGitHubCodeowners {
-			t.Errorf("%s: %+v, want %s", tc.path, out.PathOwners, tc.want)
-		}
+		t.Run(tc.path, func(t *testing.T) {
+			_, out, err := h.getContextFor(ctx, nil, contextIn{Ref: "acme/ledger", Path: tc.path})
+			require.NoError(t, err)
+			require.NotNil(t, out.PathOwners)
+			assert.Equal(t, tc.want, out.PathOwners.Rule+" "+fmt.Sprint(out.PathOwners.Owners))
+			assert.NotNil(t, out.PathOwners.Owners)
+			assert.Equal(t, catalog.FromGitHubCodeowners, out.PathOwners.Source)
+		})
 	}
 	_, out, err := h.getContextFor(ctx, nil, contextIn{Ref: "ledger"})
-	if err != nil || out.PathOwners != nil || out.Project.Owner != "ledger-team" || out.Project.ExternalID != "github.com:R_1" ||
-		len(out.Conflicts) != 1 || out.Conflicts[0].ChosenValue != "ledger-team" || out.Conflicts[0].OtherSource != catalog.FromFeanor || out.Conflicts[0].OtherValue != "payments" {
-		t.Errorf("without a path: %+v, %v", out, err)
+	require.NoError(t, err, "without a path")
+	assert.Nil(t, out.PathOwners, "without a path")
+	require.NotNil(t, out.Project, "without a path")
+	assert.Equal(t, "ledger-team", out.Project.Owner, "without a path")
+	assert.Equal(t, "github.com:R_1", out.Project.ExternalID, "without a path")
+	if assert.Len(t, out.Conflicts, 1, "without a path") {
+		assert.Equal(t, "ledger-team", out.Conflicts[0].ChosenValue, "without a path")
+		assert.Equal(t, catalog.FromFeanor, out.Conflicts[0].OtherSource, "without a path")
+		assert.Equal(t, "payments", out.Conflicts[0].OtherValue, "without a path")
 	}
-	if _, _, err := h.getContextFor(ctx, nil, contextIn{Ref: "ledger", Path: strings.Repeat("a/", catalog.MaxCodeownersPath)}); err == nil {
-		t.Error("an oversized path was accepted")
-	}
+	_, _, err = h.getContextFor(ctx, nil, contextIn{Ref: "ledger", Path: strings.Repeat("a/", catalog.MaxCodeownersPath)})
+	require.Error(t, err, "an oversized path was accepted")
 
 	_, got, err := h.getProject(ctx, nil, getProjectIn{ID: "prj_1"})
-	if err != nil || len(got.Conflicts) != 1 || strings.Join(got.Project.Topics, ",") != "kafka" {
-		t.Fatalf("get_project: %+v, %v", got, err)
-	}
+	require.NoError(t, err, "get_project")
+	require.Len(t, got.Conflicts, 1, "get_project")
+	require.Equal(t, "kafka", strings.Join(got.Project.Topics, ","), "get_project")
 	var summary []string
 	for _, c := range got.Claims {
 		rules := 0
@@ -167,23 +161,20 @@ func TestContextPathOwnersAndConflicts(t *testing.T) {
 	slices.Sort(summary)
 	want := "name/feanor=ledger,0,false name/github.repo=ledger,0,true owner/feanor=payments,0,false owner/github.codeowners=ledger-team,0,true " +
 		"owners_by_path/github.codeowners=<nil>,3,true repo_url/feanor=https://github.com/acme/ledger,0,false repo_url/github.repo=https://github.com/acme/ledger,0,true topics/github.repo=[kafka],0,true"
-	if strings.Join(summary, " ") != want {
-		t.Errorf("claims:\n got %s\nwant %s", strings.Join(summary, " "), want)
-	}
+	assert.Equal(t, want, strings.Join(summary, " "), "claims")
 }
 
 func TestListProjectsQueryBounds(t *testing.T) {
 	h := &handlers{d: Deps{Catalog: catalog.NewMemoryStore()}}
 	for _, q := range []string{strings.Repeat("a ", catalog.MaxQueryTerms+1), strings.Repeat("a", catalog.MaxQueryBytes+1)} {
-		if _, _, err := h.listProjects(t.Context(), nil, listProjectsIn{Query: q}); err == nil {
-			t.Errorf("query of %d bytes accepted", len(q))
-		}
+		_, _, err := h.listProjects(t.Context(), nil, listProjectsIn{Query: q})
+		require.Error(t, err, "query of %d bytes accepted", len(q))
 	}
-	if _, _, err := h.listProjects(t.Context(), nil, listProjectsIn{Language: strings.Repeat("g", catalog.MaxQueryBytes+1)}); err == nil {
-		t.Error("an oversized language was accepted")
-	}
-	if _, out, err := h.listProjects(t.Context(), nil, listProjectsIn{Query: strings.Repeat("a ", catalog.MaxQueryTerms)}); err != nil || out.Projects == nil {
-		t.Errorf("%d words: %+v, %v", catalog.MaxQueryTerms, out, err)
+	_, _, err := h.listProjects(t.Context(), nil, listProjectsIn{Language: strings.Repeat("g", catalog.MaxQueryBytes+1)})
+	require.Error(t, err, "an oversized language was accepted")
+	_, out, err := h.listProjects(t.Context(), nil, listProjectsIn{Query: strings.Repeat("a ", catalog.MaxQueryTerms)})
+	if assert.NoError(t, err, "%d words", catalog.MaxQueryTerms) {
+		assert.NotNil(t, out.Projects, "%d words", catalog.MaxQueryTerms)
 	}
 }
 
@@ -198,15 +189,17 @@ func TestClaimDTOs(t *testing.T) {
 	}
 	got := claimDTOs(claims)
 	b, err := json.Marshal(got[0].Value)
-	if err != nil || !strings.Contains(string(b), `"seed":9007199254740993`) {
-		t.Errorf("template value = %s, %v", b, err)
+	if assert.NoError(t, err, "template value") {
+		assert.Contains(t, string(b), `"seed":9007199254740993`, "template value")
 	}
-	if got[1].Rules == nil || *got[1].Rules != 0 || got[1].Unreadable {
-		t.Errorf("empty CODEOWNERS = %+v", got[1])
+	if assert.NotNil(t, got[1].Rules, "empty CODEOWNERS") {
+		assert.Zero(t, *got[1].Rules, "empty CODEOWNERS")
 	}
-	if !got[2].Unreadable || got[2].Value != nil || !got[3].Unreadable || got[3].Rules != nil {
-		t.Errorf("unreadable values = %+v, %+v", got[2], got[3])
-	}
+	assert.False(t, got[1].Unreadable, "empty CODEOWNERS")
+	assert.True(t, got[2].Unreadable, "unreadable value")
+	assert.Nil(t, got[2].Value, "unreadable value")
+	assert.True(t, got[3].Unreadable, "unreadable rules")
+	assert.Nil(t, got[3].Rules, "unreadable rules")
 }
 
 // Resolve lists a value it can't decode as a conflict too; it goes out
@@ -216,8 +209,11 @@ func TestConflictDTOsUnreadable(t *testing.T) {
 		{Attribute: catalog.AttrOwner, Source: catalog.FromGitHubCodeowners, Value: json.RawMessage(`"payments"`)},
 		{Attribute: catalog.AttrOwner, Source: catalog.FromFeanor, Value: json.RawMessage(`{`)},
 	})
-	if len(got) != 1 || got[0].ChosenValue != "payments" || got[0].ChosenUnreadable || got[0].OtherValue != nil || !got[0].OtherUnreadable {
-		t.Errorf("conflicts = %+v", got)
+	if assert.Len(t, got, 1, "conflicts") {
+		assert.Equal(t, "payments", got[0].ChosenValue, "conflicts")
+		assert.False(t, got[0].ChosenUnreadable, "conflicts")
+		assert.Nil(t, got[0].OtherValue, "conflicts")
+		assert.True(t, got[0].OtherUnreadable, "conflicts")
 	}
 	// Trailing data: Resolve finds it differs from "ledger", so it must
 	// not go out as a plain "ledger".
@@ -225,8 +221,11 @@ func TestConflictDTOsUnreadable(t *testing.T) {
 		{Attribute: catalog.AttrOwner, Source: catalog.FromGitHubCodeowners, Value: json.RawMessage(`"ledger" "x"`)},
 		{Attribute: catalog.AttrOwner, Source: catalog.FromFeanor, Value: json.RawMessage(`"ledger"`)},
 	})
-	if len(got) != 1 || got[0].ChosenValue != nil || !got[0].ChosenUnreadable || got[0].OtherValue != "ledger" || got[0].OtherUnreadable {
-		t.Errorf("trailing data conflicts = %+v", got)
+	if assert.Len(t, got, 1, "trailing data conflicts") {
+		assert.Nil(t, got[0].ChosenValue, "trailing data conflicts")
+		assert.True(t, got[0].ChosenUnreadable, "trailing data conflicts")
+		assert.Equal(t, "ledger", got[0].OtherValue, "trailing data conflicts")
+		assert.False(t, got[0].OtherUnreadable, "trailing data conflicts")
 	}
 }
 
@@ -236,9 +235,7 @@ func TestConflictDTOsUnreadable(t *testing.T) {
 func TestContextOf(t *testing.T) {
 	cl := func(source, attr string, v any) catalog.Claim {
 		c, err := catalog.NewClaim(source, attr, v)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return c
 	}
 	p := catalog.Project{ID: "1", Name: "ledger", Owner: "ledger-team"}
@@ -255,27 +252,33 @@ func TestContextOf(t *testing.T) {
 		{"vendor/lib.go", "/vendor/ []"},
 	} {
 		out := contextOf(p, claims, tc.path)
-		if out.PathOwners == nil {
-			t.Errorf("%s: no owners", tc.path)
+		if !assert.NotNil(t, out.PathOwners, "%s: no owners", tc.path) {
 			continue
 		}
-		if got := out.PathOwners.Rule + " " + fmt.Sprint(out.PathOwners.Owners); got != tc.want || out.PathOwners.Owners == nil || out.PathOwners.Source != catalog.FromGitHubCodeowners {
-			t.Errorf("%s: %+v, want %s", tc.path, out.PathOwners, tc.want)
-		}
+		assert.Equal(t, tc.want, out.PathOwners.Rule+" "+fmt.Sprint(out.PathOwners.Owners), tc.path)
+		assert.NotNil(t, out.PathOwners.Owners, tc.path)
+		assert.Equal(t, catalog.FromGitHubCodeowners, out.PathOwners.Source, tc.path)
 	}
 	out := contextOf(p, claims, "")
-	if !out.Found || out.Project.ID != "1" || out.PathOwners != nil || out.Hint != "" ||
-		len(out.Conflicts) != 1 || out.Conflicts[0].ChosenValue != "ledger-team" || out.Conflicts[0].OtherValue != "payments" {
-		t.Errorf("without a path: %+v", out)
+	assert.True(t, out.Found, "without a path")
+	if assert.NotNil(t, out.Project, "without a path") {
+		assert.Equal(t, "1", out.Project.ID, "without a path")
+	}
+	assert.Nil(t, out.PathOwners, "without a path")
+	assert.Empty(t, out.Hint, "without a path")
+	if assert.Len(t, out.Conflicts, 1, "without a path") {
+		assert.Equal(t, "ledger-team", out.Conflicts[0].ChosenValue, "without a path")
+		assert.Equal(t, "payments", out.Conflicts[0].OtherValue, "without a path")
 	}
 	// No rules recorded: a hint, and no conflicts to show.
 	out = contextOf(p, nil, "main.go")
-	if out.PathOwners != nil || !strings.Contains(out.Hint, "No CODEOWNERS rules") || out.Conflicts != nil {
-		t.Errorf("without rules: %+v", out)
-	}
+	assert.Nil(t, out.PathOwners, "without rules")
+	assert.Contains(t, out.Hint, "No CODEOWNERS rules", "without rules")
+	assert.Nil(t, out.Conflicts, "without rules")
 	// Rules recorded, none matching: unowned, an empty list rather than null.
 	out = contextOf(p, []catalog.Claim{cl(catalog.FromGitHubCodeowners, catalog.AttrOwnersByPath, []catalog.CodeownersRule{{Pattern: "/docs/", Owners: []string{"writers"}}})}, "main.go")
-	if out.PathOwners == nil || out.PathOwners.Owners == nil || len(out.PathOwners.Owners) != 0 || out.PathOwners.Rule != "" {
-		t.Errorf("no rule matching: %+v", out.PathOwners)
-	}
+	require.NotNil(t, out.PathOwners, "no rule matching")
+	assert.NotNil(t, out.PathOwners.Owners, "no rule matching")
+	assert.Empty(t, out.PathOwners.Owners, "no rule matching")
+	assert.Empty(t, out.PathOwners.Rule, "no rule matching")
 }

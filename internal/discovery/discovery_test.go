@@ -9,12 +9,14 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/blakepettersson/feanor/internal/catalog"
 )
@@ -182,47 +184,38 @@ func TestGitHubList(t *testing.T) {
 		all = append(all, obs...)
 		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	// Three pages of two; the fork and the node without an ID left out.
-	if got := fmt.Sprint(pages); got != "[[api] [secrets old] []]" || cost != 3 {
-		t.Errorf("pages = %s, cost %d", got, cost)
-	}
-	if f.auth[0] != "Bearer tok" {
-		t.Errorf("Authorization = %q", f.auth[0])
-	}
+	assert.Equal(t, "[[api] [secrets old] []]", fmt.Sprint(pages), "pages")
+	assert.Equal(t, 3, cost, "cost")
+	assert.Equal(t, "Bearer tok", f.auth[0], "Authorization")
 	p, _, err := catalog.ObserveProject(nil, nil, all[0], "prj_1", time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if p.ExternalID != "127.0.0.1:"+strings.Split(srv.URL, ":")[2]+":R_1" || p.Description != "The API" || p.Language != "Go" ||
-		!slices.Equal(p.Topics, []string{"payments"}) || p.Namespace != "acme" {
-		t.Errorf("api = %+v", p)
-	}
-	if p, _, _ := catalog.ObserveProject(nil, nil, all[2], "prj_2", time.Now()); p.State != catalog.StateArchived {
-		t.Errorf("old = %+v", p)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "127.0.0.1:"+strings.Split(srv.URL, ":")[2]+":R_1", p.ExternalID, "api")
+	assert.Equal(t, "The API", p.Description, "api")
+	assert.Equal(t, "Go", p.Language, "api")
+	assert.Equal(t, []string{"payments"}, p.Topics, "api")
+	assert.Equal(t, "acme", p.Namespace, "api")
+	old, _, _ := catalog.ObserveProject(nil, nil, all[2], "prj_2", time.Now())
+	assert.Equal(t, catalog.StateArchived, old.State, "old")
 
 	// Forks in, private out.
 	g.Filter = Filter{Forks: true, SkipPrivate: true}
 	var names []string
-	if _, err := g.List(t.Context(), "acme", func(obs []catalog.Observation) error {
+	_, err = g.List(t.Context(), "acme", func(obs []catalog.Observation) error {
 		for _, o := range obs {
 			names = append(names, catalog.ObservedName(o))
 		}
 		return nil
-	}); err != nil || strings.Join(names, ",") != "api,api-fork,old" {
-		t.Errorf("filtered = %v, %v", names, err)
-	}
+	})
+	require.NoError(t, err, "filtered")
+	assert.Equal(t, "api,api-fork,old", strings.Join(names, ","), "filtered")
 
-	if _, err := g.List(t.Context(), "nobody", func([]catalog.Observation) error { return nil }); err == nil || !strings.Contains(err.Error(), "not found") {
-		t.Errorf("unknown org: %v", err)
-	}
+	_, err = g.List(t.Context(), "nobody", func([]catalog.Observation) error { return nil })
+	require.ErrorContains(t, err, "not found", "unknown org")
 	stop := errors.New("store down")
-	if _, err := g.List(t.Context(), "acme", func([]catalog.Observation) error { return stop }); !errors.Is(err, stop) {
-		t.Errorf("page error: %v", err)
-	}
+	_, err = g.List(t.Context(), "acme", func([]catalog.Observation) error { return stop })
+	assert.ErrorIs(t, err, stop, "page error")
 }
 
 // A rate limit with Retry-After is waited out; errors that won't change are not retried.
@@ -284,14 +277,14 @@ func TestGitHubRetries(t *testing.T) {
 			var waits []time.Duration
 			g := GitHub{API: srv.URL, Token: "tok", Sleep: func(_ context.Context, d time.Duration) error { waits = append(waits, d); return nil }}
 			_, err := g.List(t.Context(), "acme", func([]catalog.Observation) error { return nil })
-			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
-				t.Errorf("err = %v, want %q", err, tc.wantErr)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
 			}
-			if f.requests != tc.requests {
-				t.Errorf("%d requests, want %d (waits %v)", f.requests, tc.requests, waits)
-			}
-			if tc.name == "secondary limit, then fine" && (len(waits) != 1 || waits[0] != 3*time.Second) {
-				t.Errorf("waits = %v, want Retry-After's 3s", waits)
+			assert.Equal(t, tc.requests, f.requests, "requests (waits %v)", waits)
+			if tc.name == "secondary limit, then fine" {
+				assert.Equal(t, []time.Duration{3 * time.Second}, waits, "want Retry-After's 3s")
 			}
 		})
 	}
@@ -307,13 +300,12 @@ func TestEndpoints(t *testing.T) {
 	} {
 		gql, err1 := graphQLURL(api)
 		host, err2 := webHost(api)
-		if got := gql + " " + host; got != want || err1 != nil || err2 != nil {
-			t.Errorf("%s: %s (%v, %v), want %s", api, got, err1, err2, want)
-		}
+		assert.NoError(t, err1, api)
+		assert.NoError(t, err2, api)
+		assert.Equal(t, want, gql+" "+host, api)
 	}
-	if _, err := graphQLURL("not a url"); err == nil {
-		t.Error("a relative API URL was accepted")
-	}
+	_, err := graphQLURL("not a url")
+	assert.Error(t, err, "a relative API URL was accepted")
 }
 
 // stubConnector lists fixed pages, or fails after them.
@@ -342,9 +334,7 @@ func (c stubConnector) List(_ context.Context, _ string, page func([]catalog.Obs
 func obs(t *testing.T, id, name string) catalog.Observation {
 	t.Helper()
 	o, err := observation("github.com", "acme", ghRepo{ID: id, Name: name, URL: "https://github.com/acme/" + name})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return o
 }
 
@@ -357,37 +347,39 @@ func TestScanner(t *testing.T) {
 
 	full := stubConnector{pages: [][]catalog.Observation{{obs(t, "R_1", "api")}, {obs(t, "R_2", "web")}}}
 	res, err := scanner(full).ScanOnce(ctx)
-	if err != nil || len(res) != 1 || !res[0].Complete || res[0].Listed != 2 || res[0].Cost != 2 {
-		t.Fatalf("full scan = %+v, %v", res, err)
-	}
+	require.NoError(t, err, "full scan")
+	require.Len(t, res, 1, "full scan")
+	require.True(t, res[0].Complete, "full scan")
+	require.Equal(t, 2, res[0].Listed, "full scan")
+	require.Equal(t, 2, res[0].Cost, "full scan")
 
 	// web is missing from two scans, but the second ended early: not gone.
 	partial := stubConnector{pages: [][]catalog.Observation{{obs(t, "R_1", "api")}}, err: errors.New("HTTP 502")}
 	onlyAPI := stubConnector{pages: [][]catalog.Observation{{obs(t, "R_1", "api")}}}
 	for i, c := range []stubConnector{onlyAPI, partial} {
-		if res, err := scanner(c).ScanOnce(ctx); err != nil || res[0].Gone != 0 || res[0].Complete != (i == 0) {
-			t.Fatalf("scan %d = %+v, %v", i, res, err)
-		}
+		res, err := scanner(c).ScanOnce(ctx)
+		require.NoError(t, err, "scan %d", i)
+		require.Zero(t, res[0].Gone, "scan %d", i)
+		require.Equal(t, i == 0, res[0].Complete, "scan %d", i)
 	}
-	if res, _ := scanner(onlyAPI).ScanOnce(ctx); res[0].Gone != 1 {
-		t.Errorf("second complete scan without web: %+v", res)
-	}
-	if list, _ := store.ListProjects(ctx, catalog.Filter{}); len(list) != 1 || list[0].Name != "api" {
-		t.Errorf("listed = %+v", list)
+	res, _ = scanner(onlyAPI).ScanOnce(ctx)
+	assert.Equal(t, 1, res[0].Gone, "second complete scan without web")
+	list, _ := store.ListProjects(ctx, catalog.Filter{})
+	if assert.Len(t, list, 1, "listed") {
+		assert.Equal(t, "api", list[0].Name, "listed")
 	}
 
 	// Another replica scanned acme within MinGap: left to it.
 	recent := scanner(full)
 	recent.MinGap = time.Hour
-	if res, err := recent.ScanOnce(ctx); err != nil || len(res) != 0 {
-		t.Errorf("scan within MinGap = %+v, %v", res, err)
-	}
+	res, err = recent.ScanOnce(ctx)
+	require.NoError(t, err, "scan within MinGap")
+	assert.Empty(t, res, "scan within MinGap")
 
 	// Another scan holds the lease: this one doesn't start.
 	release, _ := store.TryScanLease(ctx)
-	if _, err := scanner(full).ScanOnce(ctx); !errors.Is(err, ErrBusy) {
-		t.Errorf("concurrent scan: %v", err)
-	}
+	_, err = scanner(full).ScanOnce(ctx)
+	require.ErrorIs(t, err, ErrBusy, "concurrent scan")
 	release()
 }
 
@@ -419,34 +411,23 @@ func TestScannerLeastRecentFirst(t *testing.T) {
 	now := func() time.Time { clock = clock.Add(time.Second); return clock }
 	var order []string
 	s := Scanner{Store: store, Connectors: []Connector{nsConnector{namespaces: []string{"a", "b", "c"}, order: &order}}, Now: now}
-	if _, err := s.ScanOnce(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(order, ","); got != "a,b,c" {
-		t.Errorf("first scan order = %s", got)
-	}
+	_, err := s.ScanOnce(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "a,b,c", strings.Join(order, ","), "first scan order")
 	// a completes again later, as if the next scan was cut short after it.
-	if _, err := store.FinishScan(ctx, catalog.Scan{Connector: "github", Namespace: "a", StartedAt: now(), FinishedAt: now(), Complete: true}); err != nil {
-		t.Fatal(err)
-	}
+	_, err = store.FinishScan(ctx, catalog.Scan{Connector: "github", Namespace: "a", StartedAt: now(), FinishedAt: now(), Complete: true})
+	require.NoError(t, err)
 	order = nil
-	if _, err := s.ScanOnce(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(order, ","); got != "b,c,a" {
-		t.Errorf("order = %s, want b,c,a", got)
-	}
+	_, err = s.ScanOnce(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "b,c,a", strings.Join(order, ","), "order")
 	// b is cut short each time: it goes to the back, not first again.
-	if _, err := store.FinishScan(ctx, catalog.Scan{Connector: "github", Namespace: "b", StartedAt: now(), FinishedAt: now()}); err != nil {
-		t.Fatal(err)
-	}
+	_, err = store.FinishScan(ctx, catalog.Scan{Connector: "github", Namespace: "b", StartedAt: now(), FinishedAt: now()})
+	require.NoError(t, err)
 	order = nil
-	if _, err := s.ScanOnce(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(order, ","); got != "c,a,b" {
-		t.Errorf("order after b was cut short = %s, want c,a,b", got)
-	}
+	_, err = s.ScanOnce(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "c,a,b", strings.Join(order, ","), "order after b was cut short")
 }
 
 // cancelConnector ends the scan's context while listing cutAt, as the
@@ -474,25 +455,19 @@ func TestScannerCutShortKeepsUnreachedFirst(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	nc := nsConnector{namespaces: []string{"a", "b", "c"}, order: &order}
 	s := Scanner{Store: store, Connectors: []Connector{cancelConnector{nc, "a", cancel}}, Now: now}
-	if _, err := s.ScanOnce(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(order, ","); got != "a" {
-		t.Errorf("scan cut short in a listed %s, want a", got)
-	}
+	_, err := s.ScanOnce(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "a", strings.Join(order, ","), "scan cut short in a")
 	for _, ns := range []string{"b", "c"} {
-		if last, err := store.LastScans(t.Context(), "github", ns); err != nil || !last.Attempted.IsZero() {
-			t.Errorf("%s, never reached, recorded as attempted at %v (%v)", ns, last.Attempted, err)
-		}
+		last, err := store.LastScans(t.Context(), "github", ns)
+		require.NoError(t, err, ns)
+		assert.Zero(t, last.Attempted, "%s, never reached, recorded as attempted", ns)
 	}
 	order = nil
 	s.Connectors = []Connector{nc}
-	if _, err := s.ScanOnce(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(order, ","); got != "b,c,a" {
-		t.Errorf("next order = %s, want b,c,a", got)
-	}
+	_, err = s.ScanOnce(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "b,c,a", strings.Join(order, ","), "next order")
 }
 
 // A stopping rate-limit error says when to retry, in seconds or as the
@@ -505,19 +480,14 @@ func TestDecideRetryAfterMessage(t *testing.T) {
 		h := http.Header{}
 		h.Set("Retry-After", tc.retryAfter)
 		_, retry, err := decide(http.StatusForbidden, h, nil, nil, 1, nil)
-		if retry || err == nil || err.Error() != tc.want {
-			t.Errorf("Retry-After %q: retry = %v, err = %v; want %q", tc.retryAfter, retry, err, tc.want)
-		}
+		assert.False(t, retry, "Retry-After %q", tc.retryAfter)
+		assert.EqualError(t, err, tc.want, "Retry-After %q", tc.retryAfter)
 	}
 }
 
 func TestResetTime(t *testing.T) {
-	if got := resetTime("1700000000"); got != "2023-11-14T22:13:20Z" {
-		t.Errorf("resetTime = %s", got)
-	}
-	if got := resetTime(""); got != "" {
-		t.Errorf("resetTime(\"\") = %q", got)
-	}
+	assert.Equal(t, "2023-11-14T22:13:20Z", resetTime("1700000000"))
+	assert.Empty(t, resetTime(""))
 }
 
 // A server whose next page's cursor repeats (or is empty) would be listed
@@ -532,29 +502,27 @@ func TestGitHubListStopsOnRepeatedCursor(t *testing.T) {
 		{"an earlier cursor", []string{"a", "b", "a"}, 3},
 		{"an empty cursor", []string{""}, 1},
 	} {
-		f := &fakeGitHub{respond: func(n int, w http.ResponseWriter) bool {
-			cursor := tc.cursors[min(n, len(tc.cursors))-1]
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
-				"rateLimit": map[string]any{"cost": 1},
-				"organization": map[string]any{"repositories": map[string]any{
-					// Ends after 10 pages, so a listing that doesn't stop fails
-					// rather than hangs.
-					"pageInfo": map[string]any{"hasNextPage": n < 10, "endCursor": cursor},
-					"nodes":    []any{repoNode("R_"+fmt.Sprint(n), "r"+fmt.Sprint(n), nil)},
-				}},
-			}})
-			return true
-		}}
-		srv := httptest.NewServer(f)
-		gh := GitHub{ConnectorName: "github", API: srv.URL, Token: "tok", Orgs: []string{"acme"}, Sleep: noSleep}
-		_, err := gh.List(t.Context(), "acme", func([]catalog.Observation) error { return nil })
-		srv.Close()
-		if err == nil || !strings.Contains(err.Error(), "repeats or is empty") {
-			t.Errorf("%s: err = %v", tc.name, err)
-		}
-		if f.requests != tc.pages {
-			t.Errorf("%s: %d pages requested, want %d", tc.name, f.requests, tc.pages)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeGitHub{respond: func(n int, w http.ResponseWriter) bool {
+				cursor := tc.cursors[min(n, len(tc.cursors))-1]
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1},
+					"organization": map[string]any{"repositories": map[string]any{
+						// Ends after 10 pages, so a listing that doesn't stop fails
+						// rather than hangs.
+						"pageInfo": map[string]any{"hasNextPage": n < 10, "endCursor": cursor},
+						"nodes":    []any{repoNode("R_"+fmt.Sprint(n), "r"+fmt.Sprint(n), nil)},
+					}},
+				}})
+				return true
+			}}
+			srv := httptest.NewServer(f)
+			gh := GitHub{ConnectorName: "github", API: srv.URL, Token: "tok", Orgs: []string{"acme"}, Sleep: noSleep}
+			_, err := gh.List(t.Context(), "acme", func([]catalog.Observation) error { return nil })
+			srv.Close()
+			require.ErrorContains(t, err, "repeats or is empty")
+			assert.Equal(t, tc.pages, f.requests, "pages requested")
+		})
 	}
 }
 
@@ -567,13 +535,10 @@ func TestDecideBoundsErrors(t *testing.T) {
 		errs = append(errs, gqlError{Message: long})
 	}
 	_, retry, err := decide(http.StatusOK, http.Header{}, errs, nil, 1, nil)
-	if retry || err == nil {
-		t.Fatalf("retry = %v, err = %v", retry, err)
-	}
-	if !strings.HasSuffix(err.Error(), "; and 3 more") || !utf8.ValidString(err.Error()) {
-		t.Errorf("err ends %q", err.Error()[max(len(err.Error())-40, 0):])
-	}
-	if n, limit := len(err.Error()), maxGQLErrors*600+100; n > limit {
-		t.Errorf("err is %d bytes, over %d", n, limit)
-	}
+	require.False(t, retry)
+	require.Error(t, err)
+	tail := err.Error()[max(len(err.Error())-40, 0):]
+	assert.True(t, strings.HasSuffix(err.Error(), "; and 3 more"), "err ends %q", tail)
+	assert.True(t, utf8.ValidString(err.Error()), "err ends %q", tail)
+	assert.LessOrEqual(t, len(err.Error()), maxGQLErrors*600+100, "err length")
 }

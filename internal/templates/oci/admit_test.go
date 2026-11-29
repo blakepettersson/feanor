@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/blakepettersson/feanor/internal/templates"
 )
@@ -14,9 +16,7 @@ func TestAdmit(t *testing.T) {
 	tag := func(raw string) reference {
 		t.Helper()
 		r := parseRef(raw)
-		if r.parseErr != nil {
-			t.Fatal(r.parseErr)
-		}
+		require.NoError(t, r.parseErr)
 		return r
 	}
 	pinned := tag(repo + "@sha256:" + strings.Repeat("a", 64))
@@ -46,8 +46,11 @@ func TestAdmit(t *testing.T) {
 		{"another repository's name, pinned and verified", tag("registry.test/acme/impostor@sha256:" + strings.Repeat("a", 64)), true, false, "they must match"},
 	} {
 		cache, err := admit(tc.r, svc, tc.verifying)
-		if cache != tc.cache || (err == nil) != (tc.wantErr == "") || err != nil && !strings.Contains(err.Error(), tc.wantErr) {
-			t.Errorf("%s: cache %v, err %v; want cache %v, err containing %q", tc.name, cache, err, tc.cache, tc.wantErr)
+		assert.Equal(t, tc.cache, cache, "%s: cache", tc.name)
+		if tc.wantErr == "" {
+			assert.NoError(t, err, "%s", tc.name)
+		} else {
+			assert.ErrorContains(t, err, tc.wantErr, "%s", tc.name)
 		}
 	}
 }
@@ -58,16 +61,12 @@ func TestManifestShapes(t *testing.T) {
 	}
 	good := layer(layerMediaType, 100)
 
-	if err := checkManifest(ocispec.Descriptor{MediaType: ocispec.MediaTypeImageManifest, Size: maxManifestBytes}); err != nil {
-		t.Errorf("a manifest at the limit: %v", err)
-	}
+	require.NoError(t, checkManifest(ocispec.Descriptor{MediaType: ocispec.MediaTypeImageManifest, Size: maxManifestBytes}), "a manifest at the limit")
 	for _, d := range []ocispec.Descriptor{
 		{MediaType: ocispec.MediaTypeImageIndex, Size: 10},
 		{MediaType: ocispec.MediaTypeImageManifest, Size: maxManifestBytes + 1},
 	} {
-		if err := checkManifest(d); err == nil {
-			t.Errorf("checkManifest accepted %+v", d)
-		}
+		require.Error(t, checkManifest(d), "checkManifest accepted %+v", d)
 	}
 
 	for _, tc := range []struct {
@@ -83,18 +82,19 @@ func TestManifestShapes(t *testing.T) {
 		{"uncompressed layer", ocispec.Manifest{ArtifactType: ArtifactType, Layers: []ocispec.Descriptor{layer(ocispec.MediaTypeImageLayer, 3)}}, "exactly one"},
 		{"layer over the limit", ocispec.Manifest{ArtifactType: ArtifactType, Layers: []ocispec.Descriptor{layer(layerMediaType, maxLayerBytes+1)}}, "the limit is 16 MiB"},
 	} {
-		got, err := templateLayer(tc.m)
-		switch {
-		case tc.wantErr == "" && (err != nil || got.Size != good.Size):
-			t.Errorf("%s: %+v, %v", tc.name, got, err)
-		case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
-			t.Errorf("%s: %v, want %q", tc.name, err, tc.wantErr)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := templateLayer(tc.m)
+			if tc.wantErr == "" {
+				if assert.NoError(t, err) {
+					assert.Equal(t, good.Size, got.Size)
+				}
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+		})
 	}
 
-	if err := checkReferrer(ocispec.Descriptor{Size: maxManifestBytes + 1}); err == nil {
-		t.Error("checkReferrer accepted an oversized referrer")
-	}
+	require.Error(t, checkReferrer(ocispec.Descriptor{Size: maxManifestBytes + 1}), "checkReferrer accepted an oversized referrer")
 	bundle := layer(bundleArtifactType, 2048)
 	for _, tc := range []struct {
 		name string
@@ -106,8 +106,11 @@ func TestManifestShapes(t *testing.T) {
 		{"another media type", ocispec.Manifest{Layers: []ocispec.Descriptor{good}}, false},
 		{"over the limit", ocispec.Manifest{Layers: []ocispec.Descriptor{layer(bundleArtifactType, maxBundleBytes+1)}}, false},
 	} {
-		if _, err := bundleLayer(tc.m); (err == nil) != tc.ok {
-			t.Errorf("%s: %v", tc.name, err)
+		_, err := bundleLayer(tc.m)
+		if tc.ok {
+			assert.NoError(t, err, "%s", tc.name)
+		} else {
+			assert.Error(t, err, "%s", tc.name)
 		}
 	}
 }

@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"go.yaml.in/yaml/v3"
 )
 
@@ -15,9 +18,7 @@ import (
 // make a fresh install serve nothing, or trust too much.
 func TestDeployTrustPolicy(t *testing.T) {
 	manifest, err := os.ReadFile(filepath.Join("..", "..", "..", "deploy", "k8s", "feanor.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var policy string
 	for doc := range strings.SplitSeq(string(manifest), "\n---\n") {
 		var cm struct {
@@ -29,20 +30,13 @@ func TestDeployTrustPolicy(t *testing.T) {
 			policy = cm.Data["trust.yaml"]
 		}
 	}
-	if policy == "" {
-		t.Fatal("no feanor-trust ConfigMap with trust.yaml in deploy/k8s/feanor.yaml")
-	}
+	require.NotEmpty(t, policy, "no feanor-trust ConfigMap with trust.yaml in deploy/k8s/feanor.yaml")
 	path := filepath.Join(t.TempDir(), "trust.yaml")
-	if err := os.WriteFile(path, []byte(policy), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(policy), 0o600))
 	p, err := LoadPolicy(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(p.Signers) != 1 || p.Signers[0].Issuer != "https://token.actions.githubusercontent.com" {
-		t.Fatalf("signers = %+v", p.Signers)
-	}
+	require.NoError(t, err)
+	require.Len(t, p.Signers, 1)
+	require.Equal(t, "https://token.actions.githubusercontent.com", p.Signers[0].Issuer)
 	subject := regexp.MustCompile(p.Signers[0].SubjectRegExp)
 	const workflows = "https://github.com/blakepettersson/feanor/.github/workflows/"
 	for s, want := range map[string]bool{
@@ -53,8 +47,6 @@ func TestDeployTrustPolicy(t *testing.T) {
 		"https://github.com/someone/feanor/.github/workflows/release.yml@refs/tags/v0.1.0":                              false,
 		"https://evil.example/https://github.com/blakepettersson/feanor/.github/workflows/release.yml@refs/tags/v0.1.0": false, // anchored at the start
 	} {
-		if got := subject.MatchString(s); got != want {
-			t.Errorf("%s: trusted %v, want %v", s, got, want)
-		}
+		assert.Equal(t, want, subject.MatchString(s), "%s: trusted", s)
 	}
 }

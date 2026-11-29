@@ -14,6 +14,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/Masterminds/sprig/v3"
 
 	"github.com/blakepettersson/feanor/internal/templates"
@@ -30,36 +33,23 @@ func sample() []templates.File {
 
 func TestReproducible(t *testing.T) {
 	a, err := Build(sample())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	reversed := sample()
 	slices.Reverse(reversed)
 	b, err := Build(reversed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(a.Bytes, b.Bytes) || a.Digest != b.Digest {
-		t.Errorf("input order changed the archive: %s vs %s", a.Digest, b.Digest)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, a.Bytes, b.Bytes, "input order changed the archive")
+	assert.Equal(t, a.Digest, b.Digest, "input order changed the digest")
 	changed := sample()
 	changed[0].Content = []byte("# demo!\n")
 	c, err := Build(changed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.Digest == a.Digest {
-		t.Error("different content gave the same digest")
-	}
+	require.NoError(t, err)
+	assert.NotEqual(t, a.Digest, c.Digest, "different content gave the same digest")
 	flipped := sample()
 	flipped[0].Executable = true
 	d, err := Build(flipped)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if d.Digest == a.Digest {
-		t.Error("an executable bit didn't change the digest")
-	}
+	require.NoError(t, err)
+	assert.NotEqual(t, a.Digest, d.Digest, "an executable bit didn't change the digest")
 }
 
 // TestDigestIsStable pins the bytes. If it fails after a Go upgrade, Go's
@@ -70,26 +60,17 @@ func TestReproducible(t *testing.T) {
 func TestDigestIsStable(t *testing.T) {
 	const want = "sha256:859e9ab2146514f309de82d17be55f1ba019d34e6df6d4eef49d1aa0d87f1357"
 	a, err := Build(sample())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a.Digest != want {
-		t.Errorf("digest = %s, want %s", a.Digest, want)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, want, a.Digest)
 }
 
 func TestEntries(t *testing.T) {
 	a, err := Build(sample())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	zr, err := gzip.NewReader(bytes.NewReader(a.Bytes))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if zr.Name != "" || !zr.ModTime.IsZero() {
-		t.Errorf("gzip header carries name %q, time %v", zr.Name, zr.ModTime)
-	}
+	require.NoError(t, err)
+	assert.Empty(t, zr.Name, "gzip header name")
+	assert.True(t, zr.ModTime.IsZero(), "gzip header time %v", zr.ModTime)
 	tr := tar.NewReader(zr)
 	type got struct {
 		name    string
@@ -102,16 +83,15 @@ func TestEntries(t *testing.T) {
 		if errors.Is(err, io.EOF) {
 			break
 		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		if h.ModTime.Unix() != 0 || h.Uid != 0 || h.Gid != 0 || h.Uname != "" || h.Gname != "" || len(h.PAXRecords) != 0 {
-			t.Errorf("%s: time %v, owner %d:%d %q:%q, pax %v", h.Name, h.ModTime, h.Uid, h.Gid, h.Uname, h.Gname, h.PAXRecords)
-		}
+		require.NoError(t, err)
+		assert.Zero(t, h.ModTime.Unix(), "%s: time", h.Name)
+		assert.Zero(t, h.Uid, "%s: uid", h.Name)
+		assert.Zero(t, h.Gid, "%s: gid", h.Name)
+		assert.Empty(t, h.Uname, "%s: uname", h.Name)
+		assert.Empty(t, h.Gname, "%s: gname", h.Name)
+		assert.Empty(t, h.PAXRecords, "%s: pax", h.Name)
 		body, err := io.ReadAll(tr)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		entries = append(entries, got{h.Name, h.Mode, string(body)})
 	}
 	want := []got{
@@ -124,9 +104,7 @@ func TestEntries(t *testing.T) {
 		{"scripts/", 0o755, ""},
 		{"scripts/run.sh", 0o755, "#!/bin/sh\necho hi\n"},
 	}
-	if !slices.Equal(entries, want) {
-		t.Errorf("entries:\n got %v\nwant %v", entries, want)
-	}
+	assert.Equal(t, want, entries)
 }
 
 // TestUnpacksWithTar unpacks with the system tar, as the caller's one-liner
@@ -137,34 +115,23 @@ func TestUnpacksWithTar(t *testing.T) {
 		t.Skip("no tar on this machine")
 	}
 	a, err := Build(sample())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	dir := t.TempDir()
 	archive := filepath.Join(t.TempDir(), "p.tar.gz")
-	if err := os.WriteFile(archive, a.Bytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := exec.CommandContext(t.Context(), tarBin, "-xmzf", archive, "-C", dir).CombinedOutput(); err != nil {
-		t.Fatalf("tar: %v: %s", err, out)
-	}
+	require.NoError(t, os.WriteFile(archive, a.Bytes, 0o600))
+	out, err := exec.CommandContext(t.Context(), tarBin, "-xmzf", archive, "-C", dir).CombinedOutput()
+	require.NoError(t, err, "tar: %s", out)
 	for _, f := range sample() {
 		p := filepath.Join(dir, filepath.FromSlash(f.Path))
 		body, err := os.ReadFile(p)
-		if err != nil || !bytes.Equal(body, f.Content) {
-			t.Errorf("%s: %q, %v", f.Path, body, err)
+		require.NoError(t, err, f.Path)
+		if !assert.Equal(t, f.Content, body, f.Path) {
 			continue
 		}
 		fi, err := os.Stat(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if isExec := fi.Mode()&0o100 != 0; isExec != f.Executable {
-			t.Errorf("%s: executable %v, want %v", f.Path, isExec, f.Executable)
-		}
-		if fi.ModTime().Unix() == 0 {
-			t.Errorf("%s: tar -m should leave the unpack time, got the epoch", f.Path)
-		}
+		require.NoError(t, err)
+		assert.Equal(t, f.Executable, fi.Mode()&0o100 != 0, "%s: executable", f.Path)
+		assert.NotZero(t, fi.ModTime().Unix(), "%s: tar -m should leave the unpack time, got the epoch", f.Path)
 	}
 }
 
@@ -172,24 +139,16 @@ func TestUnpacksWithTar(t *testing.T) {
 // template, rendered, then built twice.
 func TestBundlesARealTemplate(t *testing.T) {
 	tmpl, err := templates.LoadDir(filepath.Join("..", "..", "templates", "go-service"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	r, err := templates.Render(tmpl, map[string]any{"name": "billing-api", "owner": "payments"}, sprig.HermeticTxtFuncMap())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	a, err := Build(r.Files)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	b, err := Build(r.Files)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a.Digest != b.Digest || !strings.HasPrefix(a.Digest, "sha256:") || len(a.Digest) != len("sha256:")+64 {
-		t.Errorf("digests %s, %s", a.Digest, b.Digest)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, a.Digest, b.Digest)
+	assert.True(t, strings.HasPrefix(a.Digest, "sha256:"), "digest %s", a.Digest)
+	assert.Len(t, a.Digest, len("sha256:")+64)
 }
 
 func TestRefuses(t *testing.T) {
@@ -247,9 +206,8 @@ func TestRefuses(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := Build(tc.files)
-			if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("err = %v, want ErrInvalid with %q", err, tc.want)
-			}
+			require.ErrorIs(t, err, ErrInvalid)
+			assert.ErrorContains(t, err, tc.want)
 		})
 	}
 }
@@ -270,13 +228,9 @@ func TestNamesEveryClashingFile(t *testing.T) {
 				files = append(files, templates.File{Path: p})
 			}
 			_, err := Build(files)
-			if !errors.Is(err, ErrInvalid) {
-				t.Fatalf("err = %v, want ErrInvalid", err)
-			}
+			require.ErrorIs(t, err, ErrInvalid)
 			for _, w := range tc.want {
-				if !strings.Contains(err.Error(), w+":") {
-					t.Errorf("err = %v, want it to name %s", err, w)
-				}
+				assert.ErrorContains(t, err, w+":")
 			}
 		})
 	}
@@ -284,7 +238,7 @@ func TestNamesEveryClashingFile(t *testing.T) {
 
 func TestListsEveryProblem(t *testing.T) {
 	_, err := Build([]templates.File{{Path: "/abs"}, {Path: "x/.git/config"}, {Path: "ok"}})
-	if err == nil || !strings.Contains(err.Error(), "/abs") || !strings.Contains(err.Error(), ".git") {
-		t.Errorf("err = %v, want both problems", err)
-	}
+	require.Error(t, err)
+	require.ErrorContains(t, err, "/abs")
+	assert.ErrorContains(t, err, ".git")
 }

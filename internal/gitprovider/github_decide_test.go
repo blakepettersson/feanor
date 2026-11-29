@@ -6,6 +6,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // CreateRepository's decisions, without a server; the httptest cases in
@@ -33,10 +36,19 @@ func TestCreateFailure(t *testing.T) {
 		{"unreadable success", http.StatusCreated, errors.New("bad JSON"), false, "unclear whether"},
 		{"forbidden", http.StatusForbidden, errors.New("403"), false, "create repo: 403"},
 	} {
-		err := createFailure(tc.status, tc.err, "svc")
-		if (err == nil) != (tc.want == "") || (err != nil && !strings.Contains(err.Error(), tc.want)) || errors.Is(err, ErrRepoExists) != tc.exists {
-			t.Errorf("%s: %v, want %q (exists %v)", tc.name, err, tc.want, tc.exists)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			err := createFailure(tc.status, tc.err, "svc")
+			if tc.want == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.want)
+			}
+			if tc.exists {
+				assert.ErrorIs(t, err, ErrRepoExists)
+			} else {
+				assert.NotErrorIs(t, err, ErrRepoExists)
+			}
+		})
 	}
 }
 
@@ -54,8 +66,7 @@ func TestBranchRetry(t *testing.T) {
 		{0, 0, 0, false},
 	} {
 		wait, again := branchRetry(tc.attempt, tc.status)
-		if wait != tc.wait || again != tc.again {
-			t.Errorf("attempt %d, status %d: %v, %v; want %v, %v", tc.attempt, tc.status, wait, again, tc.wait, tc.again)
-		}
+		assert.Equal(t, tc.wait, wait, "attempt %d, status %d: wait", tc.attempt, tc.status)
+		assert.Equal(t, tc.again, again, "attempt %d, status %d: again", tc.attempt, tc.status)
 	}
 }

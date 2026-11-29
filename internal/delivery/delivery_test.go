@@ -1,11 +1,11 @@
 package delivery
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +17,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/blakepettersson/feanor/internal/bundle"
 	"github.com/blakepettersson/feanor/internal/gitprovider"
@@ -117,12 +120,9 @@ func (s *server) settled(n int) ([]map[string]any, []string) {
 func (s *server) create(dir, preview string) *gitprovider.Download {
 	s.t.Helper()
 	repo, err := s.client.CreateRepository(s.t.Context(), templates.RepoSpec{Name: "ledger"}, sampleFiles(), gitprovider.Options{Directory: dir, Preview: preview, CreatedBy: "dev"})
-	if err != nil {
-		s.t.Fatal(err)
-	}
-	if repo.Download == nil || repo.URL != "" {
-		s.t.Fatalf("repo = %+v", repo)
-	}
+	require.NoError(s.t, err)
+	require.NotNil(s.t, repo.Download, "repo = %+v", repo)
+	require.Empty(s.t, repo.URL, "repo = %+v", repo)
 	return repo.Download
 }
 
@@ -130,9 +130,7 @@ func get(t *testing.T, url string) (int, string) {
 	t.Helper()
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, url, http.NoBody)
 	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(body)
@@ -142,24 +140,21 @@ func TestDownloadOnce(t *testing.T) {
 	s := newServer(t)
 	d := s.create("/code", "pv2_a")
 	want, _ := bundle.Build(sampleFiles())
-	if d.Digest != want.Digest || !d.ExpiresAt.Equal(t0.Add(time.Hour)) || !strings.HasPrefix(d.URL, s.srv.URL+"/deliveries/") {
-		t.Fatalf("download = %+v", d)
-	}
+	require.Equal(t, want.Digest, d.Digest, "download = %+v", d)
+	require.True(t, d.ExpiresAt.Equal(t0.Add(time.Hour)), "download = %+v", d)
+	require.True(t, strings.HasPrefix(d.URL, s.srv.URL+"/deliveries/"), "download = %+v", d)
 	code, body := get(t, d.URL)
-	if code != http.StatusOK || body != string(want.Bytes) {
-		t.Fatalf("first download: %d, %d bytes", code, len(body))
-	}
+	require.Equal(t, http.StatusOK, code, "first download")
+	require.Equal(t, string(want.Bytes), body, "first download")
 	audited, registered := s.settled(1)
-	if code, body := get(t, d.URL); code != http.StatusGone || !strings.Contains(body, "already used") {
-		t.Errorf("second download: %d %q", code, body)
-	}
-	if len(audited) != 1 || audited[0]["completed"] != true {
-		t.Errorf("audit = %v", audited)
+	code, body = get(t, d.URL)
+	assert.Equal(t, http.StatusGone, code, "second download")
+	assert.Contains(t, body, "already used", "second download")
+	if assert.Len(t, audited, 1) {
+		assert.Equal(t, true, audited[0]["completed"], "audit = %v", audited)
 	}
 	// The completed download registered the project, for who made the link.
-	if len(registered) != 1 || registered[0] != "dev" {
-		t.Errorf("registered = %v", registered)
-	}
+	assert.Equal(t, []string{"dev"}, registered)
 }
 
 func TestRegisterFailureStillDelivers(t *testing.T) {
@@ -167,11 +162,11 @@ func TestRegisterFailureStillDelivers(t *testing.T) {
 	s.setRegister(errors.New("name taken while it was downloading"))
 	d := s.create("/code", "pv2_reg")
 	// The caller gets the project; the failure is in the audit log.
-	if code, _ := get(t, d.URL); code != http.StatusOK {
-		t.Fatalf("download: %d", code)
-	}
-	if audited, _ := s.settled(1); len(audited) != 1 || audited[0]["register_error"] != "name taken while it was downloading" {
-		t.Errorf("audit = %v", audited)
+	code, _ := get(t, d.URL)
+	require.Equal(t, http.StatusOK, code, "download")
+	audited, _ := s.settled(1)
+	if assert.Len(t, audited, 1) {
+		assert.Equal(t, "name taken while it was downloading", audited[0]["register_error"])
 	}
 }
 
@@ -180,40 +175,33 @@ func TestHeadDoesNotUseTheLink(t *testing.T) {
 	d := s.create("/code", "pv2_head")
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodHead, d.URL, http.NoBody)
 	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusMethodNotAllowed || resp.Header.Get("Allow") != http.MethodGet {
-		t.Errorf("HEAD: %d, Allow %q", resp.StatusCode, resp.Header.Get("Allow"))
-	}
-	if code, _ := get(t, d.URL); code != http.StatusOK {
-		t.Errorf("GET after HEAD: %d", code)
-	}
+	assert.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode, "HEAD")
+	assert.Equal(t, http.MethodGet, resp.Header.Get("Allow"), "HEAD: Allow")
+	code, _ := get(t, d.URL)
+	assert.Equal(t, http.StatusOK, code, "GET after HEAD")
 }
 
 func TestDownloadRefusals(t *testing.T) {
 	s := newServer(t)
 	expired := s.create("/code", "pv2_expired")
 	s.advance(time.Hour)
-	if code, body := get(t, expired.URL); code != http.StatusGone || !strings.Contains(body, "expired") {
-		t.Errorf("expired: %d %q", code, body)
-	}
+	code, body := get(t, expired.URL)
+	assert.Equal(t, http.StatusGone, code, "expired")
+	assert.Contains(t, body, "expired")
 
-	if code, _ := get(t, s.srv.URL+"/deliveries/short"); code != http.StatusNotFound {
-		t.Errorf("malformed handle: %d", code)
-	}
-	if code, _ := get(t, s.srv.URL+"/deliveries/"+newHandle()); code != http.StatusNotFound {
-		t.Errorf("unknown handle: %d", code)
-	}
+	code, _ = get(t, s.srv.URL+"/deliveries/short")
+	assert.Equal(t, http.StatusNotFound, code, "malformed handle")
+	code, _ = get(t, s.srv.URL+"/deliveries/"+newHandle())
+	assert.Equal(t, http.StatusNotFound, code, "unknown handle")
 
 	// Two creates of one preview (two people can share a preview ID) get a
 	// link each; neither cancels the other.
 	first := s.create("/code", "pv2_same")
 	second := s.create("/code", "pv2_same")
-	if code, _ := get(t, first.URL); code != http.StatusOK {
-		t.Errorf("the first of two links: %d", code)
-	}
+	code, _ = get(t, first.URL)
+	assert.Equal(t, http.StatusOK, code, "the first of two links")
 
 	// The template's files changed since create: the digest no longer matches.
 	s.setFiles(func() ([]templates.File, error) {
@@ -221,33 +209,33 @@ func TestDownloadRefusals(t *testing.T) {
 		f[0].Content = []byte("# changed\n")
 		return f, nil
 	})
-	if code, body := get(t, second.URL); code != http.StatusConflict || !strings.Contains(body, "no longer matches") {
-		t.Errorf("changed files: %d %q", code, body)
-	}
+	code, body = get(t, second.URL)
+	assert.Equal(t, http.StatusConflict, code, "changed files")
+	assert.Contains(t, body, "no longer matches", "changed files")
 	s.setFiles(func() ([]templates.File, error) { return nil, context.DeadlineExceeded })
-	if code, body := get(t, second.URL); code != http.StatusServiceUnavailable || !strings.Contains(body, "run the command again") {
-		t.Errorf("render timed out: %d %q", code, body)
-	}
+	code, body = get(t, second.URL)
+	assert.Equal(t, http.StatusServiceUnavailable, code, "render timed out")
+	assert.Contains(t, body, "run the command again", "render timed out")
 	s.setFiles(func() ([]templates.File, error) {
 		return nil, fmt.Errorf("%w: the previewed build is no longer available", ErrStale)
 	})
-	if code, body := get(t, second.URL); code != http.StatusConflict || !strings.Contains(body, "no longer available") || !strings.Contains(body, "preview it again") {
-		t.Errorf("stale preview: %d %q", code, body)
-	}
+	code, body = get(t, second.URL)
+	assert.Equal(t, http.StatusConflict, code, "stale preview")
+	assert.Contains(t, body, "no longer available", "stale preview")
+	assert.Contains(t, body, "preview it again", "stale preview")
 	// Anything else may pass (the catalog briefly down): run it again.
 	s.setFiles(func() ([]templates.File, error) { return nil, errors.New("catalog: connection reset") })
-	if code, body := get(t, second.URL); code != http.StatusServiceUnavailable || !strings.Contains(body, "run the command again") || strings.Contains(body, "connection reset") {
-		t.Errorf("transient error: %d %q", code, body)
-	}
+	code, body = get(t, second.URL)
+	assert.Equal(t, http.StatusServiceUnavailable, code, "transient error")
+	assert.Contains(t, body, "run the command again", "transient error")
+	assert.NotContains(t, body, "connection reset", "transient error")
 	// A failed download doesn't use the link up, or register anything.
 	_, before := s.settled(1) // the first of the two links, above
 	s.setFiles(func() ([]templates.File, error) { return sampleFiles(), nil })
-	if code, _ := get(t, second.URL); code != http.StatusOK {
-		t.Errorf("retry after failures: %d", code)
-	}
-	if _, after := s.settled(2); len(after) != len(before)+1 {
-		t.Errorf("registered %d times for one completed download", len(after)-len(before))
-	}
+	code, _ = get(t, second.URL)
+	assert.Equal(t, http.StatusOK, code, "retry after failures")
+	_, after := s.settled(2)
+	assert.Len(t, after, len(before)+1, "registered more than once for one completed download")
 }
 
 func TestCap(t *testing.T) {
@@ -260,18 +248,14 @@ func TestCap(t *testing.T) {
 	}
 	// A downloaded link still counts until it expires, so creating and
 	// downloading in a loop can't grow the store past the cap.
-	if code, _ := get(t, first.URL); code != http.StatusOK {
-		t.Fatalf("download: %d", code)
-	}
+	code, _ := get(t, first.URL)
+	require.Equal(t, http.StatusOK, code, "download")
 	_, err := s.client.CreateRepository(t.Context(), templates.RepoSpec{Name: "ledger"}, sampleFiles(), gitprovider.Options{Directory: "/code", Preview: "pv2_4"})
-	if !errors.Is(err, ErrTooManyDeliveries) {
-		t.Fatalf("over the cap: %v", err)
-	}
+	require.ErrorIs(t, err, ErrTooManyDeliveries, "over the cap")
 	// Expired links don't count.
 	s.advance(time.Hour)
-	if _, err := s.client.CreateRepository(t.Context(), templates.RepoSpec{Name: "ledger"}, sampleFiles(), gitprovider.Options{Directory: "/code", Preview: "pv2_4"}); err != nil {
-		t.Errorf("after expiry: %v", err)
-	}
+	_, err = s.client.CreateRepository(t.Context(), templates.RepoSpec{Name: "ledger"}, sampleFiles(), gitprovider.Options{Directory: "/code", Preview: "pv2_4"})
+	assert.NoError(t, err, "after expiry")
 }
 
 func TestPlan(t *testing.T) {
@@ -279,17 +263,16 @@ func TestPlan(t *testing.T) {
 	spec := templates.RepoSpec{Name: "ledger", Teams: []templates.TeamAccess{{Name: "payments", Permission: "maintain"}}}
 	d, err := c.Plan(t.Context(), spec, sampleFiles(), gitprovider.Options{Directory: "~/code/"})
 	want, _ := bundle.Build(sampleFiles())
-	if err != nil || d.Location != "~/code/ledger on your machine" || d.ArchiveDigest != want.Digest || len(d.Warnings) != 1 {
-		t.Errorf("plan = %+v, %v", d, err)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "~/code/ledger on your machine", d.Location)
+	assert.Equal(t, want.Digest, d.ArchiveDigest)
+	assert.Len(t, d.Warnings, 1)
 	for _, dir := range []string{"", "code", "./code", "C:\\code", "/code\n/x", "~user/code"} {
-		if _, err := c.Plan(t.Context(), spec, sampleFiles(), gitprovider.Options{Directory: dir}); !errors.Is(err, ErrBadDirectory) {
-			t.Errorf("directory %q: %v", dir, err)
-		}
+		_, err := c.Plan(t.Context(), spec, sampleFiles(), gitprovider.Options{Directory: dir})
+		require.ErrorIs(t, err, ErrBadDirectory, "directory %q", dir)
 	}
-	if _, err := c.Plan(t.Context(), spec, []templates.File{{Path: "../x"}}, gitprovider.Options{Directory: "/code"}); !errors.Is(err, bundle.ErrInvalid) {
-		t.Errorf("unbundlable files: %v", err)
-	}
+	_, err = c.Plan(t.Context(), spec, []templates.File{{Path: "../x"}}, gitprovider.Options{Directory: "/code"})
+	assert.ErrorIs(t, err, bundle.ErrInvalid, "unbundlable files")
 }
 
 // runCommand runs a download's one-liner with sh, as the caller's agent
@@ -319,33 +302,28 @@ func TestCommandUnpacksAndCommits(t *testing.T) {
 	home := t.TempDir()
 	d := s.create("~/code/new", "pv2_cmd")
 	out, err := runCommand(t, home, d.Command, true)
-	if err != nil {
-		t.Fatalf("command: %v\n%s", err, out)
-	}
+	require.NoError(t, err, "command\n%s", out)
 	project := filepath.Join(home, "code", "new", "ledger")
-	if !strings.Contains(out, "Created "+project) {
-		t.Errorf("output %q", out)
-	}
+	assert.Contains(t, out, "Created "+project, "output")
 	for _, f := range sampleFiles() {
 		got, err := os.ReadFile(filepath.Join(project, filepath.FromSlash(f.Path)))
-		if err != nil || !bytes.Equal(got, f.Content) {
-			t.Errorf("%s: %q, %v", f.Path, got, err)
-		}
+		require.NoError(t, err, f.Path)
+		assert.Equal(t, f.Content, got, f.Path)
 	}
-	if fi, err := os.Stat(filepath.Join(project, "scripts", "run.sh")); err != nil || fi.Mode()&0o100 == 0 {
-		t.Errorf("run.sh not executable: %v", err)
+	fi, err := os.Stat(filepath.Join(project, "scripts", "run.sh"))
+	if assert.NoError(t, err, "run.sh") {
+		assert.NotZero(t, fi.Mode()&0o100, "run.sh not executable")
 	}
 	// Every file is committed, even one the template's .gitignore skips.
 	ls, err := exec.CommandContext(t.Context(), "git", "-C", project, "ls-files").Output()
-	if err != nil || !strings.Contains(string(ls), "scripts/run.sh") || !strings.Contains(string(ls), "README.md") {
-		t.Errorf("committed files: %q, %v", ls, err)
-	}
+	require.NoError(t, err, "committed files")
+	assert.Contains(t, string(ls), "scripts/run.sh", "committed files")
+	assert.Contains(t, string(ls), "README.md", "committed files")
 
 	// The same directory again: mkdir stops it, and nothing is overwritten.
 	again := s.create("~/code/new", "pv2_cmd_again")
-	if out, err := runCommand(t, home, again.Command, true); err == nil {
-		t.Errorf("an existing project wasn't refused:\n%s", out)
-	}
+	out, err = runCommand(t, home, again.Command, true)
+	assert.Error(t, err, "an existing project wasn't refused:\n%s", out)
 }
 
 func TestCommandQuotesHostileDirectories(t *testing.T) {
@@ -369,20 +347,16 @@ func TestCommandQuotesHostileDirectories(t *testing.T) {
 			}
 			d := s.create(target, "pv2_"+dir)
 			out, err := runCommand(t, home, d.Command, true)
-			if err != nil {
-				t.Fatalf("command: %v\n%s", err, out)
-			}
+			require.NoError(t, err, "command\n%s", out)
 			literal := target
 			if strings.HasPrefix(target, "~/") {
 				literal = filepath.Join(home, target[2:])
 			}
-			if _, err := os.Stat(filepath.Join(literal, "ledger", "README.md")); err != nil {
-				t.Errorf("project not at the literal path %q: %v\n%s", literal, err, out)
-			}
+			_, err = os.Stat(filepath.Join(literal, "ledger", "README.md"))
+			require.NoError(t, err, "project not at the literal path %q\n%s", literal, out)
 			for _, d := range []string{home, base, filepath.Dir(literal)} {
-				if _, err := os.Stat(filepath.Join(d, "PWNED")); err == nil {
-					t.Errorf("the directory ran a command")
-				}
+				_, err := os.Stat(filepath.Join(d, "PWNED"))
+				assert.ErrorIs(t, err, fs.ErrNotExist, "the directory ran a command")
 			}
 		})
 	}
@@ -393,12 +367,10 @@ func TestCommandRefusesAWrongDigest(t *testing.T) {
 	home := t.TempDir()
 	d := s.create("~/code", "pv2_digest")
 	bad := Command(d.URL, "sha256:"+strings.Repeat("0", 64), "~/code", "ledger")
-	if out, err := runCommand(t, home, bad, true); err == nil {
-		t.Fatalf("a wrong digest wasn't refused:\n%s", out)
-	}
-	if _, err := os.Stat(filepath.Join(home, "code", "ledger")); err == nil {
-		t.Error("the project directory was made before the digest check")
-	}
+	out, err := runCommand(t, home, bad, true)
+	require.Error(t, err, "a wrong digest wasn't refused:\n%s", out)
+	_, err = os.Stat(filepath.Join(home, "code", "ledger"))
+	assert.ErrorIs(t, err, fs.ErrNotExist, "the project directory was made before the digest check")
 }
 
 func TestCommandWithoutGitIdentity(t *testing.T) {
@@ -406,56 +378,43 @@ func TestCommandWithoutGitIdentity(t *testing.T) {
 	home := t.TempDir()
 	d := s.create("~/code", "pv2_noid")
 	out, err := runCommand(t, home, d.Command, false)
-	if err == nil {
-		t.Fatalf("committed without an identity:\n%s", out)
-	}
-	if _, err := os.Stat(filepath.Join(home, "code", "ledger", "README.md")); err != nil {
-		t.Errorf("files should be in place when the commit fails: %v", err)
-	}
+	require.Error(t, err, "committed without an identity:\n%s", out)
+	_, err = os.Stat(filepath.Join(home, "code", "ledger", "README.md"))
+	assert.NoError(t, err, "files should be in place when the commit fails")
 }
 
 func TestMemoryStore(t *testing.T) {
 	ctx := t.Context()
 	s := NewMemoryStore()
 	put := func(h, preview string, expires time.Time) {
-		if err := s.PutDelivery(ctx, Delivery{HandleHash: h, PreviewID: preview, CreatedAt: t0, ExpiresAt: expires}); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, s.PutDelivery(ctx, Delivery{HandleHash: h, PreviewID: preview, CreatedAt: t0, ExpiresAt: expires}))
 	}
 	put("a", "p1", t0.Add(time.Hour))
 	put("b", "p2", t0.Add(time.Hour))
 	put("c", "p1", t0.Add(time.Hour)) // the same preview: a second link, a kept
-	if _, err := s.GetDelivery(ctx, "a"); err != nil {
-		t.Errorf("a: %v", err)
-	}
-	if n, _ := s.CountUnexpired(ctx, t0); n != 3 {
-		t.Errorf("unexpired = %d", n)
-	}
-	if err := s.MarkUsed(ctx, "b", t0.Add(time.Minute), time.Time{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.MarkUsed(ctx, "b", t0.Add(2*time.Minute), time.Time{}); err != nil {
-		t.Fatal(err)
-	}
-	if d, _ := s.GetDelivery(ctx, "b"); !d.UsedAt.Equal(t0.Add(time.Minute)) {
-		t.Errorf("used at %v, want the first time", d.UsedAt)
-	}
+	_, err := s.GetDelivery(ctx, "a")
+	require.NoError(t, err, "a")
+	n, _ := s.CountUnexpired(ctx, t0)
+	assert.Equal(t, 3, n, "unexpired")
+	require.NoError(t, s.MarkUsed(ctx, "b", t0.Add(time.Minute), time.Time{}))
+	require.NoError(t, s.MarkUsed(ctx, "b", t0.Add(2*time.Minute), time.Time{}))
+	d, _ := s.GetDelivery(ctx, "b")
+	assert.True(t, d.UsedAt.Equal(t0.Add(time.Minute)), "used at %v, want the first time", d.UsedAt)
 	// A used link still counts until it expires: it is still stored.
-	if n, _ := s.CountUnexpired(ctx, t0); n != 3 {
-		t.Errorf("unexpired after use = %d", n)
-	}
-	if err := s.MarkUsed(ctx, "zzz", t0, time.Time{}); !errors.Is(err, ErrNotFound) {
-		t.Errorf("unknown: %v", err)
-	}
+	n, _ = s.CountUnexpired(ctx, t0)
+	assert.Equal(t, 3, n, "unexpired after use")
+	err = s.MarkUsed(ctx, "zzz", t0, time.Time{})
+	require.ErrorIs(t, err, ErrNotFound, "unknown")
 
 	// Storing a link drops the expired ones, used or not, and keeps the rest.
 	put("d", "p3", t0.Add(3*time.Hour))
-	if err := s.PutDelivery(ctx, Delivery{HandleHash: "e", PreviewID: "p4", CreatedAt: t0.Add(time.Hour), ExpiresAt: t0.Add(2 * time.Hour)}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.PutDelivery(ctx, Delivery{HandleHash: "e", PreviewID: "p4", CreatedAt: t0.Add(time.Hour), ExpiresAt: t0.Add(2 * time.Hour)}))
 	for h, want := range map[string]bool{"a": false, "b": false, "c": false, "d": true, "e": true} {
-		if _, err := s.GetDelivery(ctx, h); (err == nil) != want {
-			t.Errorf("%s kept = %v, want %v", h, err == nil, want)
+		_, err := s.GetDelivery(ctx, h)
+		if want {
+			assert.NoError(t, err, "%s: want kept", h)
+		} else {
+			assert.Error(t, err, "%s: want dropped", h)
 		}
 	}
 }
@@ -479,8 +438,11 @@ func TestClaim(t *testing.T) {
 		{"held, but the holder's time passed (its replica died)", held, t0.Add(time.Minute), nil},
 		{"tried too often", tried, t0, ErrExhausted},
 	} {
-		if got := Claim(tc.d, tc.now); (tc.want == nil) != (got == nil) || !errors.Is(got, tc.want) {
-			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		got := Claim(tc.d, tc.now)
+		if tc.want == nil {
+			assert.NoError(t, got, tc.name)
+		} else {
+			assert.ErrorIs(t, got, tc.want, tc.name)
 		}
 	}
 }
@@ -531,19 +493,16 @@ func TestConcurrentDownloadsSendOnce(t *testing.T) {
 	case code := <-first:
 		t.Fatalf("the first finished before rendering: %d", code)
 	}
-	if code, body := get(t, link.URL); code != http.StatusConflict || !strings.Contains(body, "being downloaded") {
-		t.Errorf("the second, while the first renders: %d %q", code, body)
-	}
+	code, body := get(t, link.URL)
+	assert.Equal(t, http.StatusConflict, code, "the second, while the first renders")
+	assert.Contains(t, body, "being downloaded", "the second, while the first renders")
 	unblock()
-	if code := <-first; code != http.StatusOK {
-		t.Errorf("the first: %d", code)
-	}
-	if _, registered := s.settled(1); len(registered) != 1 {
-		t.Errorf("registered %v, want once", registered)
-	}
-	if code, body := get(t, link.URL); code != http.StatusGone || !strings.Contains(body, "already used") {
-		t.Errorf("after: %d %q", code, body)
-	}
+	assert.Equal(t, http.StatusOK, <-first, "the first")
+	_, registered := s.settled(1)
+	assert.Len(t, registered, 1, "want registered once")
+	code, body = get(t, link.URL)
+	assert.Equal(t, http.StatusGone, code, "after")
+	assert.Contains(t, body, "already used", "after")
 }
 
 // A download that fails gives the link back at once, and a link is tried at
@@ -553,23 +512,21 @@ func TestFailedDownloadsReleaseUntilExhausted(t *testing.T) {
 	link := s.create("/code", "pv2_flaky")
 	s.setFiles(func() ([]templates.File, error) { return nil, errors.New("catalog: connection reset") })
 	for i := range MaxAttempts - 1 {
-		if code, _ := get(t, link.URL); code != http.StatusServiceUnavailable {
-			t.Fatalf("attempt %d: %d", i+1, code)
-		}
+		code, _ := get(t, link.URL)
+		require.Equal(t, http.StatusServiceUnavailable, code, "attempt %d", i+1)
 	}
 	s.setFiles(func() ([]templates.File, error) { return sampleFiles(), nil })
-	if code, _ := get(t, link.URL); code != http.StatusOK {
-		t.Errorf("the last attempt, after failures released the link: %d", code)
-	}
+	code, _ := get(t, link.URL)
+	assert.Equal(t, http.StatusOK, code, "the last attempt, after failures released the link")
 
 	other := s.create("/code", "pv2_broken")
 	s.setFiles(func() ([]templates.File, error) { return nil, errors.New("catalog: connection reset") })
 	for range MaxAttempts {
 		get(t, other.URL)
 	}
-	if code, body := get(t, other.URL); code != http.StatusGone || !strings.Contains(body, "tried") {
-		t.Errorf("past MaxAttempts: %d %q", code, body)
-	}
+	code, body := get(t, other.URL)
+	assert.Equal(t, http.StatusGone, code, "past MaxAttempts")
+	assert.Contains(t, body, "tried", "past MaxAttempts")
 }
 
 // markFails is a store whose MarkUsed fails, as a database timing out would.
@@ -599,13 +556,9 @@ func TestCompletedSendKeepsTheHold(t *testing.T) {
 	defer srv.Close()
 	c := Client{Store: store, PublicURL: srv.URL + "/", TTL: time.Hour, MaxUnexpired: 3, Now: clock}
 	repo, err := c.CreateRepository(t.Context(), templates.RepoSpec{Name: "ledger"}, sampleFiles(), gitprovider.Options{Directory: "/code", Preview: "pv2_x", CreatedBy: "dev"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if code, _ := get(t, repo.Download.URL); code != http.StatusOK {
-		t.Fatalf("download: %d", code)
-	}
-	if code, body := get(t, repo.Download.URL); code != http.StatusConflict {
-		t.Errorf("again, after marking failed: %d %q", code, body)
-	}
+	require.NoError(t, err)
+	code, _ := get(t, repo.Download.URL)
+	require.Equal(t, http.StatusOK, code, "download")
+	code, body := get(t, repo.Download.URL)
+	assert.Equal(t, http.StatusConflict, code, "again, after marking failed: %q", body)
 }

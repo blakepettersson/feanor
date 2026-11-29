@@ -2,9 +2,11 @@ package catalog
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // githubExample is the example CODEOWNERS in GitHub's documentation
@@ -80,12 +82,9 @@ apps/ @octocat
 
 func TestCodeownersGitHubExample(t *testing.T) {
 	rules, problems, err := ParseCodeowners([]byte(githubExample))
-	if err != nil || len(problems) != 0 {
-		t.Fatalf("parse: %v %v", err, problems)
-	}
-	if len(rules) != 14 {
-		t.Errorf("%d rules, want 14", len(rules))
-	}
+	require.NoError(t, err, "parse")
+	require.Empty(t, problems, "parse")
+	assert.Len(t, rules, 14)
 	for _, tc := range []struct{ path, owners string }{
 		{"README.md", "@global-owner1 @global-owner2"},
 		{"src/app.js", "@js-owner"},
@@ -104,13 +103,10 @@ func TestCodeownersGitHubExample(t *testing.T) {
 		{"/README.md", "@global-owner1 @global-owner2"},
 	} {
 		r, ok := MatchCodeowners(rules, tc.path)
-		if got := strings.Join(r.Owners, " "); !ok || got != tc.owners {
-			t.Errorf("%s: owners %q (rule %q), want %q", tc.path, got, r.Pattern, tc.owners)
-		}
+		assert.True(t, ok, "%s: no rule matched", tc.path)
+		assert.Equal(t, tc.owners, strings.Join(r.Owners, " "), "%s: owners (rule %q)", tc.path, r.Pattern)
 	}
-	if got := CatchAllOwner(rules); got != "@global-owner1" {
-		t.Errorf("CatchAllOwner = %q", got)
-	}
+	assert.Equal(t, "@global-owner1", CatchAllOwner(rules), "CatchAllOwner")
 }
 
 func TestCodeownersPatterns(t *testing.T) {
@@ -130,29 +126,29 @@ func TestCodeownersPatterns(t *testing.T) {
 	} {
 		rules := []CodeownersRule{{Pattern: tc.pattern, Owners: []string{"@o"}}}
 		for _, p := range tc.match {
-			if _, ok := MatchCodeowners(rules, p); !ok {
-				t.Errorf("%s doesn't match %s", tc.pattern, p)
-			}
+			_, ok := MatchCodeowners(rules, p)
+			assert.True(t, ok, "%s doesn't match %s", tc.pattern, p)
 		}
 		for _, p := range tc.miss {
-			if _, ok := MatchCodeowners(rules, p); ok {
-				t.Errorf("%s matches %s", tc.pattern, p)
-			}
+			_, ok := MatchCodeowners(rules, p)
+			assert.False(t, ok, "%s matches %s", tc.pattern, p)
 		}
 	}
 }
 
 func TestParseCodeowners(t *testing.T) {
 	rules, problems, err := ParseCodeowners([]byte("\\#notes @a # comment\n!negated @b\n[ab].txt @c\n  \n/empty\n"))
-	if err != nil {
-		t.Fatal(err)
+	require.NoError(t, err)
+	if assert.Len(t, rules, 2, "rules") {
+		assert.Equal(t, "#notes", rules[0].Pattern)
+		assert.Equal(t, []string{"@a"}, rules[0].Owners)
+		assert.Equal(t, "/empty", rules[1].Pattern)
+		assert.NotNil(t, rules[1].Owners, "/empty's owners")
+		assert.Empty(t, rules[1].Owners, "/empty's owners")
 	}
-	if len(rules) != 2 || rules[0].Pattern != "#notes" || !slices.Equal(rules[0].Owners, []string{"@a"}) ||
-		rules[1].Pattern != "/empty" || rules[1].Owners == nil || len(rules[1].Owners) != 0 {
-		t.Errorf("rules = %+v", rules)
-	}
-	if len(problems) != 2 || !strings.Contains(problems[0], "line 2") || !strings.Contains(problems[1], "line 3") {
-		t.Errorf("problems = %v", problems)
+	if assert.Len(t, problems, 2, "problems") {
+		assert.Contains(t, problems[0], "line 2")
+		assert.Contains(t, problems[1], "line 3")
 	}
 	// A line past a claim's bounds costs only itself, and the rest still
 	// make a claim. Too many owners leaves the pattern unowned rather than
@@ -160,48 +156,30 @@ func TestParseCodeowners(t *testing.T) {
 	big := "* @first\n* " + strings.Repeat("@o ", maxClaimTopics+1) + "\n/docs/ " + strings.Repeat("x", maxClaimString+1) +
 		"\n/" + strings.Repeat("p", maxClaimString+1) + " @p\n*.go @g\n"
 	rules, problems, err = ParseCodeowners([]byte(big))
-	if err != nil || len(problems) != 3 {
-		t.Errorf("oversized lines: problems %v, %v", problems, err)
-	}
-	if got := fmt.Sprint(rules); got != "[{* [@first]} {* []} {/docs/ []} {*.go [@g]}]" {
-		t.Errorf("oversized lines: rules %s", got)
-	}
-	if owner := CatchAllOwner(rules); owner != "" {
-		t.Errorf("catch-all owner %q; the unowned \"*\" line comes last", owner)
-	}
-	if _, err := NewClaim(FromGitHubCodeowners, AttrOwnersByPath, rules); err != nil {
-		t.Errorf("the remaining rules make no claim: %v", err)
-	}
-	if _, _, err := ParseCodeowners([]byte(strings.Repeat("* @a\n", MaxCodeownersRules+1))); err == nil {
-		t.Error("too many rules accepted")
-	}
-	if _, _, err := ParseCodeowners(make([]byte, MaxCodeownersBytes+1)); err == nil {
-		t.Error("an oversized file accepted")
-	}
+	require.NoError(t, err, "oversized lines")
+	assert.Len(t, problems, 3, "oversized lines: problems")
+	assert.Equal(t, "[{* [@first]} {* []} {/docs/ []} {*.go [@g]}]", fmt.Sprint(rules), "oversized lines: rules")
+	assert.Empty(t, CatchAllOwner(rules), "catch-all owner; the unowned \"*\" line comes last")
+	_, err = NewClaim(FromGitHubCodeowners, AttrOwnersByPath, rules)
+	require.NoError(t, err, "the remaining rules make no claim")
+	_, _, err = ParseCodeowners([]byte(strings.Repeat("* @a\n", MaxCodeownersRules+1)))
+	require.Error(t, err, "too many rules accepted")
+	_, _, err = ParseCodeowners(make([]byte, MaxCodeownersBytes+1))
+	require.Error(t, err, "an oversized file accepted")
 	// The last catch-all wins; one naming no one leaves no owner.
-	if got := CatchAllOwner([]CodeownersRule{{Pattern: "*", Owners: []string{"a"}}, {Pattern: "*.go", Owners: []string{"b"}}}); got != "a" {
-		t.Errorf("CatchAllOwner = %q", got)
-	}
-	if got := CatchAllOwner([]CodeownersRule{{Pattern: "*", Owners: []string{"a"}}, {Pattern: "**/*", Owners: []string{"c"}}}); got != "c" {
-		t.Errorf("CatchAllOwner with **/* = %q", got)
-	}
-	if _, err := NewClaim(FromGitHubCodeowners, AttrOwnersByPath, []CodeownersRule{{Pattern: "*", Owners: []string{strings.Repeat("o", maxClaimString+1)}}}); err == nil {
-		t.Error("an oversized owner accepted")
-	}
-	if _, err := NewClaim(FromGitHubCodeowners, AttrOwnersByPath, []CodeownersRule{{Pattern: "*", Owners: []string{" "}}}); err == nil {
-		t.Error("a blank owner accepted")
-	}
-	if got := CatchAllOwner([]CodeownersRule{{Pattern: "*", Owners: []string{"a"}}, {Pattern: "*", Owners: []string{}}}); got != "" {
-		t.Errorf("CatchAllOwner with an emptied catch-all = %q", got)
-	}
+	assert.Equal(t, "a", CatchAllOwner([]CodeownersRule{{Pattern: "*", Owners: []string{"a"}}, {Pattern: "*.go", Owners: []string{"b"}}}), "CatchAllOwner")
+	assert.Equal(t, "c", CatchAllOwner([]CodeownersRule{{Pattern: "*", Owners: []string{"a"}}, {Pattern: "**/*", Owners: []string{"c"}}}), "CatchAllOwner with **/*")
+	_, err = NewClaim(FromGitHubCodeowners, AttrOwnersByPath, []CodeownersRule{{Pattern: "*", Owners: []string{strings.Repeat("o", maxClaimString+1)}}})
+	require.Error(t, err, "an oversized owner accepted")
+	_, err = NewClaim(FromGitHubCodeowners, AttrOwnersByPath, []CodeownersRule{{Pattern: "*", Owners: []string{" "}}})
+	require.Error(t, err, "a blank owner accepted")
+	assert.Empty(t, CatchAllOwner([]CodeownersRule{{Pattern: "*", Owners: []string{"a"}}, {Pattern: "*", Owners: []string{}}}), "CatchAllOwner with an emptied catch-all")
 }
 
 func TestOwnersOf(t *testing.T) {
 	rules := []CodeownersRule{{Pattern: "*", Owners: []string{"platform"}}, {Pattern: "/billing/", Owners: []string{"payments", "@alice"}}, {Pattern: "/vendor/", Owners: []string{}}}
 	c, err := NewClaim(FromGitHubCodeowners, AttrOwnersByPath, rules)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	owner, _ := NewClaim(FromFeanor, AttrOwner, "payments")
 	claims := []Claim{owner, c}
 	for _, tc := range []struct{ path, want string }{
@@ -210,17 +188,17 @@ func TestOwnersOf(t *testing.T) {
 		{"vendor/x/y.go", "/vendor/ "},
 	} {
 		o, ok := OwnersOf(claims, tc.path)
-		if got := o.Rule.Pattern + " " + strings.Join(o.Rule.Owners, ","); !ok || !o.Matched || o.Source != FromGitHubCodeowners || got != tc.want {
-			t.Errorf("%s: %+v %v, want %s", tc.path, o, ok, tc.want)
-		}
+		assert.True(t, ok, "%s: no rules", tc.path)
+		assert.True(t, o.Matched, "%s: no rule matched", tc.path)
+		assert.Equal(t, FromGitHubCodeowners, o.Source, "%s", tc.path)
+		assert.Equal(t, tc.want, o.Rule.Pattern+" "+strings.Join(o.Rule.Owners, ","), "%s", tc.path)
 	}
-	if o, ok := OwnersOf([]Claim{owner}, "x"); ok {
-		t.Errorf("no rules recorded: %+v", o)
-	}
+	o, ok := OwnersOf([]Claim{owner}, "x")
+	assert.False(t, ok, "no rules recorded: %+v", o)
 	only, _ := NewClaim(FromGitHubCodeowners, AttrOwnersByPath, []CodeownersRule{{Pattern: "/docs/", Owners: []string{"writers"}}})
-	if o, ok := OwnersOf([]Claim{only}, "main.go"); !ok || o.Matched {
-		t.Errorf("no rule matching: %+v %v", o, ok)
-	}
+	o, ok = OwnersOf([]Claim{only}, "main.go")
+	assert.True(t, ok, "no rule matching: rules")
+	assert.False(t, o.Matched, "no rule matching: matched")
 }
 
 // Runs of "*" are bounded, since matching costs about their number times the
@@ -236,35 +214,31 @@ func TestCodeownersStarRunBounds(t *testing.T) {
 		{"docs/" + strings.Repeat("*", 50), []string{"docs/a", "docs/a/b"}, []string{"src/docs/a"}},
 		{"/**/**/*.go", []string{"main.go", "a/b/c.go"}, []string{"main.rs"}},
 	} {
-		if w := collapsedStarRuns(tc.pattern); w > 2 {
-			t.Errorf("%.30s: %d runs of \"*\" after collapsing", tc.pattern, w)
-		}
+		assert.LessOrEqual(t, collapsedStarRuns(tc.pattern), 2, "%.30s: runs of \"*\" after collapsing", tc.pattern)
 		rules := []CodeownersRule{{Pattern: tc.pattern, Owners: []string{"@o"}}}
 		for _, p := range tc.match {
-			if _, ok := MatchCodeowners(rules, p); !ok {
-				t.Errorf("%.30s doesn't match %s", tc.pattern, p)
-			}
+			_, ok := MatchCodeowners(rules, p)
+			assert.True(t, ok, "%.30s doesn't match %s", tc.pattern, p)
 		}
 		for _, p := range tc.miss {
-			if _, ok := MatchCodeowners(rules, p); ok {
-				t.Errorf("%.30s matches %s", tc.pattern, p)
-			}
+			_, ok := MatchCodeowners(rules, p)
+			assert.False(t, ok, "%.30s matches %s", tc.pattern, p)
 		}
 	}
 
 	many := strings.Repeat("a*", MaxCodeownersStarRuns+1)
 	rules, problems, err := ParseCodeowners([]byte("* @all\n" + strings.Repeat("a*", MaxCodeownersStarRuns) + " @ok\n" + many + " @x\n"))
-	if err != nil || len(rules) != 2 || len(problems) != 1 || !strings.Contains(problems[0], "line 3") {
-		t.Errorf("rules %+v, problems %v, %v", rules, problems, err)
+	require.NoError(t, err)
+	assert.Len(t, rules, 2, "rules")
+	if assert.Len(t, problems, 1, "problems") {
+		assert.Contains(t, problems[0], "line 3")
 	}
 	// Stored before the bound: never matches, so the earlier rule decides.
 	stored := []CodeownersRule{{Pattern: "*", Owners: []string{"@all"}}, {Pattern: many, Owners: []string{"@x"}}}
-	if r, _ := MatchCodeowners(stored, "aaaaaaaaaaaaaaaaaaaaaaaa"); r.Pattern != "*" {
-		t.Errorf("an over-bound stored rule matched: %+v", r)
-	}
-	if _, ok := MatchCodeowners(stored, strings.Repeat("a", MaxCodeownersPath+1)); ok {
-		t.Error("a path over the bound matched")
-	}
+	r, _ := MatchCodeowners(stored, "aaaaaaaaaaaaaaaaaaaaaaaa")
+	assert.Equal(t, "*", r.Pattern, "an over-bound stored rule matched")
+	_, ok := MatchCodeowners(stored, strings.Repeat("a", MaxCodeownersPath+1))
+	assert.False(t, ok, "a path over the bound matched")
 }
 
 // Collapsing changes what a pattern costs, never what it matches.
@@ -273,17 +247,11 @@ func TestCollapseKeepsMeaning(t *testing.T) {
 	paths := []string{"foo", "a/foo", "a/b/foo", "xfoo", "a", "a/b", "a/x/b", "ab", "axxb", "a/b/c", "logs", "x/logs/y", "x", "x/y", "x/y/z.go", "m.go", "q/x/r", "foo/bar"}
 	for _, p := range patterns {
 		before, err := globPattern(p)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		after, err := globPattern(collapse(p))
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		for _, path := range paths {
-			if b, a := before.MatchString(path), after.MatchString(path); b != a {
-				t.Errorf("%s (collapsed %s) on %s: %v before, %v after", p, collapse(p), path, b, a)
-			}
+			assert.Equal(t, before.MatchString(path), after.MatchString(path), "%s (collapsed %s) on %s: before, after", p, collapse(p), path)
 		}
 	}
 }
@@ -291,13 +259,9 @@ func TestCollapseKeepsMeaning(t *testing.T) {
 // A catch-all spelled with redundant wildcards is still the project's owner.
 func TestCatchAllOwnerCollapsed(t *testing.T) {
 	for _, p := range []string{"/**/**", "**/**", "***", "*****"} {
-		if got := CatchAllOwner([]CodeownersRule{{Pattern: p, Owners: []string{"@platform"}}}); got != "@platform" {
-			t.Errorf("%s: owner %q", p, got)
-		}
+		assert.Equal(t, "@platform", CatchAllOwner([]CodeownersRule{{Pattern: p, Owners: []string{"@platform"}}}), "%s: owner", p)
 	}
-	if got := CatchAllOwner([]CodeownersRule{{Pattern: "**/x", Owners: []string{"@x"}}}); got != "" {
-		t.Errorf("a pattern that isn't a catch-all: %q", got)
-	}
+	assert.Empty(t, CatchAllOwner([]CodeownersRule{{Pattern: "**/x", Owners: []string{"@x"}}}), "a pattern that isn't a catch-all")
 }
 
 // Only runs of stars count toward the bound: "?" costs what a letter does,
@@ -311,12 +275,10 @@ func TestCodeownersStarRunCount(t *testing.T) {
 		{strings.Repeat("***/a", 9), 9},
 		{"a*b**c***d", 3},
 	} {
-		if got := collapsedStarRuns(tc.pattern); got != tc.want {
-			t.Errorf("%s: %d, want %d", tc.pattern, got, tc.want)
-		}
+		assert.Equal(t, tc.want, collapsedStarRuns(tc.pattern), "%s", tc.pattern)
 	}
 	rules, problems, err := ParseCodeowners([]byte("/migrations/" + strings.Repeat("?", 20) + "_*.sql @db\n"))
-	if err != nil || len(rules) != 1 || len(problems) != 0 {
-		t.Errorf("a fixed-width pattern: %+v %v %v", rules, problems, err)
-	}
+	require.NoError(t, err, "a fixed-width pattern")
+	assert.Len(t, rules, 1, "a fixed-width pattern: rules")
+	assert.Empty(t, problems, "a fixed-width pattern: problems")
 }

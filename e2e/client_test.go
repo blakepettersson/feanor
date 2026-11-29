@@ -1,7 +1,6 @@
 package e2e
 
 import (
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +8,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/blakepettersson/feanor/internal/catalog"
 	"github.com/blakepettersson/feanor/internal/delivery"
@@ -59,78 +62,70 @@ func TestClientProvider(t *testing.T) {
 			Default bool   `json:"default"`
 		} `json:"providers"`
 	}](t, cs, "list_providers", nil).Providers
-	if len(ps) != 1 || ps[0].Kind != "client" || !ps[0].Default {
-		t.Fatalf("list_providers = %+v", ps)
-	}
+	require.Len(t, ps, 1, "list_providers")
+	require.Equal(t, "client", ps[0].Kind, "list_providers")
+	require.True(t, ps[0].Default, "list_providers = %+v", ps)
 
 	inputs := map[string]any{"name": "ledger", "owner": "payments"}
-	if msg := toolError(t, cs, "preview_project", map[string]any{"template": "go-service", "inputs": inputs}); !strings.Contains(msg, "pass directory") {
-		t.Errorf("no directory: %q", msg)
-	}
+	assert.Contains(t, toolError(t, cs, "preview_project", map[string]any{"template": "go-service", "inputs": inputs}), "pass directory", "no directory")
 
 	dir := filepath.Join(t.TempDir(), "code")
 	pv := call[previewOut](t, cs, "preview_project", map[string]any{"template": "go-service", "inputs": inputs, "directory": dir})
-	if pv.Destination != dir+"/ledger on your machine" || !strings.HasPrefix(pv.ArchiveDigest, "sha256:") {
-		t.Fatalf("preview: destination %q, archive digest %q", pv.Destination, pv.ArchiveDigest)
-	}
+	require.Equal(t, dir+"/ledger on your machine", pv.Destination, "preview's destination")
+	require.True(t, strings.HasPrefix(pv.ArchiveDigest, "sha256:"), "preview: archive digest %q", pv.ArchiveDigest)
 
 	c := call[clientCreateOut](t, cs, "create_project", map[string]any{"preview_id": pv.PreviewID})
-	if c.ArchiveDigest != pv.ArchiveDigest || !strings.HasPrefix(c.DownloadURL, base+"/deliveries/") || c.Command == "" || c.Project != nil {
-		t.Fatalf("create: %+v", c)
-	}
-	if exp, err := time.Parse(time.RFC3339, c.ExpiresAt); err != nil || time.Until(exp) < 50*time.Minute {
-		t.Errorf("expires_at %q (%v), want about an hour away", c.ExpiresAt, err)
-	}
+	require.Equal(t, pv.ArchiveDigest, c.ArchiveDigest, "create: %+v", c)
+	require.True(t, strings.HasPrefix(c.DownloadURL, base+"/deliveries/"), "create: %+v", c)
+	require.NotEmpty(t, c.Command, "create: %+v", c)
+	require.Nil(t, c.Project, "create: %+v", c)
+	exp, err := time.Parse(time.RFC3339, c.ExpiresAt)
+	require.NoError(t, err, "expires_at")
+	assert.GreaterOrEqual(t, time.Until(exp), 50*time.Minute, "expires_at %q, want about an hour away", c.ExpiresAt)
 
 	out, err := runAsCaller(t, c.Command)
-	if err != nil {
-		t.Fatalf("command: %v\n%s", err, out)
-	}
+	require.NoError(t, err, "command:\n%s", out)
 	project := filepath.Join(dir, "ledger")
-	if _, err := os.Stat(filepath.Join(project, ".feanor", "answers.json")); err != nil {
-		t.Errorf("unpacked project: %v\n%s", err, out)
-	}
+	assert.FileExists(t, filepath.Join(project, ".feanor", "answers.json"), "unpacked project:\n%s", out)
 	log, err := exec.CommandContext(t.Context(), "git", "-C", project, "log", "--format=%s").Output()
-	if err != nil || strings.TrimSpace(string(log)) != "Initial commit from Feanor" {
-		t.Errorf("git log: %q, %v", log, err)
-	}
+	require.NoError(t, err, "git log")
+	assert.Equal(t, "Initial commit from Feanor", strings.TrimSpace(string(log)), "git log")
 
 	// The link works once; the error tells the agent what to do.
-	if out, err := runAsCaller(t, c.Command); err == nil || !strings.Contains(out, "already used") {
-		t.Errorf("second run: %v\n%s", err, out)
-	}
+	out, err = runAsCaller(t, c.Command)
+	require.Error(t, err, "second run:\n%s", out)
+	assert.Contains(t, out, "already used", "second run")
 	// The completed download registered a draft, which holds the name.
 	listed := call[struct {
 		Projects []projectOut `json:"projects"`
 	}](t, cs, "list_projects", nil).Projects
-	if len(listed) != 1 || listed[0].Name != "ledger" || listed[0].State != "client" || listed[0].RepoURL != "" || listed[0].Owner != "payments" {
-		t.Fatalf("list_projects = %+v", listed)
-	}
-	if exp, err := time.Parse(time.RFC3339, listed[0].DraftExpiresAt); err != nil || time.Until(exp) < 29*24*time.Hour {
-		t.Errorf("draft_expires_at %q (%v), want about 30 days away", listed[0].DraftExpiresAt, err)
-	}
-	if msg := toolError(t, cs, "preview_project", map[string]any{"template": "go-service", "inputs": inputs, "directory": dir}); !strings.Contains(msg, "already exists") {
-		t.Errorf("preview of a drafted name: %q", msg)
-	}
+	require.Len(t, listed, 1, "list_projects")
+	require.Equal(t, "ledger", listed[0].Name, "list_projects")
+	require.Equal(t, "client", listed[0].State, "list_projects")
+	require.Empty(t, listed[0].RepoURL, "list_projects")
+	require.Equal(t, "payments", listed[0].Owner, "list_projects")
+	exp, err = time.Parse(time.RFC3339, listed[0].DraftExpiresAt)
+	require.NoError(t, err, "draft_expires_at")
+	assert.GreaterOrEqual(t, time.Until(exp), 29*24*time.Hour, "draft_expires_at %q, want about 30 days away", listed[0].DraftExpiresAt)
+	assert.Contains(t, toolError(t, cs, "preview_project", map[string]any{"template": "go-service", "inputs": inputs, "directory": dir}), "already exists", "preview of a drafted name")
 
 	// Pushed somewhere no provider here can read: claimed, unchecked.
-	if msg := toolError(t, cs, "link_repo", map[string]any{"name": "nope", "repo_url": "https://code.example/acme/nope"}); !strings.Contains(msg, "no draft") {
-		t.Errorf("link_repo of an unknown name: %q", msg)
-	}
+	assert.Contains(t, toolError(t, cs, "link_repo", map[string]any{"name": "nope", "repo_url": "https://code.example/acme/nope"}), "no draft", "link_repo of an unknown name")
 	l := call[struct {
 		Project  projectOut `json:"project"`
 		Verified bool       `json:"verified"`
 		Note     string     `json:"note"`
 	}](t, cs, "link_repo", map[string]any{"name": "ledger", "repo_url": "https://code.example/acme/ledger"})
-	if l.Verified || !strings.Contains(l.Note, "not checked") || l.Project.State != "" || l.Project.RepoURL != "https://code.example/acme/ledger" || l.Project.DraftExpiresAt != "" {
-		t.Errorf("link_repo = %+v", l)
-	}
+	assert.False(t, l.Verified, "link_repo = %+v", l)
+	assert.Contains(t, l.Note, "not checked", "link_repo")
+	assert.Empty(t, l.Project.State, "link_repo")
+	assert.Equal(t, "https://code.example/acme/ledger", l.Project.RepoURL, "link_repo")
+	assert.Empty(t, l.Project.DraftExpiresAt, "link_repo")
 	got := call[struct {
 		Project projectOut `json:"project"`
 	}](t, cs, "get_project", map[string]any{"id": listed[0].ID}).Project
-	if got.RepoURL != "https://code.example/acme/ledger" || got.State != "" {
-		t.Errorf("get_project after link = %+v", got)
-	}
+	assert.Equal(t, "https://code.example/acme/ledger", got.RepoURL, "get_project after link")
+	assert.Empty(t, got.State, "get_project after link")
 }
 
 func TestPostgresDrafts(t *testing.T) {
@@ -144,36 +139,30 @@ func TestPostgresDrafts(t *testing.T) {
 		return p
 	}
 	for _, p := range []catalog.Project{draft("prj_live", "ledger", future), draft("prj_old", "billing", past)} {
-		if err := s.PutProject(ctx, p); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, s.PutProject(ctx, p))
 	}
 	got, err := s.GetProject(ctx, "prj_live")
-	if err != nil || got.State != catalog.StateClient || got.DraftExpiresAt == nil || !got.DraftExpiresAt.Equal(future.Truncate(time.Microsecond)) {
-		t.Fatalf("live draft = %+v, %v", got, err)
-	}
+	require.NoError(t, err, "live draft")
+	require.Equal(t, catalog.StateClient, got.State, "live draft")
+	require.NotNil(t, got.DraftExpiresAt, "live draft")
+	require.WithinDuration(t, future.Truncate(time.Microsecond), *got.DraftExpiresAt, 0, "live draft")
 	// An expired draft is invisible, and its name is free again.
-	if _, err := s.GetProject(ctx, "prj_old"); !errors.Is(err, catalog.ErrNotFound) {
-		t.Errorf("expired draft: %v", err)
+	_, err = s.GetProject(ctx, "prj_old")
+	require.ErrorIs(t, err, catalog.ErrNotFound, "expired draft")
+	list, _ := s.ListProjects(ctx, catalog.Filter{})
+	if assert.Len(t, list, 1, "list") {
+		assert.Equal(t, "prj_live", list[0].ID, "list")
 	}
-	if list, _ := s.ListProjects(ctx, catalog.Filter{}); len(list) != 1 || list[0].ID != "prj_live" {
-		t.Errorf("list = %+v", list)
-	}
-	if err := s.PutProject(ctx, project("prj_new", "billing", "payments", "go-service", "0.3.0", 0)); err != nil {
-		t.Errorf("the expired draft's name: %v", err)
-	}
+	require.NoError(t, s.PutProject(ctx, project("prj_new", "billing", "payments", "go-service", "0.3.0", 0)), "the expired draft's name")
 	// A live draft holds its name.
-	if err := s.PutProject(ctx, project("prj_dup", "Ledger", "payments", "go-service", "0.3.0", 0)); !errors.Is(err, catalog.ErrConflict) {
-		t.Errorf("a live draft's name: %v", err)
-	}
+	require.ErrorIs(t, s.PutProject(ctx, project("prj_dup", "Ledger", "payments", "go-service", "0.3.0", 0)), catalog.ErrConflict, "a live draft's name")
 	// Claiming clears the draft fields.
 	got.RepoURL, got.State, got.DraftExpiresAt = "https://github.com/acme/ledger", "", nil
-	if err := s.PutProject(ctx, got); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := s.GetProject(ctx, "prj_live"); got.State != "" || got.DraftExpiresAt != nil || got.RepoURL != "https://github.com/acme/ledger" {
-		t.Errorf("claimed = %+v", got)
-	}
+	require.NoError(t, s.PutProject(ctx, got))
+	got, _ = s.GetProject(ctx, "prj_live")
+	assert.Empty(t, got.State, "claimed")
+	assert.Nil(t, got.DraftExpiresAt, "claimed")
+	assert.Equal(t, "https://github.com/acme/ledger", got.RepoURL, "claimed")
 }
 
 func TestPostgresDeliveries(t *testing.T) {
@@ -182,51 +171,41 @@ func TestPostgresDeliveries(t *testing.T) {
 	put := func(h, preview string, created time.Time) {
 		t.Helper()
 		d := delivery.Delivery{HandleHash: h, PreviewID: preview, Name: "ledger", Digest: "sha256:" + h, CreatedAt: created, ExpiresAt: created.Add(time.Hour)}
-		if err := s.PutDelivery(ctx, d); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, s.PutDelivery(ctx, d))
 	}
 	// Preview IDs can be long; they are stored, not indexed.
 	long := "pv2_" + strings.Repeat("x", 10_000)
 	put("a", long, base)
 	put("b", "pv2_b", base)
 	got, err := s.GetDelivery(ctx, "a")
-	if err != nil || got.PreviewID != long || got.Digest != "sha256:a" || !got.ExpiresAt.Equal(base.Add(time.Hour)) || !got.UsedAt.IsZero() {
-		t.Fatalf("get a = %+v, %v", got, err)
-	}
-	if n, err := s.CountUnexpired(ctx, base); err != nil || n != 2 {
-		t.Errorf("unexpired = %d, %v", n, err)
-	}
+	require.NoError(t, err, "get a")
+	require.Equal(t, long, got.PreviewID, "get a")
+	require.Equal(t, "sha256:a", got.Digest, "get a")
+	require.WithinDuration(t, base.Add(time.Hour), got.ExpiresAt, 0, "get a")
+	require.True(t, got.UsedAt.IsZero(), "get a: used at %v", got.UsedAt)
+	n, err := s.CountUnexpired(ctx, base)
+	require.NoError(t, err, "unexpired")
+	assert.Equal(t, 2, n, "unexpired")
 
 	// The same preview again gets a second link and keeps the first.
 	put("c", long, base.Add(time.Minute))
-	if _, err := s.GetDelivery(ctx, "a"); err != nil {
-		t.Errorf("first link of a preview: %v", err)
-	}
+	_, err = s.GetDelivery(ctx, "a")
+	require.NoError(t, err, "first link of a preview")
 
 	// Used once; a second completion keeps the first time.
-	if err := s.MarkUsed(ctx, "b", base.Add(2*time.Minute), time.Time{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.MarkUsed(ctx, "b", base.Add(3*time.Minute), time.Time{}); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := s.GetDelivery(ctx, "b"); !got.UsedAt.Equal(base.Add(2 * time.Minute)) {
-		t.Errorf("used at %v", got.UsedAt)
-	}
-	if n, _ := s.CountUnexpired(ctx, base.Add(5*time.Minute)); n != 3 {
-		t.Errorf("unexpired after use = %d, want 3: a used link is still stored", n)
-	}
-	if err := s.MarkUsed(ctx, "nope", base, time.Time{}); !errors.Is(err, delivery.ErrNotFound) {
-		t.Errorf("unknown: %v", err)
-	}
+	require.NoError(t, s.MarkUsed(ctx, "b", base.Add(2*time.Minute), time.Time{}))
+	require.NoError(t, s.MarkUsed(ctx, "b", base.Add(3*time.Minute), time.Time{}))
+	got, _ = s.GetDelivery(ctx, "b")
+	assert.WithinDuration(t, base.Add(2*time.Minute), got.UsedAt, 0, "used at")
+	n, _ = s.CountUnexpired(ctx, base.Add(5*time.Minute))
+	assert.Equal(t, 3, n, "unexpired after use: a used link is still stored")
+	require.ErrorIs(t, s.MarkUsed(ctx, "nope", base, time.Time{}), delivery.ErrNotFound, "unknown")
 
 	// Expired links are dropped when the next one is stored.
 	put("d", "pv2_d", base.Add(2*time.Hour))
 	for _, h := range []string{"a", "b", "c"} {
-		if _, err := s.GetDelivery(ctx, h); !errors.Is(err, delivery.ErrNotFound) {
-			t.Errorf("expired %s kept: %v", h, err)
-		}
+		_, err := s.GetDelivery(ctx, h)
+		require.ErrorIs(t, err, delivery.ErrNotFound, "expired %s kept", h)
 	}
 }
 
@@ -236,93 +215,52 @@ func TestDeliveryClaims(t *testing.T) {
 	ctx := t.Context()
 	for name, s := range map[string]delivery.Store{"postgres": openStore(t, newDB(t)), "memory": delivery.NewMemoryStore()} {
 		put := func(h string) {
-			if err := s.PutDelivery(ctx, delivery.Delivery{HandleHash: h, PreviewID: "pv2_" + h, Digest: "sha256:" + h, CreatedAt: base, ExpiresAt: base.Add(time.Hour)}); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, s.PutDelivery(ctx, delivery.Delivery{HandleHash: h, PreviewID: "pv2_" + h, Digest: "sha256:" + h, CreatedAt: base, ExpiresAt: base.Add(time.Hour)}))
 		}
 		put("a")
 		claim := func(h string, at time.Time) error { return s.ClaimDelivery(ctx, h, at, at.Add(time.Minute)) }
-		if err := claim("a", base); err != nil {
-			t.Fatalf("%s: first claim: %v", name, err)
-		}
-		if err := claim("a", base.Add(30*time.Second)); !errors.Is(err, delivery.ErrBusy) {
-			t.Errorf("%s: while held: %v", name, err)
-		}
-		if err := claim("a", base.Add(time.Minute)); err != nil {
-			t.Errorf("%s: once the hold passed: %v", name, err)
-		}
-		if err := s.ReleaseDelivery(ctx, "a", base.Add(2*time.Minute)); err != nil {
-			t.Fatal(err)
-		}
-		if got, _ := s.GetDelivery(ctx, "a"); got.Attempts != 2 || !got.ClaimedUntil.IsZero() {
-			t.Errorf("%s: after release: %+v", name, got)
-		}
+		require.NoError(t, claim("a", base), "%s: first claim", name)
+		require.ErrorIs(t, claim("a", base.Add(30*time.Second)), delivery.ErrBusy, "%s: while held", name)
+		require.NoError(t, claim("a", base.Add(time.Minute)), "%s: once the hold passed", name)
+		require.NoError(t, s.ReleaseDelivery(ctx, "a", base.Add(2*time.Minute)))
+		got, _ := s.GetDelivery(ctx, "a")
+		assert.Equal(t, 2, got.Attempts, "%s: after release", name)
+		assert.True(t, got.ClaimedUntil.IsZero(), "%s: after release: %+v", name, got)
 		for i := 2; i < delivery.MaxAttempts; i++ {
-			if err := claim("a", base); err != nil {
-				t.Fatalf("%s: attempt %d: %v", name, i+1, err)
-			}
+			require.NoError(t, claim("a", base), "%s: attempt %d", name, i+1)
 			_ = s.ReleaseDelivery(ctx, "a", base.Add(time.Minute))
 		}
-		if err := claim("a", base); !errors.Is(err, delivery.ErrExhausted) {
-			t.Errorf("%s: past MaxAttempts: %v", name, err)
-		}
+		require.ErrorIs(t, claim("a", base), delivery.ErrExhausted, "%s: past MaxAttempts", name)
 
 		put("b")
-		if err := claim("b", base); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.MarkUsed(ctx, "b", base, base.Add(time.Minute)); err != nil {
-			t.Fatal(err)
-		}
-		if got, _ := s.GetDelivery(ctx, "b"); got.UsedAt.IsZero() || !got.ClaimedUntil.IsZero() {
-			t.Errorf("%s: used: %+v", name, got)
-		}
-		if err := claim("b", base); !errors.Is(err, delivery.ErrUsed) {
-			t.Errorf("%s: a used link: %v", name, err)
-		}
+		require.NoError(t, claim("b", base))
+		require.NoError(t, s.MarkUsed(ctx, "b", base, base.Add(time.Minute)))
+		got, _ = s.GetDelivery(ctx, "b")
+		assert.False(t, got.UsedAt.IsZero(), "%s: used: %+v", name, got)
+		assert.True(t, got.ClaimedUntil.IsZero(), "%s: used: %+v", name, got)
+		require.ErrorIs(t, claim("b", base), delivery.ErrUsed, "%s: a used link", name)
 		put("c")
-		if err := claim("c", base.Add(time.Hour)); !errors.Is(err, delivery.ErrExpired) {
-			t.Errorf("%s: expired: %v", name, err)
-		}
-		if err := claim("nope", base); !errors.Is(err, delivery.ErrNotFound) {
-			t.Errorf("%s: unknown: %v", name, err)
-		}
-		if err := s.ReleaseDelivery(ctx, "nope", base); !errors.Is(err, delivery.ErrNotFound) {
-			t.Errorf("%s: release unknown: %v", name, err)
-		}
+		require.ErrorIs(t, claim("c", base.Add(time.Hour)), delivery.ErrExpired, "%s: expired", name)
+		require.ErrorIs(t, claim("nope", base), delivery.ErrNotFound, "%s: unknown", name)
+		require.ErrorIs(t, s.ReleaseDelivery(ctx, "nope", base), delivery.ErrNotFound, "%s: release unknown", name)
 
 		// A download whose hold passed, and was taken by another, releases
 		// and finishes without touching the other's hold.
 		put("e")
-		if err := claim("e", base); err != nil {
-			t.Fatal(err)
-		}
-		if err := claim("e", base.Add(time.Minute)); err != nil { // the first's hold passed
-			t.Fatal(err)
-		}
-		if err := s.ReleaseDelivery(ctx, "e", base.Add(time.Minute)); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.MarkUsed(ctx, "e", base.Add(time.Minute), base.Add(time.Minute)); err != nil {
-			t.Fatal(err)
-		}
-		if got, _ := s.GetDelivery(ctx, "e"); !got.ClaimedUntil.Equal(base.Add(2 * time.Minute)) {
-			t.Errorf("%s: the second download's hold: %v", name, got.ClaimedUntil)
-		}
+		require.NoError(t, claim("e", base))
+		require.NoError(t, claim("e", base.Add(time.Minute))) // the first's hold passed
+		require.NoError(t, s.ReleaseDelivery(ctx, "e", base.Add(time.Minute)))
+		require.NoError(t, s.MarkUsed(ctx, "e", base.Add(time.Minute), base.Add(time.Minute)))
+		got, _ = s.GetDelivery(ctx, "e")
+		assert.WithinDuration(t, base.Add(2*time.Minute), got.ClaimedUntil, 0, "%s: the second download's hold", name)
 		// A held link outlives its expiry until its download ends.
 		put("f")
-		if err := claim("f", base.Add(59*time.Minute+30*time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.PutDelivery(ctx, delivery.Delivery{HandleHash: "g", PreviewID: "pv2_g", Digest: "sha256:g", CreatedAt: base.Add(time.Hour), ExpiresAt: base.Add(2 * time.Hour)}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := s.GetDelivery(ctx, "f"); err != nil {
-			t.Errorf("%s: a held, expired link was dropped: %v", name, err)
-		}
-		if _, err := s.GetDelivery(ctx, "c"); !errors.Is(err, delivery.ErrNotFound) {
-			t.Errorf("%s: an expired link nobody holds was kept: %v", name, err)
-		}
+		require.NoError(t, claim("f", base.Add(59*time.Minute+30*time.Second)))
+		require.NoError(t, s.PutDelivery(ctx, delivery.Delivery{HandleHash: "g", PreviewID: "pv2_g", Digest: "sha256:g", CreatedAt: base.Add(time.Hour), ExpiresAt: base.Add(2 * time.Hour)}))
+		_, err := s.GetDelivery(ctx, "f")
+		require.NoError(t, err, "%s: a held, expired link was dropped", name)
+		_, err = s.GetDelivery(ctx, "c")
+		require.ErrorIs(t, err, delivery.ErrNotFound, "%s: an expired link nobody holds was kept", name)
 
 		// Many at once: exactly one gets it.
 		put("d")
@@ -339,8 +277,6 @@ func TestDeliveryClaims(t *testing.T) {
 			})
 		}
 		wg.Wait()
-		if won != 1 {
-			t.Errorf("%s: %d concurrent claims won, want 1", name, won)
-		}
+		assert.Equal(t, 1, won, "%s: concurrent claims won", name)
 	}
 }

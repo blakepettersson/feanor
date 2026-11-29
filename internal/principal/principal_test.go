@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestStubResolverUserHeader(t *testing.T) {
@@ -24,11 +26,7 @@ func TestStubResolverUserHeader(t *testing.T) {
 		if tc.header != "" {
 			h.Set(UserHeader, tc.header)
 		}
-		if got := r.Resolve(h).Subject; got != tc.want {
-			t.Errorf("%.40q: %q, want %q", tc.header, got, tc.want)
-		}
+		assert.Equal(t, tc.want, r.Resolve(h).Subject, "%.40q", tc.header)
 	}
-	if got := (StubResolver{}).Resolve(http.Header{UserHeader: {"a b"}}).Subject; got != "anonymous" {
-		t.Errorf("no default: %q", got)
-	}
+	assert.Equal(t, "anonymous", (StubResolver{}).Resolve(http.Header{UserHeader: {"a b"}}).Subject, "no default")
 }

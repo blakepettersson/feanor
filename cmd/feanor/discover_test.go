@@ -2,10 +2,12 @@ package main
 
 import (
 	"errors"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/blakepettersson/feanor/internal/discovery"
 )
@@ -39,39 +41,35 @@ func TestDiscoverSpecs(t *testing.T) {
 		{"missing token", []string{"github,org=acme,token-env=EMPTY_TOKEN"}, nil, "needs EMPTY_TOKEN set"},
 		{"plain http to a remote API", []string{"github,org=acme,api=http://ghe.example"}, nil, "must be https"},
 	} {
-		got, err := discoverSpecs(tc.flags, tokens)
-		if tc.wantErr != "" {
-			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-				t.Errorf("%s: err = %v, want %q", tc.name, err, tc.wantErr)
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := discoverSpecs(tc.flags, tokens)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
 			}
-			continue
-		}
-		if err != nil || !reflect.DeepEqual(got, tc.want) {
-			t.Errorf("%s: %+v, %v; want %+v", tc.name, got, err, tc.want)
-		}
+			if assert.NoError(t, err) {
+				assert.Equal(t, tc.want, got)
+			}
+		})
 	}
 }
 
 func TestDiscoverInterval(t *testing.T) {
 	for in, want := range map[string]time.Duration{"once": 0, "30m": 30 * time.Minute, "1m": time.Minute} {
-		if got, err := parseDiscoverInterval(in); err != nil || got != want {
-			t.Errorf("%s: %v, %v", in, got, err)
+		got, err := parseDiscoverInterval(in)
+		if assert.NoError(t, err, in) {
+			assert.Equal(t, want, got, in)
 		}
 	}
 	for _, in := range []string{"10s", "0", "-1h", "never", ""} {
-		if _, err := parseDiscoverInterval(in); err == nil {
-			t.Errorf("%q accepted", in)
-		}
+		_, err := parseDiscoverInterval(in)
+		require.Error(t, err, "%q accepted", in)
 	}
 	// serve checks both before starting.
 	o := serveOptions{getenv: tokens, transport: "stdio", providers: []string{"local"}, discover: []string{"github,org=acme"}, discoverInterval: "5s"}
-	if err := o.validate(); err == nil || !strings.Contains(err.Error(), "--discover-interval") {
-		t.Errorf("validate: %v", err)
-	}
+	require.ErrorContains(t, o.validate(), "--discover-interval")
 	o.discover, o.discoverInterval = []string{"github"}, "30m"
-	if err := o.validate(); err == nil || !strings.Contains(err.Error(), "org") {
-		t.Errorf("validate: %v", err)
-	}
+	assert.ErrorContains(t, o.validate(), "org")
 }
 
 // A scan cut short before some namespaces returns no result for them; the
@@ -92,12 +90,8 @@ func TestReportScans(t *testing.T) {
 	} {
 		var out strings.Builder
 		err := reportScans(&out, tc.results, tc.namespaces)
-		if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
-			t.Errorf("%s: err = %v, want %q", tc.name, err, tc.wantErr)
-		}
-		if got := strings.Count(out.String(), "\n"); got != len(tc.results) {
-			t.Errorf("%s: printed %d lines, want %d", tc.name, got, len(tc.results))
-		}
+		assertErr(t, err, tc.wantErr, tc.name)
+		assert.Equal(t, len(tc.results), strings.Count(out.String(), "\n"), "%s: lines printed", tc.name)
 	}
 }
 
@@ -108,12 +102,10 @@ func TestConnectorsTokens(t *testing.T) {
 		{name: "ghe", orgs: []string{"corp"}, api: "https://ghe.example/api/v3", tokenEnv: "GHE_TOKEN"},
 	}, tokens)
 	want := []string{"tok-discovery", "tok-ghe"}
-	if len(cs) != len(want) {
-		t.Fatalf("got %d connectors, want %d", len(cs), len(want))
-	}
+	require.Len(t, cs, len(want))
 	for i, c := range cs {
-		if g, ok := c.(discovery.GitHub); !ok || g.Token != want[i] {
-			t.Errorf("connector %d: %+v, want token %q", i, c, want[i])
+		if assert.IsType(t, discovery.GitHub{}, c, "connector %d", i) {
+			assert.Equal(t, want[i], c.(discovery.GitHub).Token, "connector %d", i)
 		}
 	}
 }

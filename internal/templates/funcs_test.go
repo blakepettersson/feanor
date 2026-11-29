@@ -10,6 +10,8 @@ import (
 	"text/template"
 
 	"github.com/Masterminds/sprig/v3"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // served is every function a template may call, reviewed as hermetic (no
@@ -36,22 +38,14 @@ wrap wrapWith`)
 func TestFuncsAreReviewed(t *testing.T) {
 	got := slices.Sorted(maps.Keys(Funcs()))
 	want := slices.Sorted(slices.Values(served))
-	if !slices.Equal(got, want) {
-		for _, f := range got {
-			if !slices.Contains(want, f) {
-				t.Errorf("%s is served but not reviewed: list it if hermetic, or add it to notHermetic", f)
-			}
-		}
-		for _, f := range want {
-			if !slices.Contains(got, f) {
-				t.Errorf("%s is listed but not served", f)
-			}
-		}
+	for _, f := range got {
+		assert.Contains(t, want, f, "%s is served but not reviewed: list it if hermetic, or add it to notHermetic", f)
+	}
+	for _, f := range want {
+		assert.Contains(t, got, f, "%s is listed but not served", f)
 	}
 	for _, f := range notHermetic {
-		if slices.Contains(got, f) {
-			t.Errorf("%s isn't hermetic but is served", f)
-		}
+		assert.NotContains(t, got, f, "%s isn't hermetic but is served", f)
 	}
 }
 
@@ -106,11 +100,10 @@ func TestFuncBounds(t *testing.T) {
 		{`{{ wrapWith 1000 (repeat 7000 "-") (repeat 100 (print "a " (repeat 1000 "b") " ")) }}`, ""},
 	} {
 		got, err := render(t, tc.src)
-		switch {
-		case tc.want == "" && err == nil:
-			t.Errorf("%s: no error (%d bytes)", tc.src, len(got))
-		case tc.want != "" && (err != nil || got != tc.want):
-			t.Errorf("%s = %q, %v; want %q", tc.src, got, err, tc.want)
+		if tc.want == "" {
+			assert.Error(t, err, "%s: no error (%d bytes)", tc.src, len(got))
+		} else if assert.NoError(t, err, tc.src) {
+			assert.Equal(t, tc.want, got, tc.src)
 		}
 	}
 }
@@ -134,9 +127,8 @@ func TestRangesMatchSprig(t *testing.T) {
 				srcs = append(srcs, fmt.Sprintf("{{ untilStep %d %d %d }}", a, b, c), fmt.Sprintf("{{ seq %d %d %d }}", a, c, b))
 			}
 			for _, src := range srcs {
-				if got, want := call(ours, src), call(theirs, src); got != want {
-					t.Errorf("%s = %q, Sprig gives %q", src, got, want)
-				}
+				got, want := call(ours, src), call(theirs, src)
+				assert.Equal(t, want, got, "%s: ours, against Sprig's", src)
 			}
 		}
 	}
@@ -161,12 +153,18 @@ func TestRangesNearIntLimits(t *testing.T) {
 		{"{{ seq 100001 }}", ""},
 		{"{{ untilStep 0 10000000 -1 }}", "[]"},
 	} {
-		got, err := render(t, tc.src)
-		switch {
-		case tc.want == "" && err == nil:
-			t.Errorf("%s: no error (%d bytes)", tc.src, len(got))
-		case tc.want == "ok" && err != nil, tc.want != "" && tc.want != "ok" && (err != nil || got != tc.want):
-			t.Errorf("%s = %q, %v; want %q", tc.src, got, err, tc.want)
-		}
+		t.Run(tc.src, func(t *testing.T) {
+			got, err := render(t, tc.src)
+			switch tc.want {
+			case "":
+				require.Error(t, err, "%s: no error (%d bytes)", tc.src, len(got))
+			case "ok":
+				assert.NoError(t, err)
+			default:
+				if assert.NoError(t, err) {
+					assert.Equal(t, tc.want, got)
+				}
+			}
+		})
 	}
 }

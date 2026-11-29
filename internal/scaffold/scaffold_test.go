@@ -17,6 +17,9 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/blakepettersson/feanor/internal/catalog"
 	"github.com/blakepettersson/feanor/internal/gitprovider"
 	"github.com/blakepettersson/feanor/internal/principal"
@@ -96,63 +99,49 @@ func TestPreviewThenCreate(t *testing.T) {
 	svc, _, store, out := newService(t)
 
 	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "billing", "owner": "team-pay"}, PreviewOptions{})
-	if err != nil {
-		t.Fatalf("Preview: %v", err)
-	}
-	if pv.KeyFiles["README.md"] != "# billing\n" {
-		t.Errorf("key files = %v", pv.KeyFiles)
-	}
-	if _, err := os.Stat(filepath.Join(out, "billing")); !os.IsNotExist(err) {
-		t.Fatal("preview must not write anything")
-	}
+	require.NoError(t, err, "Preview")
+	assert.Equal(t, "# billing\n", pv.KeyFiles["README.md"], "key files = %v", pv.KeyFiles)
+	_, err = os.Stat(filepath.Join(out, "billing"))
+	require.ErrorIs(t, err, os.ErrNotExist, "preview must not write anything")
 
 	created, err := svc.Create(ctx, who, pv.PreviewID)
 	p := created.Project
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	if p.Owner != "team-pay" || p.TemplateName != "svc" || p.CreatedBy != "dev" || p.Source != catalog.SourceFeanor {
-		t.Errorf("project = %+v", p)
-	}
-	if b, err := os.ReadFile(filepath.Join(out, "billing", "README.md")); err != nil || string(b) != "# billing\n" {
-		t.Errorf("README = %q, %v", b, err)
-	}
-	if _, err := os.Stat(filepath.Join(out, "billing", templates.AnswersPath)); err != nil {
-		t.Errorf("answers file missing: %v", err)
-	}
-	if got, _ := store.ListProjects(ctx, catalog.Filter{TemplateName: "svc"}); len(got) != 1 {
-		t.Errorf("catalog has %d projects", len(got))
-	}
-	if a := store.Audit(); len(a) != 1 || a[0].Action != "project.create" {
-		t.Errorf("audit = %+v", a)
-	}
+	require.NoError(t, err, "Create")
+	assert.Equal(t, "team-pay", p.Owner)
+	assert.Equal(t, "svc", p.TemplateName)
+	assert.Equal(t, "dev", p.CreatedBy)
+	assert.Equal(t, catalog.SourceFeanor, p.Source)
+	b, err := os.ReadFile(filepath.Join(out, "billing", "README.md"))
+	require.NoError(t, err)
+	assert.Equal(t, "# billing\n", string(b), "README")
+	_, err = os.Stat(filepath.Join(out, "billing", templates.AnswersPath))
+	require.NoError(t, err, "answers file missing")
+	got, _ := store.ListProjects(ctx, catalog.Filter{TemplateName: "svc"})
+	assert.Len(t, got, 1, "projects in the catalog")
+	a := store.Audit()
+	require.Len(t, a, 1)
+	assert.Equal(t, "project.create", a[0].Action)
 
 	// A second create with the same name is refused at preview time.
-	if _, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "billing", "owner": "x"}, PreviewOptions{}); !errors.Is(err, ErrNameTaken) {
-		t.Errorf("want ErrNameTaken, got %v", err)
-	}
+	_, err = svc.Preview(ctx, who, "svc", map[string]any{"name": "billing", "owner": "x"}, PreviewOptions{})
+	require.ErrorIs(t, err, ErrNameTaken)
 	// So is the name of a project discovery marked gone: it keeps its
 	// name in the catalog, so registering a new one would fail after the
 	// repository was made.
-	if err := store.PutProject(ctx, catalog.Project{ID: "prj_gone", Name: "ledger", Owner: "x", RepoURL: "https://github.com/acme/ledger", State: catalog.StateGone}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "x"}, PreviewOptions{}); !errors.Is(err, ErrNameTaken) || !strings.Contains(err.Error(), "no longer finds") {
-		t.Errorf("a gone project's name: %v", err)
-	}
+	require.NoError(t, store.PutProject(ctx, catalog.Project{ID: "prj_gone", Name: "ledger", Owner: "x", RepoURL: "https://github.com/acme/ledger", State: catalog.StateGone}))
+	_, err = svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "x"}, PreviewOptions{})
+	require.ErrorIs(t, err, ErrNameTaken, "a gone project's name")
+	assert.ErrorContains(t, err, "no longer finds", "a gone project's name")
 }
 
 func TestCreateRefusesChangedTemplate(t *testing.T) {
 	ctx := t.Context()
 	svc, src, _, _ := newService(t)
 	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"}, PreviewOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	src.builds[0]["files/README.md.tmpl"] = &fstest.MapFile{Data: []byte("changed")}
-	if _, err := svc.Create(ctx, who, pv.PreviewID); !errors.Is(err, ErrTemplateChanged) {
-		t.Fatalf("want ErrTemplateChanged, got %v", err)
-	}
+	_, err = svc.Create(ctx, who, pv.PreviewID)
+	require.ErrorIs(t, err, ErrTemplateChanged)
 }
 
 // A preview ID is caller-supplied: one whose digest is missing or is really a
@@ -161,24 +150,23 @@ func TestCreateRefusesForgedDigest(t *testing.T) {
 	ctx := t.Context()
 	svc, _, _, out := newService(t)
 	for _, tc := range []struct {
+		name   string
 		digest string
 		want   error
 	}{
-		{"", ErrBadPreview},
-		{"1.0.0", ErrBadPreview},
-		{"sha256:" + strings.Repeat("0", 64), ErrTemplateChanged},
+		{"no digest", "", ErrBadPreview},
+		{"a version", "1.0.0", ErrBadPreview},
+		{"another digest", "sha256:" + strings.Repeat("0", 64), ErrTemplateChanged},
 	} {
-		id, err := encodePreview(previewToken{V: previewVersion, Provider: "local", Template: "svc", Version: "1.0.0", Digest: tc.digest, Inputs: map[string]any{"name": "forged", "owner": "o"}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := svc.Create(ctx, who, id); !errors.Is(err, tc.want) {
-			t.Errorf("digest %q: want %v, got %v", tc.digest, tc.want, err)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			id, err := encodePreview(previewToken{V: previewVersion, Provider: "local", Template: "svc", Version: "1.0.0", Digest: tc.digest, Inputs: map[string]any{"name": "forged", "owner": "o"}})
+			require.NoError(t, err)
+			_, err = svc.Create(ctx, who, id)
+			require.ErrorIs(t, err, tc.want, "digest %q", tc.digest)
+		})
 	}
-	if _, err := os.Stat(filepath.Join(out, "forged")); !os.IsNotExist(err) {
-		t.Error("a forged preview must not create anything")
-	}
+	_, err := os.Stat(filepath.Join(out, "forged"))
+	assert.ErrorIs(t, err, os.ErrNotExist, "a forged preview must not create anything")
 }
 
 // A new build of the same version must not stop a preview of the old build
@@ -187,28 +175,22 @@ func TestCreateUsesPreviewedBuild(t *testing.T) {
 	ctx := t.Context()
 	svc, src, _, out := newService(t)
 	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"}, PreviewOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	rebuilt := newFS()
 	rebuilt["files/README.md.tmpl"] = &fstest.MapFile{Data: []byte("rebuilt")}
 	src.builds = append(src.builds, rebuilt)
 
 	created, err := svc.Create(ctx, who, pv.PreviewID)
 	p := created.Project
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	if p.TemplateDigest != pv.Digest {
-		t.Errorf("registered digest %s, previewed %s", p.TemplateDigest, pv.Digest)
-	}
-	if b, err := os.ReadFile(filepath.Join(out, "a", "README.md")); err != nil || string(b) != "# a\n" {
-		t.Errorf("README = %q, %v; want the previewed build", b, err)
-	}
+	require.NoError(t, err, "Create")
+	assert.Equal(t, pv.Digest, p.TemplateDigest, "registered digest")
+	b, err := os.ReadFile(filepath.Join(out, "a", "README.md"))
+	require.NoError(t, err)
+	assert.Equal(t, "# a\n", string(b), "README; want the previewed build")
 	// A fresh preview picks up the new build.
-	if pv2, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "b", "owner": "o"}, PreviewOptions{}); err != nil || pv2.Digest == pv.Digest {
-		t.Errorf("second preview digest %v, %v; want the new build", pv2, err)
-	}
+	pv2, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "b", "owner": "o"}, PreviewOptions{})
+	require.NoError(t, err)
+	assert.NotEqual(t, pv.Digest, pv2.Digest, "second preview digest; want the new build")
 }
 
 // looseSource ignores the part of a ref after "@", like a Source that
@@ -227,42 +209,33 @@ func TestCreateRefusesLooselyResolvedDigest(t *testing.T) {
 	svc, src, _, out := newService(t)
 	svc.Templates = looseSource{src}
 	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"}, PreviewOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	rebuilt := newFS()
 	rebuilt["files/README.md.tmpl"] = &fstest.MapFile{Data: []byte("rebuilt")}
 	src.builds = append(src.builds, rebuilt)
 
-	if _, err := svc.Create(ctx, who, pv.PreviewID); !errors.Is(err, ErrTemplateChanged) {
-		t.Fatalf("want ErrTemplateChanged, got %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(out, "a")); !os.IsNotExist(err) {
-		t.Error("a mismatched build must not create anything")
-	}
+	_, err = svc.Create(ctx, who, pv.PreviewID)
+	require.ErrorIs(t, err, ErrTemplateChanged)
+	_, err = os.Stat(filepath.Join(out, "a"))
+	assert.ErrorIs(t, err, os.ErrNotExist, "a mismatched build must not create anything")
 }
 
 func TestAllowList(t *testing.T) {
 	svc, _, _, _ := newService(t)
 	svc.Allowed = []string{"other"}
-	if _, err := svc.Preview(t.Context(), who, "svc", nil, PreviewOptions{}); !errors.Is(err, ErrNotAllowed) {
-		t.Fatalf("want ErrNotAllowed, got %v", err)
-	}
+	_, err := svc.Preview(t.Context(), who, "svc", nil, PreviewOptions{})
+	require.ErrorIs(t, err, ErrNotAllowed)
 	list, err := svc.ListTemplates(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(list.Templates) != 0 || list.Note != "" {
-		t.Errorf("allow-list not applied to ListTemplates, or a note with no package list: %+v", list)
-	}
+	require.NoError(t, err)
+	assert.Empty(t, list.Templates, "allow-list not applied to ListTemplates")
+	assert.Empty(t, list.Note, "a note with no package list")
 }
 
 func TestBadPreviewID(t *testing.T) {
 	svc, _, _, _ := newService(t)
 	for _, id := range []string{"", "nope", "pv1_!!!", "pv1_e30"} {
-		if _, err := svc.Create(t.Context(), who, id); !errors.Is(err, ErrBadPreview) {
-			t.Errorf("%q: want ErrBadPreview, got %v", id, err)
-		}
+		_, err := svc.Create(t.Context(), who, id)
+		assert.ErrorIs(t, err, ErrBadPreview, "%q", id)
 	}
 }
 
@@ -289,21 +262,16 @@ func TestCreateAuditRecordsThePackage(t *testing.T) {
 			svc, src, store, _ := newService(t)
 			src.origin = tc.origin
 			pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"}, PreviewOptions{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := svc.Create(ctx, who, pv.PreviewID); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
+			_, err = svc.Create(ctx, who, pv.PreviewID)
+			require.NoError(t, err)
 			a := store.Audit()
-			if len(a) != 1 {
-				t.Fatalf("audit = %+v", a)
-			}
+			require.Len(t, a, 1)
 			for _, k := range []string{"package_repository", "manifest_digest", "signer"} {
 				got, ok := a[0].Details[k]
-				if want, wantOK := tc.want[k]; ok != wantOK || got != want {
-					t.Errorf("details[%q] = %v (present %v), want %v (present %v)", k, got, ok, want, wantOK)
-				}
+				want, wantOK := tc.want[k]
+				assert.Equal(t, wantOK, ok, "details[%q] present", k)
+				assert.Equal(t, want, got, "details[%q]", k)
 			}
 		})
 	}
@@ -347,100 +315,85 @@ func TestProviders(t *testing.T) {
 	in := func(name string) map[string]any { return map[string]any{"name": name, "owner": "o"} }
 
 	// The default first, then by name.
-	if got := svc.ListProviders(); len(got) != 2 || got[0].Name != "work" || !got[0].Default || got[1].Name != "disk" || got[1].Where != "local place" {
-		t.Errorf("ListProviders = %+v", got)
-	}
+	providers := svc.ListProviders()
+	require.Len(t, providers, 2)
+	assert.Equal(t, "work", providers[0].Name)
+	assert.True(t, providers[0].Default, "work is the default")
+	assert.Equal(t, "disk", providers[1].Name)
+	assert.Equal(t, "local place", providers[1].Where)
 
 	// Chosen at preview, shown there, and used by create with the directory.
 	pv, err := svc.Preview(ctx, who, "svc", in("chosen"), PreviewOptions{Provider: "disk", Directory: "/code"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if pv.Provider != "disk" || pv.Destination != "local:/code/chosen" || len(pv.Warnings) != 1 || pv.Warnings[0] != "local warning" {
-		t.Errorf("preview = provider %q, destination %q, warnings %v", pv.Provider, pv.Destination, pv.Warnings)
-	}
-	if _, err := svc.Create(ctx, who, pv.PreviewID); err != nil {
-		t.Fatal(err)
-	}
-	if len(local.created) != 1 || local.created[0].Directory != "/code" || len(gh.created) != 0 {
-		t.Errorf("created on disk %v, work %v; want one on disk in /code", local.created, gh.created)
-	}
-	if a := store.Audit(); a[len(a)-1].Details["provider"] != "disk" {
-		t.Errorf("audit = %+v", a[len(a)-1])
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "disk", pv.Provider)
+	assert.Equal(t, "local:/code/chosen", pv.Destination)
+	assert.Equal(t, []string{"local warning"}, pv.Warnings)
+	_, err = svc.Create(ctx, who, pv.PreviewID)
+	require.NoError(t, err)
+	require.Len(t, local.created, 1, "want one created on disk")
+	assert.Equal(t, "/code", local.created[0].Directory)
+	assert.Empty(t, gh.created, "created on work")
+	a := store.Audit()
+	assert.Equal(t, "disk", a[len(a)-1].Details["provider"], "audit")
 
 	// No provider named: the default.
 	pv, err = svc.Preview(ctx, who, "svc", in("defaulted"), PreviewOptions{})
-	if err != nil || pv.Provider != "work" {
-		t.Fatalf("default preview: %v, %v", pv, err)
-	}
-	if _, err := svc.Create(ctx, who, pv.PreviewID); err != nil || len(gh.created) != 1 {
-		t.Errorf("default create: %v, %v", gh.created, err)
-	}
+	require.NoError(t, err, "default preview")
+	require.Equal(t, "work", pv.Provider, "default preview")
+	_, err = svc.Create(ctx, who, pv.PreviewID)
+	require.NoError(t, err, "default create")
+	assert.Len(t, gh.created, 1, "default create")
 
 	// A failed create is audited with the provider it went to.
 	pv, err = svc.Preview(ctx, who, "svc", in("broken"), PreviewOptions{Provider: "disk"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	local.fail = errors.New("disk full")
-	if _, err := svc.Create(ctx, who, pv.PreviewID); err == nil {
-		t.Fatal("want the provider's error")
-	}
+	_, err = svc.Create(ctx, who, pv.PreviewID)
+	require.Error(t, err, "want the provider's error")
 	local.fail = nil
-	if a := store.Audit(); a[len(a)-1].Action != "project.create_failed" || a[len(a)-1].Details["provider"] != "disk" {
-		t.Errorf("failed-create audit = %+v", a[len(a)-1])
-	}
+	a = store.Audit()
+	assert.Equal(t, "project.create_failed", a[len(a)-1].Action, "failed-create audit")
+	assert.Equal(t, "disk", a[len(a)-1].Details["provider"], "failed-create audit")
 
 	// So is one whose repository was made but couldn't be registered.
 	pv, err = svc.Preview(ctx, who, "svc", in("unregistered"), PreviewOptions{Provider: "disk"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	svc.Catalog = failPut{store}
-	if _, err := svc.Create(ctx, who, pv.PreviewID); err == nil {
-		t.Fatal("want the catalog's error")
-	}
+	_, err = svc.Create(ctx, who, pv.PreviewID)
+	require.Error(t, err, "want the catalog's error")
 	svc.Catalog = store
-	if a := store.Audit(); a[len(a)-1].Action != "project.register_failed" || a[len(a)-1].Details["provider"] != "disk" || a[len(a)-1].Details["template"] != pv.Template+"@"+pv.Version {
-		t.Errorf("failed-register audit = %+v", a[len(a)-1])
-	}
+	a = store.Audit()
+	assert.Equal(t, "project.register_failed", a[len(a)-1].Action, "failed-register audit")
+	assert.Equal(t, "disk", a[len(a)-1].Details["provider"], "failed-register audit")
+	assert.Equal(t, pv.Template+"@"+pv.Version, a[len(a)-1].Details["template"], "failed-register audit")
 
 	// An unknown provider names the configured ones.
-	if _, err := svc.Preview(ctx, who, "svc", in("x"), PreviewOptions{Provider: "nope"}); !errors.Is(err, ErrUnknownProvider) || !strings.Contains(err.Error(), "disk, work") {
-		t.Errorf("unknown provider: %v", err)
-	}
+	_, err = svc.Preview(ctx, who, "svc", in("x"), PreviewOptions{Provider: "nope"})
+	require.ErrorIs(t, err, ErrUnknownProvider, "unknown provider")
+	require.ErrorContains(t, err, "disk, work", "unknown provider")
 
 	// A provider removed between preview and create: refused, not redirected.
 	pv, err = svc.Preview(ctx, who, "svc", in("orphan"), PreviewOptions{Provider: "disk"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	delete(svc.Providers, "disk")
-	if _, err := svc.Create(ctx, who, pv.PreviewID); !errors.Is(err, ErrUnknownProvider) || !strings.Contains(err.Error(), "preview again") {
-		t.Errorf("create after the provider went: %v", err)
-	}
-	if len(gh.created) != 1 {
-		t.Errorf("redirected to the default: %v", gh.created)
-	}
+	_, err = svc.Create(ctx, who, pv.PreviewID)
+	require.ErrorIs(t, err, ErrUnknownProvider, "create after the provider went")
+	require.ErrorContains(t, err, "preview again", "create after the provider went")
+	assert.Len(t, gh.created, 1, "redirected to the default")
 
 	// Caller-controlled sizes are bounded.
-	if _, err := svc.Preview(ctx, who, "svc", in("x"), PreviewOptions{Directory: "/" + strings.Repeat("a", maxDirectory)}); err == nil {
-		t.Error("an oversized directory was accepted")
-	}
+	_, err = svc.Preview(ctx, who, "svc", in("x"), PreviewOptions{Directory: "/" + strings.Repeat("a", maxDirectory)})
+	require.Error(t, err, "an oversized directory was accepted")
 	// ... including in a pv2_ preview ID the caller made itself, which
 	// Preview never saw.
 	forged, err := encodePreview(previewToken{
 		V: previewVersion, Template: pv.Template, Version: pv.Version, Digest: pv.Digest, Inputs: pv.Inputs,
 		Provider: "disk", Directory: "/" + strings.Repeat("b", maxDirectory),
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	svc.Providers["disk"] = gitprovider.Local{Root: t.TempDir()}
-	if _, err := svc.Create(ctx, who, forged); !errors.Is(err, ErrBadPreview) {
-		t.Errorf("forged oversized directory: %v", err)
-	}
+	_, err = svc.Create(ctx, who, forged)
+	assert.ErrorIs(t, err, ErrBadPreview, "forged oversized directory")
 }
 
 // Preview IDs from before providers could be chosen are refused: a replica
@@ -448,13 +401,10 @@ func TestProviders(t *testing.T) {
 func TestOldPreviewIDsAreRefused(t *testing.T) {
 	svc, _, _, _ := newService(t)
 	old, err := json.Marshal(map[string]any{"v": 1, "t": "svc", "ver": "1.0.0", "d": "sha256:" + strings.Repeat("0", 64), "i": map[string]any{}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, id := range []string{"pv1_" + base64.RawURLEncoding.EncodeToString(old), "pv2_" + base64.RawURLEncoding.EncodeToString(old)} {
-		if _, err := svc.Create(t.Context(), who, id); !errors.Is(err, ErrBadPreview) {
-			t.Errorf("%.8s…: want ErrBadPreview, got %v", id, err)
-		}
+		_, err := svc.Create(t.Context(), who, id)
+		assert.ErrorIs(t, err, ErrBadPreview, "%.8s…", id)
 	}
 }
 
@@ -490,47 +440,43 @@ func TestCreateHandsBackADownload(t *testing.T) {
 	svc.DefaultProvider = "laptop"
 
 	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "o"}, PreviewOptions{Directory: "/code"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasSuffix(pv.ArchiveDigest, "-files") || pv.ArchiveDigest == "sha256:0-files" {
-		t.Errorf("preview archive digest = %q, want the plan's, from the rendered files", pv.ArchiveDigest)
-	}
+	require.NoError(t, err)
+	assert.True(t, strings.HasSuffix(pv.ArchiveDigest, "-files"), "preview archive digest = %q, want the plan's", pv.ArchiveDigest)
+	assert.NotEqual(t, "sha256:0-files", pv.ArchiveDigest, "want the plan's, from the rendered files")
 	c, err := svc.Create(ctx, who, pv.PreviewID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.Download == nil || c.Download.Digest != pv.ArchiveDigest || c.Project.ID != "" || c.Warnings == nil {
-		t.Fatalf("created = %+v", c)
-	}
+	require.NoError(t, err)
+	require.NotNil(t, c.Download, "created = %+v", c)
+	require.Equal(t, pv.ArchiveDigest, c.Download.Digest)
+	require.Empty(t, c.Project.ID)
+	require.NotNil(t, c.Warnings)
 	// The provider gets the preview ID to render the archive again from.
-	if len(dp.created) != 1 || dp.created[0].Preview != pv.PreviewID || dp.created[0].Directory != "/code" {
-		t.Errorf("provider options = %+v", dp.created)
-	}
-	if got, _ := store.ListProjects(ctx, catalog.Filter{}); len(got) != 0 {
-		t.Errorf("a download registered %+v", got)
-	}
-	if a := store.Audit(); len(a) != 1 || a[0].Action != "project.delivery_created" || a[0].Details["archive_digest"] != pv.ArchiveDigest || a[0].Details["provider"] != "laptop" {
-		t.Errorf("audit = %+v", a)
-	}
+	require.Len(t, dp.created, 1, "provider options")
+	assert.Equal(t, pv.PreviewID, dp.created[0].Preview, "provider options")
+	assert.Equal(t, "/code", dp.created[0].Directory, "provider options")
+	registered, _ := store.ListProjects(ctx, catalog.Filter{})
+	assert.Empty(t, registered, "a download registered a project")
+	a := store.Audit()
+	require.Len(t, a, 1)
+	assert.Equal(t, "project.delivery_created", a[0].Action)
+	assert.Equal(t, pv.ArchiveDigest, a[0].Details["archive_digest"])
+	assert.Equal(t, "laptop", a[0].Details["provider"])
 
 	// Deliver renders the same preview again, as the download does, and
 	// Register records a draft that holds the name.
 	d, err := svc.Deliver(ctx, pv.PreviewID, "dev")
-	if err != nil || fmt.Sprintf("sha256:%d-files", len(d.Files)) != pv.ArchiveDigest {
-		t.Fatalf("Deliver = %d files, %v", len(d.Files), err)
-	}
-	if _, err := svc.Deliver(ctx, "pv2_garbage", "dev"); !errors.Is(err, ErrBadPreview) {
-		t.Errorf("Deliver(garbage) = %v", err)
-	}
-	if err := d.Register(ctx); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err, "Deliver")
+	require.Equal(t, pv.ArchiveDigest, fmt.Sprintf("sha256:%d-files", len(d.Files)), "Deliver's files")
+	_, err = svc.Deliver(ctx, "pv2_garbage", "dev")
+	require.ErrorIs(t, err, ErrBadPreview, "Deliver(garbage)")
+	require.NoError(t, d.Register(ctx))
 	got, _ := store.ListProjects(ctx, catalog.Filter{Name: "ledger"})
-	if len(got) != 1 || got[0].State != catalog.StateClient || got[0].RepoURL != "" || got[0].CreatedBy != "dev" || got[0].Owner != "o" ||
-		got[0].DraftExpiresAt == nil || !got[0].DraftExpiresAt.Equal(svc.now().Add(svc.DraftTTL)) {
-		t.Fatalf("draft = %+v", got)
-	}
+	require.Len(t, got, 1)
+	require.Equal(t, catalog.StateClient, got[0].State)
+	require.Empty(t, got[0].RepoURL)
+	require.Equal(t, "dev", got[0].CreatedBy)
+	require.Equal(t, "o", got[0].Owner)
+	require.NotNil(t, got[0].DraftExpiresAt)
+	require.WithinDuration(t, svc.now().Add(svc.DraftTTL), *got[0].DraftExpiresAt, 0)
 	// The draft's audit event says which package it came from, as a create's does.
 	var drafted map[string]any
 	for _, e := range store.Audit() {
@@ -538,19 +484,16 @@ func TestCreateHandsBackADownload(t *testing.T) {
 			drafted = e.Details
 		}
 	}
-	if drafted["manifest_digest"] != "sha256:ccc" || drafted["package_repository"] != "reg.test/acme/svc" || drafted["signer"] != "https://github.com/acme/ci" {
-		t.Errorf("draft audit = %v", drafted)
-	}
+	assert.Equal(t, "sha256:ccc", drafted["manifest_digest"], "draft audit")
+	assert.Equal(t, "reg.test/acme/svc", drafted["package_repository"], "draft audit")
+	assert.Equal(t, "https://github.com/acme/ci", drafted["signer"], "draft audit")
 	// The draft holds the name: another preview, create or download of it fails.
-	if _, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "o"}, PreviewOptions{Directory: "/code"}); !errors.Is(err, ErrNameTaken) || !strings.Contains(err.Error(), "link_repo") {
-		t.Errorf("preview of a drafted name: %v", err)
-	}
-	if _, err := svc.Deliver(ctx, pv.PreviewID, "dev"); !errors.Is(err, ErrNameTaken) {
-		t.Errorf("deliver of a drafted name: %v", err)
-	}
-	if err := d.Register(ctx); !errors.Is(err, ErrNameTaken) {
-		t.Errorf("registering twice: %v", err)
-	}
+	_, err = svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "o"}, PreviewOptions{Directory: "/code"})
+	require.ErrorIs(t, err, ErrNameTaken, "preview of a drafted name")
+	require.ErrorContains(t, err, "link_repo", "preview of a drafted name")
+	_, err = svc.Deliver(ctx, pv.PreviewID, "dev")
+	require.ErrorIs(t, err, ErrNameTaken, "deliver of a drafted name")
+	assert.ErrorIs(t, d.Register(ctx), ErrNameTaken, "registering twice")
 }
 
 // readerProvider is a provider that can read one repository's answers.
@@ -585,16 +528,10 @@ func TestLinkRepo(t *testing.T) {
 		svc.Providers = map[string]gitprovider.Provider{"laptop": &downloadProvider{}, "work": gh}
 		svc.DefaultProvider = "laptop"
 		pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "o"}, PreviewOptions{Directory: "/code"})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		d, err := svc.Deliver(ctx, pv.PreviewID, "dev")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := d.Register(ctx); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
+		require.NoError(t, d.Register(ctx))
 		got, _ := store.ListProjects(ctx, catalog.Filter{Name: "ledger"})
 		answers, _ := json.Marshal(templates.Answers{Template: got[0].TemplateName, Version: got[0].TemplateVersion, Digest: got[0].TemplateDigest, Inputs: got[0].Inputs})
 		gh.answers = answers
@@ -604,89 +541,78 @@ func TestLinkRepo(t *testing.T) {
 	t.Run("checked through a provider", func(t *testing.T) {
 		svc, store, _, draft := draftService(t)
 		l, err := svc.LinkRepo(ctx, who, "Ledger", "https://github.com/acme/ledger")
-		if err != nil || !l.Verified || !strings.Contains(l.Note, "matches") {
-			t.Fatalf("link = %+v, %v", l, err)
-		}
+		require.NoError(t, err)
+		require.True(t, l.Verified, "link = %+v", l)
+		require.Contains(t, l.Note, "matches")
 		p, err := store.GetProject(ctx, draft.ID)
-		if err != nil || p.State != "" || p.DraftExpiresAt != nil || p.RepoURL != "https://github.com/acme/ledger" {
-			t.Errorf("project = %+v, %v", p, err)
-		}
+		require.NoError(t, err)
+		assert.Empty(t, p.State)
+		assert.Nil(t, p.DraftExpiresAt)
+		assert.Equal(t, "https://github.com/acme/ledger", p.RepoURL)
 		// Claimed, it no longer expires.
 		store.Now = func() time.Time { return now.Add(365 * 24 * time.Hour) }
-		if _, err := store.GetProject(ctx, draft.ID); err != nil {
-			t.Errorf("a claimed project expired: %v", err)
-		}
-		if _, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger"); !errors.Is(err, ErrNoDraft) {
-			t.Errorf("linking twice: %v", err)
-		}
+		_, err = store.GetProject(ctx, draft.ID)
+		require.NoError(t, err, "a claimed project expired")
+		_, err = svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger")
+		assert.ErrorIs(t, err, ErrNoDraft, "linking twice")
 	})
 	t.Run("answers that don't match", func(t *testing.T) {
 		svc, store, gh, draft := draftService(t)
 		gh.answers = []byte(`{"template":"svc","version":"1.0.0","digest":"sha256:other","inputs":{"name":"ledger","owner":"o"}}`)
-		if _, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger"); !errors.Is(err, ErrRepoMismatch) {
-			t.Errorf("mismatch: %v", err)
-		}
+		_, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger")
+		require.ErrorIs(t, err, ErrRepoMismatch, "mismatch")
 		readErr := errors.New("HTTP 502")
 		gh.answers, gh.err = nil, readErr
-		if _, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger"); !errors.Is(err, readErr) {
-			t.Errorf("read failed: %v", err)
-		}
+		_, err = svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger")
+		require.ErrorIs(t, err, readErr, "read failed")
 		// The verdicts themselves are TestJudgeRepo; here, that a refused
 		// link leaves the draft alone.
-		if p, _ := store.GetProject(ctx, draft.ID); p.State != catalog.StateClient {
-			t.Errorf("a refused link changed the draft: %+v", p)
-		}
+		p, _ := store.GetProject(ctx, draft.ID)
+		assert.Equal(t, catalog.StateClient, p.State, "a refused link changed the draft: %+v", p)
 	})
 	t.Run("a repository the provider can't see", func(t *testing.T) {
 		svc, _, gh, _ := draftService(t)
 		gh.err = fmt.Errorf("%w: alice/ledger", gitprovider.ErrNotReadable)
 		l, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/alice/ledger")
-		if err != nil || l.Verified || !strings.Contains(l.Note, "can't read") || l.Project.RepoURL != "https://github.com/alice/ledger" {
-			t.Errorf("link = %+v, %v", l, err)
-		}
+		require.NoError(t, err)
+		assert.False(t, l.Verified)
+		assert.Contains(t, l.Note, "can't read")
+		assert.Equal(t, "https://github.com/alice/ledger", l.Project.RepoURL)
 	})
 	t.Run("a host no provider reads", func(t *testing.T) {
 		svc, _, _, _ := draftService(t)
 		l, err := svc.LinkRepo(ctx, who, "ledger", "https://gitlab.example/acme/ledger")
-		if err != nil || l.Verified || !strings.Contains(l.Note, "not checked") || l.Project.RepoURL != "https://gitlab.example/acme/ledger" {
-			t.Errorf("link = %+v, %v", l, err)
-		}
+		require.NoError(t, err)
+		assert.False(t, l.Verified)
+		assert.Contains(t, l.Note, "not checked")
+		assert.Equal(t, "https://gitlab.example/acme/ledger", l.Project.RepoURL)
 	})
 	// The input checks themselves are TestCheckLinkInput; here, that
 	// LinkRepo applies them and looks the name up.
 	t.Run("refused inputs", func(t *testing.T) {
 		svc, _, _, _ := draftService(t)
-		if _, err := svc.LinkRepo(ctx, who, "ledger", "http://github.com/acme/ledger"); err == nil || !strings.Contains(err.Error(), "https URL") {
-			t.Errorf("an http URL: %v", err)
-		}
-		if _, err := svc.LinkRepo(ctx, who, "other", "https://github.com/acme/other"); !errors.Is(err, ErrNoDraft) {
-			t.Errorf("an unknown name: %v", err)
-		}
+		_, err := svc.LinkRepo(ctx, who, "ledger", "http://github.com/acme/ledger")
+		require.ErrorContains(t, err, "https URL", "an http URL")
+		_, err = svc.LinkRepo(ctx, who, "other", "https://github.com/acme/other")
+		require.ErrorIs(t, err, ErrNoDraft, "an unknown name")
 		// An empty name would match every project in the lookup, so it must
 		// be refused before it.
-		if _, err := svc.LinkRepo(ctx, who, " ", "https://github.com/acme/ledger"); err == nil || !strings.Contains(err.Error(), "name is required") {
-			t.Errorf("an empty name: %v", err)
-		}
+		_, err = svc.LinkRepo(ctx, who, " ", "https://github.com/acme/ledger")
+		assert.ErrorContains(t, err, "name is required", "an empty name")
 	})
 	t.Run("a project with a repository isn't a draft", func(t *testing.T) {
 		svc, store, _, _ := draftService(t)
-		if err := store.PutProject(ctx, catalog.Project{ID: "prj_x", Name: "billing", RepoURL: "https://github.com/acme/billing"}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := svc.LinkRepo(ctx, who, "billing", "https://github.com/acme/elsewhere"); !errors.Is(err, ErrNoDraft) ||
-			!strings.Contains(err.Error(), "already linked to https://github.com/acme/billing") {
-			t.Errorf("relinking a real project: %v", err)
-		}
+		require.NoError(t, store.PutProject(ctx, catalog.Project{ID: "prj_x", Name: "billing", RepoURL: "https://github.com/acme/billing"}))
+		_, err := svc.LinkRepo(ctx, who, "billing", "https://github.com/acme/elsewhere")
+		require.ErrorIs(t, err, ErrNoDraft, "relinking a real project")
+		assert.ErrorContains(t, err, "already linked to https://github.com/acme/billing", "relinking a real project")
 	})
 	t.Run("an expired draft frees its name", func(t *testing.T) {
 		svc, store, _, _ := draftService(t)
 		store.Now = func() time.Time { return now.Add(svc.DraftTTL) }
-		if _, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger"); !errors.Is(err, ErrNoDraft) {
-			t.Errorf("an expired draft was claimed: %v", err)
-		}
-		if err := store.PutProject(ctx, catalog.Project{ID: "prj_new", Name: "ledger", RepoURL: "https://github.com/acme/ledger"}); err != nil {
-			t.Errorf("the name stayed taken: %v", err)
-		}
+		_, err := svc.LinkRepo(ctx, who, "ledger", "https://github.com/acme/ledger")
+		require.ErrorIs(t, err, ErrNoDraft, "an expired draft was claimed")
+		assert.NoError(t, store.PutProject(ctx, catalog.Project{ID: "prj_new", Name: "ledger", RepoURL: "https://github.com/acme/ledger"}), "the name stayed taken")
 	})
 }
 
@@ -709,13 +635,11 @@ func TestCreateLogsAnUnrecordedAudit(t *testing.T) {
 	svc, _, store, _ := newService(t)
 	svc.Catalog = auditFails{store}
 	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "team-pay"}, PreviewOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := svc.Create(ctx, who, pv.PreviewID); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	if out := logged.String(); !strings.Contains(out, "audit: event not recorded") || !strings.Contains(out, "action=project.create") || !strings.Contains(out, "connection reset") {
-		t.Errorf("log = %q", out)
-	}
+	require.NoError(t, err)
+	_, err = svc.Create(ctx, who, pv.PreviewID)
+	require.NoError(t, err, "Create")
+	out := logged.String()
+	assert.Contains(t, out, "audit: event not recorded")
+	assert.Contains(t, out, "action=project.create")
+	assert.Contains(t, out, "connection reset")
 }

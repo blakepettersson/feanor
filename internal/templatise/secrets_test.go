@@ -1,13 +1,13 @@
 package templatise
 
 import (
-	"errors"
-	"math"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Fake credentials, put together at run time so this file never holds a
@@ -22,20 +22,14 @@ var (
 
 func TestSecretRulesCompile(t *testing.T) {
 	rs, err := rules()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rs.Rules) < 200 {
-		t.Errorf("%d rules; the embedded gitleaks set has over 200", len(rs.Rules))
-	}
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, len(rs.Rules), 200, "the embedded gitleaks set has over 200 rules")
 }
 
 func rulesFound(t *testing.T, files map[string]string) []string {
 	t.Helper()
 	found, err := FindSecrets(source(files))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var got []string
 	for _, s := range found {
 		got = append(got, s.Path+":"+s.Rule)
@@ -59,30 +53,23 @@ func TestFindSecretsByContent(t *testing.T) {
 		"a word":           {"password = \"changeme\"\n", nil},
 		"plain code":       {"package main\n\nfunc main() { println(\"hello\") }\n", nil},
 	} {
-		if got := rulesFound(t, map[string]string{"f.ini": tc.content}); !slices.Equal(got, tc.want) {
-			t.Errorf("%s: found %v, want %v", name, got, tc.want)
-		}
+		assert.Equal(t, tc.want, rulesFound(t, map[string]string{"f.ini": tc.content}), name)
 	}
 	// Invalid UTF-8 (a Latin-1 comment) is still text to scan.
-	if got := rulesFound(t, map[string]string{"latin1.ini": "# caf\xe9\naws_access_key_id = " + fakeAWS + "\n"}); !slices.Equal(got, []string{"latin1.ini:aws-access-token"}) {
-		t.Errorf("latin-1: %v", got)
-	}
+	assert.Equal(t, []string{"latin1.ini:aws-access-token"}, rulesFound(t, map[string]string{"latin1.ini": "# caf\xe9\naws_access_key_id = " + fakeAWS + "\n"}), "latin-1")
 	// azure-ad-client-secret's match starts with the previous line's
 	// newline: the finding is on the next line, and a gitleaks:allow on the
 	// previous line doesn't let it through.
 	found, err := FindSecrets(source(map[string]string{"a.ini": "x=1 # gitleaks:allow\n" + fakeAzure + "\n"}))
-	if err != nil || len(found) != 1 || found[0].Rule != "azure-ad-client-secret" || found[0].Line != 2 {
-		t.Errorf("a match after a newline: %+v, %v", found, err)
-	}
+	require.NoError(t, err, "a match after a newline")
+	require.Len(t, found, 1, "a match after a newline")
+	assert.Equal(t, "azure-ad-client-secret", found[0].Rule, "a match after a newline")
+	assert.Equal(t, 2, found[0].Line, "a match after a newline")
 	// The global allowlist skips files by path: go.sum is all hashes.
-	if got := rulesFound(t, map[string]string{"go.sum": "aws_access_key_id = " + fakeAWS + "\n"}); len(got) != 0 {
-		t.Errorf("go.sum: %v", got)
-	}
+	assert.Empty(t, rulesFound(t, map[string]string{"go.sum": "aws_access_key_id = " + fakeAWS + "\n"}), "go.sum")
 	// Binary content isn't scanned (blob.dat, which gitleaks' path
 	// allowlist doesn't cover); path-only rules still apply.
-	if got := rulesFound(t, map[string]string{"blob.dat": "\x00" + fakeAWS, "cert.p12": "\x00"}); !slices.Equal(got, []string{"cert.p12:file-name", "cert.p12:pkcs12-file"}) {
-		t.Errorf("binary files: %v", got)
-	}
+	assert.Equal(t, []string{"cert.p12:file-name", "cert.p12:pkcs12-file"}, rulesFound(t, map[string]string{"blob.dat": "\x00" + fakeAWS, "cert.p12": "\x00"}), "binary files")
 }
 
 func TestFindSecretsByName(t *testing.T) {
@@ -96,9 +83,7 @@ func TestFindSecretsByName(t *testing.T) {
 		".aws/credentials": true, "my.aws/credentials": false, "ops/x.kube/config": false,
 	} {
 		_, got := secretName(p, nil)
-		if got != want {
-			t.Errorf("secretName(%q) = %v, want %v", p, got, want)
-		}
+		assert.Equal(t, want, got, "secretName(%q)", p)
 	}
 	for content, want := range map[string]bool{
 		"//registry.npmjs.org/:_authToken=npm_abc123\n":     true,
@@ -129,9 +114,8 @@ func TestFindSecretsByName(t *testing.T) {
 		case strings.HasPrefix(content, "\""):
 			name = ".yarnrc"
 		}
-		if _, got := secretName(name, []byte(content)); got != want {
-			t.Errorf("%s %q: %v, want %v", name, content, got, want)
-		}
+		_, got := secretName(name, []byte(content))
+		assert.Equal(t, want, got, "%s %q", name, content)
 	}
 }
 
@@ -147,9 +131,7 @@ func TestAllowlists(t *testing.T) {
 			{Condition: "OR", Paths: []string{`^vendor/`}},
 		},
 	}}}
-	if err := rs.compile(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, rs.compile())
 	for _, tc := range []struct {
 		path, content string
 		found         bool
@@ -163,25 +145,18 @@ func TestAllowlists(t *testing.T) {
 		{"vendor/x.txt", "secret=realvalue", false},
 		{"a.txt", "nothing here", false},
 	} {
-		if got := len(rs.scan(tc.path, []byte(tc.content))) > 0; got != tc.found {
-			t.Errorf("%s %q: found %v, want %v", tc.path, tc.content, got, tc.found)
-		}
+		got := len(rs.scan(tc.path, []byte(tc.content))) > 0
+		assert.Equal(t, tc.found, got, "%s %q: found", tc.path, tc.content)
 	}
 }
 
 func TestSecretGroupAndEntropy(t *testing.T) {
 	r := rule{regex: regexp.MustCompile(`(a)?key=(\w+)`)}
-	if got := r.secret("key=value"); got != "value" { // the first non-empty group
-		t.Errorf("first group: %q", got)
-	}
+	assert.Equal(t, "value", r.secret("key=value"), "first group") // the first non-empty group
 	r.SecretGroup = 2
-	if got := r.secret("akey=value"); got != "value" {
-		t.Errorf("secret group: %q", got)
-	}
+	assert.Equal(t, "value", r.secret("akey=value"), "secret group")
 	for s, want := range map[string]float64{"": 0, "aaaa": 0, "ab": 1, "abcd": 2} {
-		if got := entropy(s); math.Abs(got-want) > 1e-9 {
-			t.Errorf("entropy(%q) = %v, want %v", s, got, want)
-		}
+		assert.InDelta(t, want, entropy(s), 1e-9, "entropy(%q)", s)
 	}
 }
 
@@ -189,18 +164,14 @@ func TestSecretGroupAndEntropy(t *testing.T) {
 // positive there would refuse every init of a Feanor-made project.
 func TestBundledTemplatesHaveNoSecrets(t *testing.T) {
 	matches, err := filepath.Glob("../../templates/*/files")
-	if err != nil || len(matches) == 0 {
-		t.Fatalf("no bundled templates: %v", err)
-	}
+	require.NoError(t, err)
+	require.NotEmpty(t, matches, "no bundled templates")
 	for _, dir := range matches {
 		src, err := Select(t.Context(), dir, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		found, err := FindSecrets(src)
-		if err != nil || len(found) > 0 {
-			t.Errorf("%s: %+v, %v", dir, found, err)
-		}
+		require.NoError(t, err, dir)
+		assert.Empty(t, found, dir)
 	}
 }
 
@@ -213,25 +184,25 @@ func TestPlanInitSecrets(t *testing.T) {
 	opts := InitOptions{Name: "x", Replacements: []Replacement{{Value: "billing-api", Input: "name"}}}
 	_, err := PlanInit(src, opts)
 	var se *SecretsError
-	if !errors.As(err, &se) || len(se.Found) != 2 {
-		t.Fatalf("err = %v", err)
-	}
+	require.ErrorAs(t, err, &se)
+	require.Len(t, se.Found, 2)
 	// The error says where, never what.
-	if msg := err.Error(); !strings.Contains(msg, "config.ini:1  aws-access-token") || !strings.Contains(msg, ".env  file-name") || strings.Contains(msg, fakeAWS) {
-		t.Errorf("message = %s", msg)
-	}
+	msg := err.Error()
+	assert.Contains(t, msg, "config.ini:1  aws-access-token")
+	assert.Contains(t, msg, ".env  file-name")
+	assert.NotContains(t, msg, fakeAWS)
 
 	opts.AllowFiles = []string{"config.ini"}
-	if _, err := PlanInit(src, opts); !errors.As(err, &se) || len(se.Found) != 1 || se.Found[0].Path != ".env" || !strings.HasPrefix(err.Error(), "1 likely secret in") {
-		t.Errorf("one let through: %v", err)
-	}
+	_, err = PlanInit(src, opts)
+	require.ErrorAs(t, err, &se, "one let through")
+	require.Len(t, se.Found, 1, "one let through")
+	assert.Equal(t, ".env", se.Found[0].Path, "one let through")
+	assert.True(t, strings.HasPrefix(err.Error(), "1 likely secret in"), "one let through: %v", err)
 	opts.AllowFiles = []string{"./config.ini", ".env"}
 	plan, err := PlanInit(src, opts)
-	if err != nil || len(plan.AllowedSecrets) != 2 {
-		t.Errorf("both let through: %+v, %v", plan.AllowedSecrets, err)
-	}
+	require.NoError(t, err, "both let through")
+	assert.Len(t, plan.AllowedSecrets, 2, "both let through")
 	opts.AllowFiles = []string{"config.ini", ".env", "./nope.txt"}
-	if _, err := PlanInit(src, opts); err == nil || !strings.Contains(err.Error(), "--allow-file ./nope.txt:") {
-		t.Errorf("an unknown --allow-file: %v", err)
-	}
+	_, err = PlanInit(src, opts)
+	assert.ErrorContains(t, err, "--allow-file ./nope.txt:", "an unknown --allow-file")
 }

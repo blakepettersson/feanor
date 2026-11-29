@@ -3,10 +3,13 @@ package e2e
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -29,9 +32,7 @@ func TestSignedPackage(t *testing.T) {
 	policy := func(subjectRegExp string) string {
 		p := filepath.Join(t.TempDir(), "trust.yaml")
 		body := "signers:\n  - issuer: https://token.actions.githubusercontent.com\n    subjectRegExp: '" + subjectRegExp + "'\n"
-		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(p, []byte(body), 0o600))
 		return p
 	}
 
@@ -47,23 +48,15 @@ func TestSignedPackage(t *testing.T) {
 		Project projectOut `json:"project"`
 	}](t, cs, "create_project", map[string]any{"preview_id": pv.PreviewID})
 	conn, err := pgx.Connect(t.Context(), dbURL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer func() { _ = conn.Close(t.Context()) }()
 	var recorded string
-	if err := conn.QueryRow(t.Context(), `SELECT details->>'signer' FROM audit_log WHERE action = 'project.create'`).Scan(&recorded); err != nil {
-		t.Fatal(err)
-	}
-	if !regexp.MustCompile(signer).MatchString(recorded) {
-		t.Errorf("audit signer %q doesn't match the trusted subject %s", recorded, signer)
-	}
+	require.NoError(t, conn.QueryRow(t.Context(), `SELECT details->>'signer' FROM audit_log WHERE action = 'project.create'`).Scan(&recorded))
+	assert.Regexp(t, signer, recorded, "audit signer doesn't match the trusted subject")
 
 	// Trusting someone else: the same package is refused.
 	other := startStdioWith(t, newDB(t), t.TempDir(), "--template-ref", ref, "--trust-policy", policy(`^https://github\.com/someone-else/`))
-	if msg := settledTemplates(t, other); !strings.Contains(msg, "no signature from a trusted signer") {
-		t.Errorf("package signed by an untrusted identity: %q", msg)
-	}
+	assert.Contains(t, settledTemplates(t, other), "no signature from a trusted signer", "package signed by an untrusted identity")
 }
 
 // settledTemplates returns list_templates' answer once the package has been

@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/blakepettersson/feanor/internal/catalog"
 )
 
@@ -69,15 +72,9 @@ func TestFileClaims(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := fileClaims("acme", tc.files)
-			if claimsOf(got) != tc.want {
-				t.Errorf("claims:\n got %s\nwant %s", claimsOf(got), tc.want)
-			}
-			if len(got.Problems) != tc.problems {
-				t.Errorf("problems = %v", got.Problems)
-			}
-			if strings.Join(got.Sources, ",") != "github.answers,github.codeowners" {
-				t.Errorf("sources = %v", got.Sources)
-			}
+			assert.Equal(t, tc.want, claimsOf(got), "claims")
+			assert.Len(t, got.Problems, tc.problems, "problems")
+			assert.Equal(t, "github.answers,github.codeowners", strings.Join(got.Sources, ","), "sources")
 		})
 	}
 }
@@ -88,20 +85,17 @@ func TestFilesQuery(t *testing.T) {
 	o.Claims = append(o.Claims, headClaim(t, "abc123"))
 	noHead := obs(t, "R_2", "empty")
 	query, vars, ids := filesQuery("acme", []catalog.Observation{o, noHead})
-	if strings.Contains(query, "evil") || vars["r0n"] != `x") { evil }` || vars["r0a"] != "abc123:.feanor/answers.json" || vars["r0c0"] != "abc123:.github/CODEOWNERS" {
-		t.Errorf("query %s\nvars %v", query, vars)
-	}
-	if len(ids) != 1 || ids["r0"] != "github.com:R_1" {
-		t.Errorf("ids = %v (a repository without a head has no files to read)", ids)
-	}
+	assert.NotContains(t, query, "evil")
+	assert.Equal(t, `x") { evil }`, vars["r0n"])
+	assert.Equal(t, "abc123:.feanor/answers.json", vars["r0a"])
+	assert.Equal(t, "abc123:.github/CODEOWNERS", vars["r0c0"])
+	assert.Equal(t, map[string]string{"r0": "github.com:R_1"}, ids, "a repository without a head has no files to read")
 }
 
 func headClaim(t *testing.T, head string) catalog.Claim {
 	t.Helper()
 	c, err := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrHead, head)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return c
 }
 
@@ -121,13 +115,12 @@ func TestReadFilesContinuesPastFailedBatch(t *testing.T) {
 	defer srv.Close()
 	gh := GitHub{ConnectorName: "github", API: srv.URL, Token: "tok", Orgs: []string{"acme"}, Sleep: noSleep}
 	got, err := gh.ReadFiles(t.Context(), "acme", repos)
-	if err == nil {
-		t.Error("the failed batch wasn't reported")
-	}
+	require.Error(t, err, "the failed batch wasn't reported")
 	last := repos[filesBatch].ExternalID
-	if len(got.Files) != 1 || claimsOf(got.Files[last]) == "" || f.fileRequests != 2 || got.Cost != filesCost {
-		t.Errorf("read %d repositories (%v) in %d requests, cost %d", len(got.Files), got.Files, f.fileRequests, got.Cost)
-	}
+	assert.Len(t, got.Files, 1, "repositories read")
+	assert.NotEmpty(t, claimsOf(got.Files[last]), "the last repository's claims")
+	assert.Equal(t, 2, f.fileRequests, "requests")
+	assert.Equal(t, filesCost, got.Cost, "cost")
 }
 
 // A repository whose files the token can't read is left out alone; the
@@ -146,12 +139,12 @@ func TestReadFilesLeavesOutForbiddenRepository(t *testing.T) {
 	defer srv.Close()
 	gh := GitHub{ConnectorName: "github", API: srv.URL, Token: "tok", Orgs: []string{"acme"}, Sleep: noSleep}
 	got, err := gh.ReadFiles(t.Context(), "acme", repos)
-	if err == nil || strings.Count(err.Error(), "github.com:R_1") != 1 {
-		t.Errorf("err = %v; want R_1 named once", err)
+	if assert.Error(t, err) {
+		assert.Equal(t, 1, strings.Count(err.Error(), "github.com:R_1"), "want R_1 named once in %v", err)
 	}
-	if _, ok := got.Files["github.com:R_1"]; ok || claimsOf(got.Files["github.com:R_0"]) == "" || f.fileRequests != 1 {
-		t.Errorf("read %v in %d requests", got.Files, f.fileRequests)
-	}
+	assert.NotContains(t, got.Files, "github.com:R_1")
+	assert.NotEmpty(t, claimsOf(got.Files["github.com:R_0"]), "R_0's claims")
+	assert.Equal(t, 1, f.fileRequests, "requests")
 }
 
 // A repository whose files alone overflow a response is split out of its
@@ -171,22 +164,20 @@ func TestReadFilesSplitsOversizedBatch(t *testing.T) {
 	defer srv.Close()
 	gh := GitHub{ConnectorName: "github", API: srv.URL, Token: "tok", Orgs: []string{"acme"}, Sleep: noSleep}
 	got, err := gh.ReadFiles(t.Context(), "acme", repos)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	// 4 too large, then 2 read and 2 too large, then 1 read and 1 too large.
-	if f.fileRequests != 5 {
-		t.Errorf("%d requests, want 5 (no retries of an oversized response)", f.fileRequests)
-	}
+	assert.Equal(t, 5, f.fileRequests, "requests (no retries of an oversized response)")
 	for i := range 4 {
 		files, ok := got.Files[fmt.Sprintf("github.com:R_%d", i)]
-		switch {
-		case !ok:
-			t.Errorf("r%d not read", i)
-		case i == 2 && (len(files.Claims) != 0 || len(files.Problems) != 1 || len(files.Sources) != 2):
-			t.Errorf("the oversized repository: %+v", files)
-		case i != 2 && !strings.Contains(claimsOf(files), fmt.Sprintf(`"r%d"`, i)):
-			t.Errorf("r%d: %s", i, claimsOf(files))
+		if !assert.True(t, ok, "r%d not read", i) {
+			continue
+		}
+		if i == 2 {
+			assert.Empty(t, files.Claims, "the oversized repository")
+			assert.Len(t, files.Problems, 1, "the oversized repository")
+			assert.Len(t, files.Sources, 2, "the oversized repository")
+		} else {
+			assert.Contains(t, claimsOf(files), fmt.Sprintf(`"r%d"`, i))
 		}
 	}
 }
@@ -201,9 +192,9 @@ func TestReadFilesOversizedErrorPage(t *testing.T) {
 	defer srv.Close()
 	gh := GitHub{ConnectorName: "github", API: srv.URL, Token: "tok", Orgs: []string{"acme"}, Sleep: noSleep}
 	got, err := gh.ReadFiles(t.Context(), "acme", []catalog.Observation{o})
-	if err == nil || len(got.Files) != 0 || f.fileRequests != maxAttempts {
-		t.Errorf("files %+v, %d requests, %v", got.Files, f.fileRequests, err)
-	}
+	require.Error(t, err)
+	assert.Empty(t, got.Files)
+	assert.Equal(t, maxAttempts, f.fileRequests, "requests")
 }
 
 // Files are read when a repository is new or its head moved, and again
@@ -227,50 +218,44 @@ func TestScannerReadsFilesOnlyWhenHeadMoves(t *testing.T) {
 	scan := func() Result {
 		t.Helper()
 		res, err := sc.ScanOnce(ctx)
-		if err != nil || len(res) != 1 || res[0].Err != nil {
-			t.Fatalf("scan: %+v, %v", res, err)
-		}
+		require.NoError(t, err, "scan")
+		require.Len(t, res, 1, "scan")
+		require.NoError(t, res[0].Err, "scan")
 		return res[0]
 	}
 	owner := func(name string) string {
 		t.Helper()
 		ps, _ := store.ListProjects(ctx, catalog.Filter{Name: name})
-		if len(ps) != 1 {
-			t.Fatalf("%s: %+v", name, ps)
-		}
+		require.Len(t, ps, 1, name)
 		return ps[0].Owner + "|" + ps[0].TemplateName
 	}
 
-	if r := scan(); r.Read != 2 || f.fileRequests != 1 || r.Cost != 1+filesCost {
-		t.Errorf("first scan read %d repositories in %d requests, cost %d", r.Read, f.fileRequests, r.Cost)
-	}
-	if owner("api") != "payments|" || owner("web") != "|web" {
-		t.Errorf("api %s, web %s", owner("api"), owner("web"))
-	}
-	if r := scan(); r.Read != 0 || f.fileRequests != 1 || r.Cost != 1 {
-		t.Errorf("unchanged heads: read %d, %d requests, cost %d", r.Read, f.fileRequests, r.Cost)
-	}
+	r := scan()
+	assert.Equal(t, 2, r.Read, "first scan: read")
+	assert.Equal(t, 1, f.fileRequests, "first scan: requests")
+	assert.Equal(t, 1+filesCost, r.Cost, "first scan: cost")
+	assert.Equal(t, "payments|", owner("api"), "api")
+	assert.Equal(t, "|web", owner("web"), "web")
+	r = scan()
+	assert.Zero(t, r.Read, "unchanged heads: read")
+	assert.Equal(t, 1, f.fileRequests, "unchanged heads: requests")
+	assert.Equal(t, 1, r.Cost, "unchanged heads: cost")
 
 	// api is pushed to: only it is read; web's claims stay.
 	f.orgs["acme"][0]["defaultBranchRef"] = head("h2")
-	if r := scan(); r.Read != 1 {
-		t.Errorf("one head moved: read %d", r.Read)
-	}
-	if owner("api") != "ledger|" || owner("web") != "|web" {
-		t.Errorf("after the push: api %s, web %s", owner("api"), owner("web"))
-	}
+	assert.Equal(t, 1, scan().Read, "one head moved: read")
+	assert.Equal(t, "ledger|", owner("api"), "after the push: api")
+	assert.Equal(t, "|web", owner("web"), "after the push: web")
 
 	// A push removes web's answers.json while reads fail: nothing changes,
 	// and the next scan, reads working, sees the file gone.
 	f.orgs["acme"][1]["defaultBranchRef"] = head("w2")
 	f.failFiles = true
-	if r := scan(); r.Read != 0 || owner("web") != "|web" {
-		t.Errorf("failed read: read %d, web %s", r.Read, owner("web"))
-	}
+	assert.Zero(t, scan().Read, "failed read: read")
+	assert.Equal(t, "|web", owner("web"), "failed read: web")
 	f.failFiles = false
-	if r := scan(); r.Read != 1 || owner("web") != "|" {
-		t.Errorf("after the failed read: read %d, web %s", r.Read, owner("web"))
-	}
+	assert.Equal(t, 1, scan().Read, "after the failed read: read")
+	assert.Equal(t, "|", owner("web"), "after the failed read: web")
 	var heads []string
 	for _, name := range []string{"api", "web", "empty"} {
 		ps, _ := store.ListProjects(ctx, catalog.Filter{Name: name})
@@ -283,9 +268,7 @@ func TestScannerReadsFilesOnlyWhenHeadMoves(t *testing.T) {
 		}
 		heads = append(heads, h)
 	}
-	if strings.Join(heads, ",") != "h2,w2,-" {
-		t.Errorf("heads = %v", heads)
-	}
+	assert.Equal(t, []string{"h2", "w2", "-"}, heads)
 }
 
 // A draft claimed during a scan is audited, as link_repo would.
@@ -293,34 +276,30 @@ func TestScannerAuditsClaimedDraft(t *testing.T) {
 	ctx := t.Context()
 	store := catalog.NewMemoryStore()
 	expires := time.Now().Add(time.Hour)
-	if err := store.PutProject(ctx, catalog.Project{
+	require.NoError(t, store.PutProject(ctx, catalog.Project{
 		ID: "prj_d", Name: "ledger", Owner: "payments", TemplateName: "web", TemplateVersion: "1.0.0",
 		Source: catalog.SourceFeanor, State: catalog.StateClient, DraftExpiresAt: &expires,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}))
 	f := &fakeGitHub{pageSize: 10, orgs: map[string][]map[string]any{"acme": {
 		repoNode("R_1", "ledger", map[string]any{"defaultBranchRef": map[string]any{"target": map[string]any{"oid": "l1"}}}),
 	}}, files: map[string]map[string]string{"ledger": {"l1:.feanor/answers.json": `{"template":"web","version":"1.0.0","digest":"","inputs":{}}`}}}
 	srv := httptest.NewServer(f)
 	defer srv.Close()
 	res, err := Scanner{Store: store, Connectors: []Connector{GitHub{ConnectorName: "github", API: srv.URL, Token: "t", Orgs: []string{"acme"}, Sleep: noSleep}}}.ScanOnce(ctx)
-	if err != nil || res[0].Linked != 1 {
-		t.Fatalf("scan = %+v, %v", res, err)
-	}
+	require.NoError(t, err, "scan")
+	require.Equal(t, 1, res[0].Linked, "scan")
 	a := store.Audit()
-	if len(a) != 1 || a[0].Action != "project.linked" || a[0].Subject != "prj_d" || a[0].Principal != "discovery" {
-		t.Errorf("audit = %+v", a)
-	}
+	require.Len(t, a, 1, "audit")
+	assert.Equal(t, "project.linked", a[0].Action, "audit")
+	assert.Equal(t, "prj_d", a[0].Subject, "audit")
+	assert.Equal(t, "discovery", a[0].Principal, "audit")
 }
 
 // A file GitHub gives no text for because it is large is reported by its
 // size, not as binary.
 func TestReadableLargeFileWithoutText(t *testing.T) {
 	_, err := (&blob{Typename: "Blob", ByteSize: 4 << 20}).readable("CODEOWNERS", catalog.MaxCodeownersBytes)
-	if err == nil || !strings.Contains(err.Error(), "4194304 bytes") {
-		t.Errorf("err = %v", err)
-	}
+	assert.ErrorContains(t, err, "4194304 bytes")
 }
 
 // What a files response says, from the response alone: a repository with
@@ -347,15 +326,13 @@ func TestBatchFiles(t *testing.T) {
 	}
 
 	read, errs := batchFiles("acme", ids, data, forbidden)
-	if read.Cost != 3 || claimsOf(read.Files["github.com:R_0"]) == "" || len(read.Files) != 1 {
-		t.Errorf("files %v, cost %d", read.Files, read.Cost)
+	assert.Equal(t, 3, read.Cost, "cost")
+	assert.NotEmpty(t, claimsOf(read.Files["github.com:R_0"]), "R_0's claims")
+	assert.Len(t, read.Files, 1, "files")
+	if assert.Len(t, errs, 1, "want R_1 named once") {
+		assert.ErrorContains(t, errs[0], "repository github.com:R_1: Resource not accessible")
 	}
-	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "repository github.com:R_1: Resource not accessible") {
-		t.Errorf("errs = %v; want R_1 named once", errs)
-	}
-	if len(ids) != 3 {
-		t.Errorf("batchFiles changed its ids: %v", ids)
-	}
+	assert.Len(t, ids, 3, "batchFiles changed its ids")
 
 	// Errors on other fields: the cost is lost, the files still read.
 	long := strings.Repeat("x", 10_000)
@@ -364,23 +341,16 @@ func TestBatchFiles(t *testing.T) {
 		others = append(others, gqlError{Type: "INTERNAL", Message: long, Path: []any{"rateLimit", i}})
 	}
 	read, errs = batchFiles("acme", map[string]string{"r0": "github.com:R_0"}, map[string]json.RawMessage{"rateLimit": json.RawMessage(`null`), "r0": repoData("* @acme/x\n")}, others)
-	if read.Cost != 0 || claimsOf(read.Files["github.com:R_0"]) == "" {
-		t.Errorf("files %v, cost %d", read.Files, read.Cost)
-	}
+	assert.Zero(t, read.Cost, "cost")
+	assert.NotEmpty(t, claimsOf(read.Files["github.com:R_0"]), "R_0's claims")
 	joined := errors.Join(errs...).Error()
-	if n := strings.Count(joined, "github graphql: [rateLimit"); n != maxGQLErrors {
-		t.Errorf("%d errors reported, want %d", n, maxGQLErrors)
-	}
-	if want := fmt.Sprintf("and %d more errors", 50-maxGQLErrors); !strings.Contains(joined, want) {
-		t.Errorf("errors lack %q", want)
-	}
-	if n, limit := len(joined), maxGQLErrors*700; n > limit {
-		t.Errorf("errors are %d bytes, over %d", n, limit)
-	}
+	assert.Equal(t, maxGQLErrors, strings.Count(joined, "github graphql: [rateLimit"), "errors reported")
+	assert.Contains(t, joined, fmt.Sprintf("and %d more errors", 50-maxGQLErrors))
+	assert.LessOrEqual(t, len(joined), maxGQLErrors*700, "errors' length")
 
 	// A repository whose data doesn't decode is reported, not dropped silently.
 	_, errs = batchFiles("acme", map[string]string{"r0": "github.com:R_0"}, map[string]json.RawMessage{"r0": json.RawMessage(`[1]`)}, nil)
-	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "repository github.com:R_0") {
-		t.Errorf("undecodable: %v", errs)
+	if assert.Len(t, errs, 1, "undecodable") {
+		assert.ErrorContains(t, errs[0], "repository github.com:R_0", "undecodable")
 	}
 }

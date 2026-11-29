@@ -5,10 +5,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -35,15 +37,9 @@ func TestParsePackages(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ParsePackages([]byte(tc.in))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !slices.Equal(got, tc.want) {
-				t.Errorf("refs = %v, want %v", got, tc.want)
-			}
-			if got == nil {
-				t.Error("nil refs: SetRefs needs a list, even an empty one")
-			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+			assert.NotNil(t, got, "nil refs: SetRefs needs a list, even an empty one")
 		})
 	}
 }
@@ -66,9 +62,7 @@ func TestParsePackagesRefuses(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			refs, err := ParsePackages([]byte(tc.in))
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("err = %v (refs %v), want it to mention %q", err, refs, tc.want)
-			}
+			assert.ErrorContains(t, err, tc.want, "refs %v", refs)
 		})
 	}
 }
@@ -90,36 +84,24 @@ func TestSetPackage(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := SetPackage([]byte(tc.in), tc.ref)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			refs, err := ParsePackages(out)
-			if err != nil {
-				t.Fatalf("result doesn't parse: %v\n%s", err, out)
-			}
-			if !slices.Equal(refs, tc.want) {
-				t.Errorf("refs = %v, want %v\n%s", refs, tc.want, out)
-			}
+			require.NoError(t, err, "result doesn't parse:\n%s", out)
+			assert.Equal(t, tc.want, refs, "%s", out)
 			for _, k := range tc.keep {
-				if !strings.Contains(string(out), k) {
-					t.Errorf("result lost %q:\n%s", k, out)
-				}
+				assert.Contains(t, string(out), k, "result lost it")
 			}
-			if strings.Contains(string(out), "\n    - ref") {
-				t.Errorf("want two-space indents:\n%s", out)
-			}
+			assert.NotContains(t, string(out), "\n    - ref", "want two-space indents")
 		})
 	}
 }
 
 func TestSetPackageRefuses(t *testing.T) {
-	if _, err := SetPackage([]byte("packages:\n  - ref: "+goRef+"\n"), "ghcr.io/acme/no-tag"); err == nil {
-		t.Error("a ref without a tag was written")
-	}
+	_, err := SetPackage([]byte("packages:\n  - ref: "+goRef+"\n"), "ghcr.io/acme/no-tag")
+	require.Error(t, err, "a ref without a tag was written")
 	// A broken file is left for its owner to fix, not rewritten.
-	if _, err := SetPackage([]byte("packages:\n  - ref: ''\n"), goRef); err == nil {
-		t.Error("a file that doesn't parse was rewritten")
-	}
+	_, err = SetPackage([]byte("packages:\n  - ref: ''\n"), goRef)
+	require.Error(t, err, "a file that doesn't parse was rewritten")
 	// Entries written with aliases or merge keys can't be edited in place:
 	// refused, rather than written back with the old ref.
 	newGo := "ghcr.io/acme/feanor-templates/go-service:9.9.9"
@@ -130,45 +112,41 @@ func TestSetPackageRefuses(t *testing.T) {
 		"in alias, too": "base: &py {ref: " + pyRef + "}\npackages:\n  - *py\n  - ref: " + goRef + "\n",
 	} {
 		out, err := SetPackage([]byte(in), newGo)
-		switch {
-		case name == "in alias, too":
+		if name == "in alias, too" {
 			// Another entry being an alias doesn't stop a plain one's edit.
-			if refs, perr := ParsePackages(out); err != nil || perr != nil || !slices.Equal(refs, []string{pyRef, newGo}) {
-				t.Errorf("%s: %v, %v, %v\n%s", name, refs, err, perr, out)
-			}
-		case err == nil || !strings.Contains(err.Error(), "edit it by hand"):
-			t.Errorf("%s: err = %v, out:\n%s", name, err, out)
+			refs, perr := ParsePackages(out)
+			assert.NoError(t, err, "%s", name)
+			assert.NoError(t, perr, "%s:\n%s", name, out)
+			assert.Equal(t, []string{pyRef, newGo}, refs, "%s:\n%s", name, out)
+		} else {
+			assert.ErrorContains(t, err, "edit it by hand", "%s: out:\n%s", name, out)
 		}
 	}
 }
 
 func writeFile(t *testing.T, path, body string) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
 }
 
 func TestReadPackages(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "packages.yaml")
-	if _, _, err := ReadPackages(path); err == nil {
-		t.Error("a missing file was accepted")
-	}
+	_, _, err := ReadPackages(path)
+	require.Error(t, err, "a missing file was accepted")
 	writeFile(t, path, "packages:\n  - ref: ''\n")
-	if _, _, err := ReadPackages(path); err == nil || !strings.Contains(err.Error(), path) {
-		t.Errorf("a bad file: %v, want an error naming the file", err)
-	}
+	_, _, err = ReadPackages(path)
+	require.ErrorContains(t, err, path, "a bad file: want an error naming the file")
 	body := "packages:\n  - ref: " + goRef + "\n"
 	writeFile(t, path, body)
 	refs, b, err := ReadPackages(path)
-	if err != nil || !slices.Equal(refs, []string{goRef}) || string(b) != body {
-		t.Errorf("ReadPackages = %v, %q, %v", refs, b, err)
+	if assert.NoError(t, err) {
+		assert.Equal(t, []string{goRef}, refs)
+		assert.Equal(t, body, string(b))
 	}
 	writeFile(t, path, "packages: []\n#"+strings.Repeat("x", MaxPackagesFile))
-	if _, _, err := ReadPackages(path); err == nil || !strings.Contains(err.Error(), "limit") {
-		t.Errorf("an oversized file: %v", err)
-	}
+	_, _, err = ReadPackages(path)
+	assert.ErrorContains(t, err, "limit", "an oversized file")
 }
 
 // A FileFollower reads the file when a request syncs it, at most once per
@@ -191,42 +169,33 @@ func TestFileFollower(t *testing.T) {
 		return out
 	}
 
-	if !f.Readable() || f.Packages() != 1 {
-		t.Errorf("at the start: readable %v, %d packages; want readable, 1", f.Readable(), f.Packages())
-	}
+	assert.True(t, f.Readable(), "at the start")
+	assert.Equal(t, 1, f.Packages(), "at the start")
 	f.Sync(t.Context()) // unchanged: nothing set
 	writeFile(t, path, "packages:\n  - ref: "+goRef+"\n  - ref: "+pyRef+"\n")
 	f.Sync(t.Context()) // within Every: the last read is reused
-	if got := refs(); !slices.Equal(got, []string{goRef}) {
-		t.Errorf("synced within Every: %v; want the first read's", got)
-	}
+	assert.Equal(t, []string{goRef}, refs(), "synced within Every: want the first read's")
 	clk.advance(time.Minute)
 	f.Sync(t.Context())
-	if got := refs(); !slices.Equal(got, []string{goRef, pyRef}) {
-		t.Errorf("after Every: %v; want python-service added", got)
-	}
-	if !f.Readable() || f.Packages() != 2 {
-		t.Errorf("after the change: readable %v, %d packages; want readable, 2", f.Readable(), f.Packages())
-	}
+	assert.Equal(t, []string{goRef, pyRef}, refs(), "after Every: want python-service added")
+	assert.True(t, f.Readable(), "after the change")
+	assert.Equal(t, 2, f.Packages(), "after the change")
 	// A broken edit keeps the last good set (the rest is TestFollowNext's).
 	writeFile(t, path, "packages: [")
 	clk.advance(time.Minute)
 	f.Sync(t.Context())
-	if got := refs(); !slices.Equal(got, []string{goRef, pyRef}) {
-		t.Errorf("after a broken edit: %v; want the last good set", got)
-	}
-	if f.Readable() || f.Packages() != 2 {
-		t.Errorf("after a broken edit: readable %v, %d packages; want unreadable, still 2", f.Readable(), f.Packages())
-	}
+	assert.Equal(t, []string{goRef, pyRef}, refs(), "after a broken edit: want the last good set")
+	assert.False(t, f.Readable(), "after a broken edit")
+	assert.Equal(t, 2, f.Packages(), "after a broken edit")
 	writeFile(t, path, "packages: []\n")
 	clk.advance(time.Minute)
 	f.Sync(t.Context())
-	if !f.Readable() || f.Packages() != 0 {
-		t.Errorf("after emptying the file: readable %v, %d packages; want readable, 0", f.Readable(), f.Packages())
-	}
-	if where, add := f.Describe(); where != "its packages file" || !strings.Contains(add, "packages file") || strings.Contains(add, "feanor packages") {
-		t.Errorf("Describe: %q, %q; want the file named, and no database command", where, add)
-	}
+	assert.True(t, f.Readable(), "after emptying the file")
+	assert.Equal(t, 0, f.Packages(), "after emptying the file")
+	where, add := f.Describe()
+	assert.Equal(t, "its packages file", where, "Describe")
+	assert.Contains(t, add, "packages file", "Describe: want the file named")
+	assert.NotContains(t, add, "feanor packages", "Describe: want no database command")
 }
 
 // Each check of a packages file, in a sequence: a change is set; a broken
@@ -269,8 +238,7 @@ func TestFollowNext(t *testing.T) {
 	} {
 		var step followStep
 		st, step = st.next(tc.b, tc.err)
-		if got := describe(step); !strings.HasPrefix(got, tc.want) {
-			t.Errorf("check %d: %s, want %s", i, got, tc.want)
-		}
+		got := describe(step)
+		assert.True(t, strings.HasPrefix(got, tc.want), "check %d: %s, want %s", i, got, tc.want)
 	}
 }

@@ -3,6 +3,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -11,6 +12,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -100,9 +105,7 @@ func startHTTP(t *testing.T, dbURL, outDir string) (*mcp.ClientSession, string) 
 func startHTTPWith(t *testing.T, dbURL, outDir string, extra func(addr string) []string) (*mcp.ClientSession, string) {
 	t.Helper()
 	l, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	addr := l.Addr().String()
 	_ = l.Close()
 
@@ -113,9 +116,7 @@ func startHTTPWith(t *testing.T, dbURL, outDir string, extra func(addr string) [
 	cmd := exec.CommandContext(t.Context(), feanorBin, args...)
 	cmd.Env = append(os.Environ(), "DATABASE_URL="+dbURL)
 	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, cmd.Start())
 	t.Cleanup(func() {
 		_ = cmd.Process.Signal(os.Interrupt)
 		_ = cmd.Wait()
@@ -124,9 +125,7 @@ func startHTTPWith(t *testing.T, dbURL, outDir string, extra func(addr string) [
 	deadline := time.Now().Add(15 * time.Second)
 	for {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/healthz", http.NoBody)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		resp, err := http.DefaultClient.Do(req)
 		if err == nil {
 			_ = resp.Body.Close()
@@ -149,9 +148,7 @@ func connect(t *testing.T, transport mcp.Transport) *mcp.ClientSession {
 	defer cancel()
 	client := mcp.NewClient(&mcp.Implementation{Name: "feanor-e2e", Version: "test"}, nil)
 	cs, err := client.Connect(ctx, transport, nil)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
+	require.NoError(t, err, "connect")
 	t.Cleanup(func() { _ = cs.Close() })
 	return cs
 }
@@ -161,17 +158,11 @@ func connect(t *testing.T, transport mcp.Transport) *mcp.ClientSession {
 func call[T any](t *testing.T, cs *mcp.ClientSession, tool string, args map[string]any) T {
 	t.Helper()
 	res := callRaw(t, cs, tool, args)
-	if res.IsError {
-		t.Fatalf("%s: tool error: %s", tool, text(res))
-	}
+	require.False(t, res.IsError, "%s: tool error: %s", tool, text(res))
 	var out T
 	b, err := json.Marshal(res.StructuredContent)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(b, &out); err != nil {
-		t.Fatalf("%s: decode %s: %v", tool, b, err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(b, &out), "%s: decode %s", tool, b)
 	return out
 }
 
@@ -180,9 +171,7 @@ func callRaw(t *testing.T, cs *mcp.ClientSession, tool string, args map[string]a
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
-	if err != nil {
-		t.Fatalf("%s: %v", tool, err)
-	}
+	require.NoError(t, err, tool)
 	return res
 }
 
@@ -190,9 +179,7 @@ func callRaw(t *testing.T, cs *mcp.ClientSession, tool string, args map[string]a
 func toolError(t *testing.T, cs *mcp.ClientSession, tool string, args map[string]any) string {
 	t.Helper()
 	res := callRaw(t, cs, tool, args)
-	if !res.IsError {
-		t.Fatalf("%s: want a tool error, got success", tool)
-	}
+	require.True(t, res.IsError, "%s: want a tool error, got success", tool)
 	return text(res)
 }
 
@@ -216,52 +203,46 @@ func TestCreateProjectFlow(t *testing.T) {
 	// 1. Discover templates.
 	list := call[listTemplatesOut](t, cs, "list_templates", nil)
 	ts := list.Templates
-	if len(ts) == 0 || ts[0].Name != "go-service" || ts[0].Digest == "" {
-		t.Fatalf("list_templates: %+v", ts)
-	}
+	require.NotEmpty(t, ts, "list_templates")
+	require.Equal(t, "go-service", ts[0].Name, "list_templates")
+	require.NotEmpty(t, ts[0].Digest, "list_templates")
 	// A template directory serves no package list.
-	if list.PackageListRevision != 0 || list.Note != "" {
-		t.Errorf("list_templates from a directory: revision %d, note %q", list.PackageListRevision, list.Note)
-	}
+	assert.Zero(t, list.PackageListRevision, "list_templates from a directory")
+	assert.Empty(t, list.Note, "list_templates from a directory")
 
 	// 2. Invalid inputs: every problem is reported at once.
 	msg := toolError(t, cs, "preview_project", map[string]any{
 		"template": "go-service", "inputs": map[string]any{"name": "Not Valid"},
 	})
 	for _, want := range []string{"name:", "owner: required"} {
-		if !strings.Contains(msg, want) {
-			t.Errorf("preview error %q does not mention %q", msg, want)
-		}
+		assert.Contains(t, msg, want, "preview error")
 	}
 
 	// An unknown digest is refused, not resolved to some other build.
-	if msg := toolError(t, cs, "preview_project", map[string]any{
+	msg = toolError(t, cs, "preview_project", map[string]any{
 		"template": "go-service@sha256:" + strings.Repeat("0", 64), "inputs": map[string]any{"name": "orders", "owner": "payments"},
-	}); !strings.Contains(msg, "template not found") {
-		t.Errorf("preview with an unknown digest: %q", msg)
-	}
+	})
+	assert.Contains(t, msg, "template not found", "preview with an unknown digest")
 
 	// 3. Preview, pinned to the listed digest: writes nothing, honours
 	// conditions, always adds answers.json.
 	inputs := map[string]any{"name": "orders", "owner": "payments", "with_docker": false}
 	pv := call[previewOut](t, cs, "preview_project", map[string]any{"template": "go-service@" + ts[0].Digest, "inputs": inputs})
-	if pv.Digest != ts[0].Digest {
-		t.Errorf("preview digest %s, want the pinned %s", pv.Digest, ts[0].Digest)
-	}
+	assert.Equal(t, ts[0].Digest, pv.Digest, "preview digest, want the pinned one")
 	paths := map[string]bool{}
 	for _, f := range pv.Files {
 		paths[f.Path] = true
 	}
-	if !paths[".feanor/answers.json"] || paths["Dockerfile"] || pv.KeyFiles["README.md"] == "" {
-		t.Errorf("preview files %v, key files %v", paths, pv.KeyFiles)
-	}
+	assert.True(t, paths[".feanor/answers.json"], "preview files %v", paths)
+	assert.False(t, paths["Dockerfile"], "preview files %v", paths)
+	assert.NotEmpty(t, pv.KeyFiles["README.md"], "key files %v", pv.KeyFiles)
 	// The owner input becomes the team given access, shown before creating.
-	if len(pv.Repo.Teams) != 1 || pv.Repo.Teams[0].Name != "payments" || pv.Repo.Teams[0].Permission != "maintain" {
-		t.Errorf("preview repo.teams = %+v, want payments with maintain", pv.Repo.Teams)
+	if assert.Len(t, pv.Repo.Teams, 1, "preview repo.teams, want payments with maintain") {
+		assert.Equal(t, "payments", pv.Repo.Teams[0].Name, "preview repo.teams")
+		assert.Equal(t, "maintain", pv.Repo.Teams[0].Permission, "preview repo.teams")
 	}
-	if _, err := os.Stat(filepath.Join(outDir, "orders")); !os.IsNotExist(err) {
-		t.Fatalf("preview wrote to disk: %v", err)
-	}
+	_, err := os.Stat(filepath.Join(outDir, "orders"))
+	require.ErrorIs(t, err, fs.ErrNotExist, "preview wrote to disk")
 
 	// 4. Create.
 	createdOut := call[struct {
@@ -270,25 +251,24 @@ func TestCreateProjectFlow(t *testing.T) {
 	}](t, cs, "create_project", map[string]any{"preview_id": pv.PreviewID})
 	created := createdOut.Project
 	// The local provider can't give the owner team access, and says so.
-	if len(createdOut.Warnings) != 1 || !strings.Contains(createdOut.Warnings[0], "payments:maintain") {
-		t.Errorf("create_project warnings = %v", createdOut.Warnings)
+	if assert.Len(t, createdOut.Warnings, 1, "create_project warnings") {
+		assert.Contains(t, createdOut.Warnings[0], "payments:maintain", "create_project warnings")
 	}
-	if created.Name != "orders" || created.Owner != "payments" || created.TemplateVersion != "0.4.0" || created.CreatedBy != "e2e-user" {
-		t.Errorf("create_project: %+v", created)
-	}
+	assert.Equal(t, "orders", created.Name, "create_project")
+	assert.Equal(t, "payments", created.Owner, "create_project")
+	assert.Equal(t, "0.4.0", created.TemplateVersion, "create_project")
+	assert.Equal(t, "e2e-user", created.CreatedBy, "create_project")
 	// The local provider makes a repository with one commit, as GitHub does.
-	if log, err := exec.CommandContext(t.Context(), "git", "-C", filepath.Join(outDir, "orders"), "log", "--format=%s").Output(); err != nil || strings.TrimSpace(string(log)) != "Initial commit from Feanor" {
-		t.Errorf("git log of the created project: %q, %v", log, err)
-	}
+	log, err := exec.CommandContext(t.Context(), "git", "-C", filepath.Join(outDir, "orders"), "log", "--format=%s").Output()
+	require.NoError(t, err, "git log of the created project")
+	assert.Equal(t, "Initial commit from Feanor", strings.TrimSpace(string(log)), "git log of the created project")
 	answers, err := os.ReadFile(filepath.Join(outDir, "orders", ".feanor", "answers.json"))
-	if err != nil || !strings.Contains(string(answers), `"go-service"`) {
-		t.Errorf("answers.json: %s %v", answers, err)
-	}
+	require.NoError(t, err, "answers.json")
+	assert.Contains(t, string(answers), `"go-service"`, "answers.json")
 
 	// 5. The same preview can't create a second repo.
-	if msg := toolError(t, cs, "create_project", map[string]any{"preview_id": pv.PreviewID}); !strings.Contains(msg, "orders") {
-		t.Errorf("duplicate create error: %q", msg)
-	}
+	msg = toolError(t, cs, "create_project", map[string]any{"preview_id": pv.PreviewID})
+	assert.Contains(t, msg, "orders", "duplicate create error")
 
 	// 6. Restart the server on the same database: the catalog persists.
 	_ = cs.Close()
@@ -297,33 +277,28 @@ func TestCreateProjectFlow(t *testing.T) {
 	listed := call[struct {
 		Projects []projectOut `json:"projects"`
 	}](t, cs, "list_projects", map[string]any{"owner": "payments"}).Projects
-	if len(listed) != 1 || listed[0].ID != created.ID {
-		t.Fatalf("list_projects after restart: %+v", listed)
-	}
+	require.Len(t, listed, 1, "list_projects after restart")
+	require.Equal(t, created.ID, listed[0].ID, "list_projects after restart")
 	got := call[struct {
 		Project projectOut `json:"project"`
 	}](t, cs, "get_project", map[string]any{"id": created.ID}).Project
-	if got.Inputs["name"] != "orders" || got.TemplateName != "go-service" {
-		t.Errorf("get_project: %+v", got)
-	}
+	assert.Equal(t, "orders", got.Inputs["name"], "get_project")
+	assert.Equal(t, "go-service", got.TemplateName, "get_project")
 	for _, ref := range []string{"orders", "ORDERS", created.RepoURL} {
 		ctxOut := call[struct {
 			Found   bool        `json:"found"`
 			Project *projectOut `json:"project"`
 		}](t, cs, "get_context_for", map[string]any{"ref": ref})
-		if !ctxOut.Found || ctxOut.Project.ID != created.ID {
-			t.Errorf("get_context_for %q: %+v", ref, ctxOut)
+		if assert.True(t, ctxOut.Found, "get_context_for %q", ref) {
+			assert.Equal(t, created.ID, ctxOut.Project.ID, "get_context_for %q", ref)
 		}
 	}
-	if msg := toolError(t, cs, "preview_project", map[string]any{"template": "go-service", "inputs": inputs}); !strings.Contains(msg, "orders") {
-		t.Errorf("preview of a taken name after restart: %q", msg)
-	}
+	msg = toolError(t, cs, "preview_project", map[string]any{"template": "go-service", "inputs": inputs})
+	assert.Contains(t, msg, "orders", "preview of a taken name after restart")
 	empty := call[struct {
 		Projects []projectOut `json:"projects"`
 	}](t, cs, "list_projects", map[string]any{"owner": "nobody"})
-	if empty.Projects == nil {
-		t.Error("list_projects returned null projects; want an empty list")
-	}
+	assert.NotNil(t, empty.Projects, "list_projects returned null projects; want an empty list")
 }
 
 // TestHTTPTransport is a smoke test of the in-cluster setup: Streamable HTTP
@@ -339,9 +314,8 @@ func TestHTTPTransport(t *testing.T) {
 	ctxOut := call[struct {
 		Found bool `json:"found"`
 	}](t, cs, "get_context_for", map[string]any{"ref": "ledger"})
-	if created.Name != "ledger" || !ctxOut.Found {
-		t.Errorf("created %+v, found %v", created, ctxOut.Found)
-	}
+	assert.Equal(t, "ledger", created.Name, "created")
+	assert.True(t, ctxOut.Found, "get_context_for the created project")
 }
 
 // A web page must not be able to call tools through a browser that can reach
@@ -360,24 +334,19 @@ func TestHTTPRejectsCrossOriginBrowserRequests(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, endpoint, strings.NewReader(body))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Accept", "application/json, text/event-stream")
 			for k, v := range tc.headers {
 				req.Header.Set(k, v)
 			}
 			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			_ = resp.Body.Close()
-			if tc.want != 0 && resp.StatusCode != tc.want {
-				t.Errorf("status %d, want %d", resp.StatusCode, tc.want)
-			}
-			if tc.want == 0 && resp.StatusCode == http.StatusForbidden {
-				t.Errorf("non-browser request was refused")
+			if tc.want != 0 {
+				assert.Equal(t, tc.want, resp.StatusCode, "status")
+			} else {
+				assert.NotEqual(t, http.StatusForbidden, resp.StatusCode, "non-browser request was refused")
 			}
 		})
 	}
@@ -389,24 +358,19 @@ func TestHTTPRejectsCrossOriginBrowserRequests(t *testing.T) {
 func TestTemplatisePrompt(t *testing.T) {
 	cs := startStdio(t, "", t.TempDir())
 	list, err := cs.ListPrompts(t.Context(), nil)
-	if err != nil || len(list.Prompts) != 1 || list.Prompts[0].Name != "templatise" {
-		t.Fatalf("prompts = %+v, %v", list, err)
-	}
+	require.NoError(t, err)
+	require.Len(t, list.Prompts, 1, "prompts")
+	require.Equal(t, "templatise", list.Prompts[0].Name, "prompts")
 	got, err := cs.GetPrompt(t.Context(), &mcp.GetPromptParams{Name: "templatise", Arguments: map[string]string{"source": "~/src/ledger", "name": "ledger-svc"}})
-	if err != nil || len(got.Messages) != 1 {
-		t.Fatalf("get = %+v, %v", got, err)
-	}
+	require.NoError(t, err)
+	require.Len(t, got.Messages, 1, "get")
 	text := got.Messages[0].Content.(*mcp.TextContent).Text
 	for _, want := range []string{"starting from ~/src/ledger, named ledger-svc", "development build", "feanor templates init SRC OUT"} {
-		if !strings.Contains(text, want) {
-			t.Errorf("prompt lacks %q:\n%s", want, text)
-		}
+		assert.Contains(t, text, want, "prompt")
 	}
 	// The same text as a tool, for agents, decoded by its wire name.
 	tool := call[struct {
 		Instructions string `json:"instructions"`
 	}](t, cs, "templatise_instructions", map[string]any{"source": "~/src/ledger", "name": "ledger-svc"})
-	if tool.Instructions != text {
-		t.Errorf("templatise_instructions differs from the prompt:\n%s", tool.Instructions)
-	}
+	assert.Equal(t, text, tool.Instructions, "templatise_instructions differs from the prompt")
 }

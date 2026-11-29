@@ -8,33 +8,25 @@ import (
 	"strings"
 	"testing"
 	"unicode"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestMigrationFiles enforces the conventions in the migrations comment:
 // sequential versions, goose Up only.
 func TestMigrationFiles(t *testing.T) {
 	names, err := fs.Glob(migrations, "migrations/*.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(names) == 0 {
-		t.Fatal("no migrations embedded")
-	}
+	require.NoError(t, err)
+	require.NotEmpty(t, names, "no migrations embedded")
 	for i, name := range names { // fs.Glob returns lexical order, which is apply order
 		t.Run(name, func(t *testing.T) {
-			if want := fmt.Sprintf("migrations/%05d_", i+1); !strings.HasPrefix(name, want) {
-				t.Errorf("want prefix %s (5-digit, sequential, no gaps)", want)
-			}
+			want := fmt.Sprintf("migrations/%05d_", i+1)
+			assert.True(t, strings.HasPrefix(name, want), "want prefix %s (5-digit, sequential, no gaps)", want)
 			b, err := fs.ReadFile(migrations, name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.HasPrefix(string(b), "-- +goose Up\n") {
-				t.Error(`must start with "-- +goose Up"`)
-			}
-			if strings.Contains(string(b), "+goose Down") {
-				t.Error("migrations are forward-only: remove the Down section")
-			}
+			require.NoError(t, err)
+			assert.True(t, strings.HasPrefix(string(b), "-- +goose Up\n"), `must start with "-- +goose Up"`)
+			assert.NotContains(t, string(b), "+goose Down", "migrations are forward-only: remove the Down section")
 		})
 	}
 }
@@ -52,26 +44,18 @@ func TestClaimsMigrationBlankIsGoSpace(t *testing.T) {
 func checkBlankIsGoSpace(t *testing.T, name string) {
 	t.Helper()
 	b, err := fs.ReadFile(migrations, name)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	m := regexp.MustCompile(`owner ~ '\[\^([^\]]*)\]'`).FindStringSubmatch(string(b))
-	if m == nil {
-		t.Fatalf("no owner ~ '[^...]' bracket in %s", name)
-	}
+	require.NotNil(t, m, "no owner ~ '[^...]' bracket in %s", name)
 	listed := map[rune]bool{}
 	var runes []rune
 	for rest := m[1]; rest != ""; {
 		r, n, err := bracketRune(rest)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		rest = rest[n:]
 		if hi, ok := strings.CutPrefix(rest, "-"); ok {
 			last, n, err := bracketRune(hi)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			rest = hi[n:]
 			for c := r; c <= last; c++ {
 				runes = append(runes, c)
@@ -84,9 +68,7 @@ func checkBlankIsGoSpace(t *testing.T, name string) {
 		listed[r] = true
 	}
 	for r := range rune(unicode.MaxRune + 1) {
-		if unicode.IsSpace(r) != listed[r] {
-			t.Errorf("U+%04X: unicode.IsSpace = %v, listed in the migration = %v", r, unicode.IsSpace(r), listed[r])
-		}
+		assert.Equal(t, unicode.IsSpace(r), listed[r], "U+%04X: unicode.IsSpace vs listed in the migration", r)
 	}
 }
 
