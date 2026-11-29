@@ -33,8 +33,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
+	"net/http"
 	"path"
 	"slices"
 	"sync"
@@ -49,6 +51,7 @@ import (
 	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
 	"oras.land/oras-go/v2/registry/remote/credentials"
+	"oras.land/oras-go/v2/registry/remote/errcode"
 	"oras.land/oras-go/v2/registry/remote/retry"
 
 	"github.com/blakepettersson/feanor/internal/templates"
@@ -89,6 +92,10 @@ type Options struct {
 	// ResolveInterval is how often tags are re-resolved; 0 means
 	// DefaultResolveInterval.
 	ResolveInterval time.Duration
+	// Cache keeps packages on disk too, so a restart starts warm and a
+	// registry outage on the first load serves what was cached; nil keeps
+	// them in memory only.
+	Cache *DiskCache
 	// Open opens repositories; nil means Remote.
 	Open Opener
 	// Now is the clock; nil means time.Now.
@@ -124,7 +131,8 @@ type build struct {
 // concurrent use; registry calls are made one reference at a time, by Run.
 type Source struct {
 	open     Opener
-	verifier *Verifier // nil: unsigned packages are allowed
+	verifier *Verifier  // nil: unsigned packages are allowed
+	disk     *DiskCache // nil: no disk cache
 	interval time.Duration
 	now      func() time.Time
 
@@ -175,6 +183,7 @@ func New(o Options) (*Source, error) {
 	s := &Source{
 		open:      o.Open,
 		verifier:  o.Verifier,
+		disk:      o.Cache,
 		interval:  cmp.Or(o.ResolveInterval, DefaultResolveInterval),
 		now:       o.Now,
 		current:   map[string]*entry{},
@@ -376,29 +385,33 @@ func (s *Source) GetBuild(ctx context.Context, o templates.Origin) (*templates.T
 	}
 	ctx, cancel := context.WithTimeout(ctx, registryTimeout)
 	defer cancel()
-	target, err := s.open(r.repository)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", r.raw, err)
-	}
-	desc, err := target.Resolve(ctx, r.ref)
-	if errors.Is(err, errdef.ErrNotFound) {
-		// Deleted from the registry: no retry brings it back, so the caller
-		// is told to preview again.
-		return nil, fmt.Errorf("%w: %s: %w", templates.ErrTemplateNotFound, r.raw, err)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("%s: resolve: %w", r.raw, err)
-	}
-	if desc.Digest != d {
-		return nil, fmt.Errorf("%s: the registry returned %s", r.raw, desc.Digest)
-	}
-	b, err = s.loadBuild(ctx, target, desc, r)
-	if errors.Is(err, errdef.ErrNotFound) {
-		// Its blobs deleted from the registry: as above.
-		return nil, fmt.Errorf("%w: %w", templates.ErrTemplateNotFound, err)
-	}
-	if err != nil {
-		return nil, err
+	// A digest names the same build wherever it is kept, so the disk cache
+	// answers without the registry.
+	if b = s.fromDisk(ctx, d, r); b == nil {
+		target, err := s.open(r.repository)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", r.raw, err)
+		}
+		desc, err := target.Resolve(ctx, r.ref)
+		if errors.Is(err, errdef.ErrNotFound) {
+			// Deleted from the registry: no retry brings it back, so the
+			// caller is told to preview again.
+			return nil, fmt.Errorf("%w: %s: %w", templates.ErrTemplateNotFound, r.raw, err)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s: resolve: %w", r.raw, err)
+		}
+		if desc.Digest != d {
+			return nil, fmt.Errorf("%s: the registry returned %s", r.raw, desc.Digest)
+		}
+		b, err = s.obtain(ctx, target, desc, r)
+		if errors.Is(err, errdef.ErrNotFound) {
+			// Its blobs deleted from the registry: as above.
+			return nil, fmt.Errorf("%w: %w", templates.ErrTemplateNotFound, err)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	if _, err := admit(r, b.tpl, s.verifier != nil); err != nil {
 		return nil, fmt.Errorf("%s: %w", r.raw, err)
@@ -463,6 +476,8 @@ func (s *Source) refresh(ctx context.Context) time.Time {
 			slog.Warn("template package unavailable; serving its last good build", "ref", r.raw, "build", e.tpl.Ref(), "err", err)
 		case noteUnavailable:
 			slog.Warn("template package unavailable", "ref", r.raw, "err", err)
+		case noteServingCached:
+			slog.Warn("registry unreachable; serving the build the disk cache has for it", "ref", r.raw, "build", e.tpl.Ref(), "err", err)
 		}
 		s.publish(refs)
 	}
@@ -520,22 +535,24 @@ func (s *Source) publish(refs []reference) {
 // fetch resolves r and returns its build, from the cache when the digest is
 // already known. Called with s.refreshMu held, from Run, whose context ends
 // with the server.
-func (s *Source) fetch(ctx context.Context, r reference, now time.Time) (*templates.Template, error) {
-	ctx, cancel := context.WithTimeout(ctx, registryTimeout)
+func (s *Source) fetch(parent context.Context, r reference, now time.Time) (*templates.Template, error) {
+	ctx, cancel := context.WithTimeout(parent, registryTimeout)
 	defer cancel()
+	// An opener's error is configuration (a repository name, a credential
+	// store), not an outage, so it isn't served from the cache.
 	target, err := s.open(r.repository)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", r.raw, err)
 	}
 	desc, err := target.Resolve(ctx, r.ref)
 	if err != nil {
-		return nil, fmt.Errorf("%s: resolve: %w", r.raw, err)
+		return s.stale(parent, r, now, fmt.Errorf("%s: resolve: %w", r.raw, err))
 	}
 	s.mu.Lock()
 	b := s.builds[desc.Digest]
 	s.mu.Unlock()
 	if b == nil {
-		if b, err = s.loadBuild(ctx, target, desc, r); err != nil {
+		if b, err = s.obtain(ctx, target, desc, r); err != nil {
 			return nil, err
 		}
 	}
@@ -548,6 +565,16 @@ func (s *Source) fetch(ctx context.Context, r reference, now time.Time) (*templa
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%s (%s): %w", r.raw, desc.Digest, err)
+	}
+	// Recorded only once the build is served, so an outage serves the last
+	// good build rather than a digest that never loaded.
+	if s.disk != nil {
+		s.disk.touch(desc.Digest)
+		if !r.pinned {
+			if err := s.disk.recordTag(r.repository, r.ref, desc.Digest); err != nil {
+				slog.Warn("template package tag not recorded in the disk cache", "ref", r.raw, "err", err)
+			}
+		}
 	}
 	// Named for r's repository, so a preview made of it records a repository
 	// that serves it, even when the build was first loaded from another.
@@ -570,6 +597,129 @@ func fromRepository(t *templates.Template, repository string) *templates.Templat
 // repository. Called with s.mu held.
 func (s *Source) serves(r reference) bool {
 	return s.installed[r.name] && s.repositories[r.repository]
+}
+
+// stale is what a fetch of r that couldn't reach the registry (err) can
+// still serve: the build the disk cache has for the digest r last resolved
+// to (or is pinned to), as a staleError, so the refresh serves it and tries
+// the registry again soon. Otherwise err. ctx is the refresh's own, not the
+// fetch's, whose deadline a registry that timed out has used up.
+func (s *Source) stale(ctx context.Context, r reference, now time.Time, err error) (*templates.Template, error) {
+	// A shutdown isn't an outage, and a registry that answered (the tag is
+	// gone, or access is denied, as some registries answer for a deleted
+	// package) was reached: neither is served from the cache. Nor is a
+	// reference this process already serves a build of: the refresh keeps
+	// serving that last good build, which the disk's record may not be.
+	if s.disk == nil || ctx.Err() != nil || registryAnswered(err) {
+		return nil, err
+	}
+	if e := s.current[r.key()]; e != nil && e.tpl != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, registryTimeout)
+	defer cancel()
+	var d digest.Digest
+	if r.pinned {
+		pd, perr := digest.Parse(r.ref)
+		if perr != nil {
+			return nil, err
+		}
+		d = pd
+	} else {
+		td, ok := s.disk.tag(r.repository, r.ref)
+		if !ok {
+			return nil, err
+		}
+		d = td
+	}
+	s.mu.Lock()
+	b := s.builds[d]
+	s.mu.Unlock()
+	if b == nil {
+		if b = s.fromDisk(ctx, d, r); b == nil {
+			return nil, err
+		}
+	}
+	if cache, aerr := admit(r, b.tpl, s.verifier != nil); aerr != nil || !cache {
+		return nil, err
+	}
+	s.mu.Lock()
+	b.used = now
+	s.builds[d] = b
+	s.mu.Unlock()
+	return fromRepository(b.tpl, r.repository), staleError{err}
+}
+
+// registryAnswered reports whether err is the registry's own answer, a 4xx,
+// rather than a failure to reach it. A timeout or rate limit (408, 429) is
+// a registry that can't serve now, an outage like a 5xx.
+func registryAnswered(err error) bool {
+	if errors.Is(err, errdef.ErrNotFound) {
+		return true
+	}
+	var resp *errcode.ErrorResponse
+	if !errors.As(err, &resp) {
+		return false
+	}
+	switch resp.StatusCode {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return false
+	}
+	return resp.StatusCode >= http.StatusBadRequest && resp.StatusCode < http.StatusInternalServerError
+}
+
+// staleError is a fetch that served a cached build because the registry
+// couldn't be reached (see stale).
+type staleError struct{ err error }
+
+func (e staleError) Error() string { return e.err.Error() }
+func (e staleError) Unwrap() error { return e.err }
+
+// obtain verifies and loads the package desc names, reached through r: from
+// the disk cache when it has it, else from target, caching what was read.
+func (s *Source) obtain(ctx context.Context, target oras.ReadOnlyTarget, desc ocispec.Descriptor, r reference) (*build, error) {
+	if b := s.fromDisk(ctx, desc.Digest, r); b != nil {
+		return b, nil
+	}
+	if s.disk == nil {
+		return s.loadBuild(ctx, target, desc, r)
+	}
+	rec := newRecorder(target)
+	b, err := s.loadBuild(ctx, rec, desc, r)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.disk.save(desc, rec.recordedBlobs()); err != nil {
+		slog.Warn("template package not cached on disk", "ref", r.raw, "digest", desc.Digest, "err", err)
+	}
+	return b, nil
+}
+
+// fromDisk is the build the disk cache holds for manifest digest d,
+// verified and loaded as a fetch through r would; nil when it has none. One
+// that fails is deleted, to be fetched again.
+func (s *Source) fromDisk(ctx context.Context, d digest.Digest, r reference) *build {
+	if s.disk == nil {
+		return nil
+	}
+	c, err := s.disk.load(ctx, d)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			slog.Warn("disk cache", "ref", r.raw, "err", err)
+		}
+		return nil
+	}
+	b, err := s.loadBuild(ctx, c.target, c.manifest, r)
+	if err != nil {
+		if ctx.Err() != nil {
+			// Cut short, not broken: keep it for the next load.
+			return nil
+		}
+		s.disk.remove(d)
+		slog.Warn("cached template package didn't load; fetching it again", "ref", r.raw, "digest", d, "err", err)
+		return nil
+	}
+	return b
 }
 
 // loadBuild verifies and loads the package desc names, reached through r.

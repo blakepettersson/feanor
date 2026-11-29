@@ -16,7 +16,7 @@ The developer starting a project. Success = from "I need a new service" to a wor
 ```
 cmd/feanor/                 cobra CLI: `serve` (flags, wiring, stdio or Streamable HTTP), `templates validate|render|schema|push|init` (`render --compare`), `version`
 internal/templates/        manifest parsing (YAML), input validation, deterministic rendering, Check, template sources
-internal/templates/oci/    OCI template packages: Source (background refresh, resolve, verify, pull, unpack with limits, cache by digest), Push, the packages file (parse, edit, follow)
+internal/templates/oci/    OCI template packages: Source (background refresh, resolve, verify, pull, unpack with limits, cache by digest in memory and on disk, GetBuild), Push, the packages file (parse, edit, follow)
 internal/preview/           stored previews: the record, the pure rules (IDs, the hour a preview lasts, the bound, the sweep), the Store interface and MemoryStore; storetest/ is the suite every Store passes (Postgres in e2e)
 internal/templates/packagelist/ the package list as append-only revisions in a database: the pure core (validation, what each kind of write makes of the list, diffs), the Store interface and MemoryStore; storetest/ is the suite every Store passes (Postgres in e2e)
 internal/templatise/       templates made from, and checked against, an existing project: source selection (git tracked files or a walk), init's rewrite plan, secret detection (gitleaks' rules, embedded as gitleaks.json), round trip, leak check

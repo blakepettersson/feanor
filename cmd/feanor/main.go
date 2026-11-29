@@ -8,6 +8,7 @@
 //	feanor serve --template-ref ghcr.io/acme/templates/go-service:1.0 --trust-policy trust.yaml  # templates from OCI, verified
 //	feanor serve --template-ref ghcr.io/acme/templates/go-service:1.0 --allow-unsigned           # ... or unverified
 //	feanor serve --packages packages.yaml --trust-policy trust.yaml   # templates listed in a packages file, followed as it changes
+//	feanor serve --packages packages.yaml --trust-policy trust.yaml --cache-dir /cache  # cached on disk there (default: the user cache directory; --no-cache for none)
 //	feanor templates push templates/go-service ghcr.io/acme/templates/go-service --packages packages.yaml  # publish one, and list it
 //	feanor serve --discover github,org=acme --discover-interval 30m  # also list the repositories acme already has
 //	feanor discover github,org=acme,org=acme-labs   # one scan into DATABASE_URL's catalog, then exit
