@@ -1,175 +1,169 @@
 # Feanor
 
-Feanor is an open-source, AI-native internal developer portal whose primary interface is an MCP server. v1 does two jobs:
+An open-source, AI-native internal developer portal whose primary interface is an MCP server. v1 does two jobs:
 
-1. **Create a project from a standard template** (preview, confirm, create repo, register).
-2. **List the projects in the organisation** (a thin catalog, filled by projects Feanor creates; discovery of existing repos comes next).
+1. **Create a project from a standard template**: preview, confirm, create the repo, register it.
+2. **List the organisation's projects**: those Feanor created, plus existing repos found by discovery.
 
-Design doc: https://claude.ai/artifact/2CEsNUgWmCnB56NQzjuHbh (summary in `docs/design.md`). Read it before making architectural changes.
+Design: `docs/design.md` (links the design docs). Read it before architectural changes.
 
-## Primary user
-
-The developer starting a project. Success = from "I need a new service" to a working repo, registered in the catalog, in one short conversation with their agent. Optimise for that path first.
+**Primary user:** the developer starting a project. Success: "I need a new service" to a working, registered repo in one short conversation. Optimise that path first.
 
 ## Layout
 
 ```
-cmd/feanor/                 cobra CLI: `serve` (flags, wiring, stdio or Streamable HTTP), `discover`, `packages import|add|remove|default|list|history|rollback|export` (the package list in Postgres), `templates validate|render|schema|push|init` (`render --compare`, `push --publish`), `version`
-internal/templates/        manifest parsing (YAML), input validation, deterministic rendering, Check, template sources
-internal/templates/oci/    OCI template packages: Source (background refresh, resolve, verify, pull, unpack with limits, cache by digest in memory and on disk, GetBuild), Push, the packages file (parse, edit, follow)
-internal/preview/           stored previews: the record, the pure rules (IDs, the hour a preview lasts, the bound, the sweep), the Store interface and MemoryStore; storetest/ is the suite every Store passes (Postgres in e2e)
-internal/templates/packagelist/ the package list as append-only revisions in a database: the pure core (validation, what each kind of write makes of the list, diffs), the Store interface and MemoryStore; storetest/ is the suite every Store passes (Postgres in e2e)
-internal/templatise/       templates made from, and checked against, an existing project: source selection (git tracked files or a walk), init's rewrite plan, secret detection (gitleaks' rules, embedded as gitleaks.json), round trip, leak check
-internal/scaffold/         the use case: ListTemplates, Preview, Create
-internal/catalog/          Project, Store interface, MemoryStore, audit events; claims (what each source says, with observed time and confidence) and the resolver that turns them into projects
-internal/catalog/postgres/ Postgres Store (pgx), and the package list's (PackageList); goose migrations in migrations/, embedded and applied on start
-internal/discovery/        repositories that already exist: connectors (GitHub GraphQL, stdlib only) list a host's repositories as observations, and the scanner records them on a schedule under the store's scan lease
-internal/delivery/         the client provider: single-use download links (Store, MemoryStore; Postgres in catalog/postgres), the download handler, and the one-liner callers run
-internal/bundle/           reproducible tar.gz of a rendered project, validated for unpacking on a caller's machine (client provider)
-internal/gitprovider/      Provider interface; Local (writes to ./out) and GitHub (REST, stdlib only)
-internal/principal/        identity seam; StubResolver for the MVP
-internal/safehttp/         what clients of credentialed APIs share: redirects kept on the token's host and https, error bodies quoted in part
-internal/mcpserver/        the ONLY package importing the MCP SDK; tool definitions and DTOs, and prompts (templatise)
-scripts/                   dev-only tools, not built into feanor (gitleaks-rules.py: gitleaks' TOML rules to the JSON templatise embeds)
-templates/                 bundled example templates (one per directory), and feanor.schema.json generated from templates.Manifest (`make schema`)
-deploy/k8s/                minimal in-cluster manifests (serving the database's package list, seeded by an import Job)
-e2e/                       separate Go module: Docker-backed tests (testcontainers Postgres, the feanor binary over MCP stdio and HTTP)
-tools/                     separate Go module for dev tools run with `go tool -modfile=tools/go.mod` (goreleaser), so their dependencies stay out of feanor's go.mod
+cmd/feanor/                     cobra CLI: serve, discover, packages (import|add|remove|default|list|history|rollback|export), templates (validate|render|schema|push|init), version
+internal/templates/             manifest parsing, input validation, deterministic rendering, Check, sources
+internal/templates/oci/         OCI packages: Source (resolve, verify, pull, bounded unpack, cache by digest in memory and on disk, GetBuild), Push, the packages file (parse, edit, follow)
+internal/templates/packagelist/ the package list as append-only revisions: pure core, Store, MemoryStore, the database follower; storetest/ (Postgres in e2e)
+internal/preview/               stored previews: record, pure rules (IDs, lifetime, bound, sweep), Store, MemoryStore; storetest/
+internal/templatise/            templates made from an existing project: source selection, init's rewrite plan, secret detection (gitleaks.json), round trip, leak check
+internal/scaffold/              the use case: ListTemplates, Preview, Create
+internal/catalog/               Project, Store, MemoryStore, audit events; claims and the resolver that turns them into projects
+internal/catalog/postgres/      Postgres stores (pgx); goose migrations in migrations/, applied on start
+internal/discovery/             connectors (GitHub GraphQL, stdlib only) and the scanner, under the store's scan lease
+internal/delivery/              client provider: single-use download links, the download handler, the one-liner callers run
+internal/bundle/                reproducible tar.gz of a rendered project, validated for unpacking
+internal/gitprovider/           Provider; Local (./out) and GitHub (REST, stdlib only)
+internal/principal/             identity seam; StubResolver for the MVP
+internal/safehttp/              shared by credentialed API clients: redirects kept on the token's host and https, error bodies quoted in part
+internal/mcpserver/             the ONLY package importing the MCP SDK: tools, DTOs, prompts
+scripts/                        dev-only tools (gitleaks-rules.py)
+templates/                      bundled templates, and feanor.schema.json (`make schema`)
+deploy/k8s/                     minimal manifests: serves the database's package list, seeded by an import Job
+e2e/                            separate module: Docker-backed tests (testcontainers Postgres, the binary over stdio and HTTP)
+tools/                          separate module for dev tools (`go tool -modfile=tools/go.mod`, goreleaser)
 ```
 
-Dependency direction: `mcpserver` → `scaffold` → `templates`, `catalog`, `gitprovider`, `principal`, `preview`; `templatise` → `templates`, `bundle`; `delivery` → `gitprovider`, `bundle` (wired in by `cmd/feanor`, so `scaffold` never imports it), and `catalog/postgres` → `delivery`, `preview` and `templates/packagelist` for its stores; `discovery` → `catalog` (wired in by `cmd/feanor`). Core packages must not import the MCP SDK.
+Dependencies: `mcpserver` → `scaffold` → `templates`, `catalog`, `gitprovider`, `principal`, `preview`; `templatise` → `templates`, `bundle`; `delivery` → `gitprovider`, `bundle`; `catalog/postgres` → `delivery`, `preview`, `templates/packagelist`; `discovery` → `catalog`. `cmd/feanor` wires `delivery` and `discovery` in. Core packages never import the MCP SDK.
 
 ## Commands
 
 ```sh
-go mod tidy                 # first run: resolves and verifies deps, writes go.sum
-make test                   # go test ./... (hermetic: no Docker, network or Postgres)
-make test-e2e               # needs Docker: Postgres store tests and the full create flow through bin/feanor
-make lint                   # golangci-lint (.golangci.yml) over both modules; `make fmt` applies gofumpt + goimports
-make schema                 # regenerate templates/feanor.schema.json from templates.Manifest
-make secret-rules           # refresh internal/templatise/gitleaks.json from a gitleaks release (GITLEAKS_VERSION; needs Python 3.11+)
-make release-snapshot       # goreleaser (tools/go.mod, .goreleaser.yaml) into dist/ without publishing or signing; refuses an existing dist/. A v* tag releases (.github/workflows/release.yml): the bundled templates as signed packages plus packages.yaml, then the binaries
-make run                    # stdio server with local provider and in-memory catalog
-make run-http               # Streamable HTTP on :8080/mcp
-make dev                    # Tilt harness, no cluster: in-memory registry, .dev/packages.yaml, feanor at :8090/mcp (Tiltfile; FEANOR_DEV_PACKAGES=release [FEANOR_DEV_VERIFY=1] serves the released, signed packages; FEANOR_DEV_LIST=database with FEANOR_DEV_DB=container serves the list from Postgres)
+make test              # hermetic: no Docker, network or Postgres
+make test-e2e          # needs Docker; uses bin/feanor
+make lint              # both modules; `make fmt` applies gofumpt + goimports
+make schema            # templates/feanor.schema.json from templates.Manifest
+make secret-rules      # refresh gitleaks.json (GITLEAKS_VERSION; Python 3.11+)
+make release-snapshot  # goreleaser into dist/, unsigned. A v* tag releases (release.yml): signed template packages, packages.yaml, binaries
+make run | run-http    # stdio | :8080/mcp, local provider, in-memory catalog
+make dev               # Tilt, no cluster: in-memory registry, feanor at :8090/mcp (FEANOR_DEV_PACKAGES=release [FEANOR_DEV_VERIFY=1]; FEANOR_DEV_LIST=database FEANOR_DEV_DB=container)
 make build && claude mcp add --transport stdio feanor -- "$PWD/bin/feanor" serve --templates "$PWD/templates" --out "$PWD/out"
 ```
 
-## Decisions already made (don't relitigate without asking)
+## Decisions (don't relitigate without asking)
 
-- **Go**, MCP Go SDK v1.8.x (`github.com/modelcontextprotocol/go-sdk/mcp`). TypeScript only for future MCP Apps UI bundles.
-- **Templates**: Go `text/template` + **Sprig hermetic** functions (less the ones that aren't, `templates.notHermetic`, and with size-building ones bounded; `TestFuncsAreReviewed` lists every function served), plus Feanor's own `goinitialisms`, all from `templates.Funcs()`: the one function map, used by the server, the CLI and templatise. A function added there needs every server upgraded before a template uses it. No Jinja. Only files ending `.tmpl` are rendered (suffix stripped); everything else is copied verbatim, so `${{ }}` in GitHub Actions needs no escaping. Paths may contain `{{ }}`. `conditions` in `feanor.yaml` (`feanor.json` still accepted) include or skip files. The author guide is `docs/templates.md`.
-- **Rendering must stay deterministic.** Previews are stored (`internal/preview`): `preview_id` is an opaque key for an immutable record of the exact build (repository and manifest digest), the inputs and the destination, in the catalog's database when there is one, so any replica can create it. A preview is creatable for an hour (a download link keeps it for the link's lifetime); `create_project` re-renders and refuses if the digest changed. Never add non-hermetic functions.
-- Every generated project gets `.feanor/answers.json` (template, version, digest, inputs). It powers upgrades and rediscovery.
-- **Storage**: Postgres (CloudNativePG in-cluster). `DATABASE_URL` unset → in-memory store for local dev.
-- **Migrations**: goose v3, SQL files in `internal/catalog/postgres/migrations/` (`NNNNN_name.sql`), applied by every replica on start under a Postgres advisory lock. Forward-only: no `-- +goose Down`, and never edit an applied migration; add a new one. `TestMigrationFiles` enforces the naming and Up-only rules.
-- **No Kubernetes API.** Feanor runs in a cluster but never calls it: no CRDs, no client-go, no service account token. Configuration is files (a ConfigMap in-cluster), so the same deployment works on any host.
-- **OCI for anything authored** (templates, later policies/prompts). `templates.Source` is the seam: `oci.Source` pulls packages and, with `--trust-policy`, verifies their Sigstore signatures; `DirSource` reads a directory, a local, unsigned dev mode that `serve` allows only over stdio or on loopback (or with `--allow-local-on-network`). Anything real serves packages, even from a local registry; the image holds no templates. Signing is optional, never required: the server either verifies against a trust policy or, with an explicit `--allow-unsigned`, serves packages unverified. The packages to serve are listed in Postgres, as append-only revisions (`internal/templates/packagelist`; the default source when `DATABASE_URL` is set and no source flag is), or in a packages file (`--packages`: a list of references, each optionally pinned by digest, promoted by GitOps; a ConfigMap in-cluster). `deploy/k8s` serves the database's list, seeded from its `feanor-packages` ConfigMap by a Job running `feanor packages import --if-empty`. Either is checked when a request needs templates, at most every few seconds (nothing polls), a broken edit or an unreadable database keeps the last good set, a template may list several versions with one default, and the server resolves each reference to a digest once, and verifies and pulls that same digest itself; templates are not mounted as image volumes, because a pod's volumes are fixed at start and one failed pull blocks the pod.
-- **Template identity**: `Template.Digest` is the content digest and stays the same whatever source served the files. A package's manifest digest (what cosign signs) is recorded beside it in `Template.Origin` and the create audit event, never in its place. A package's manifest `name` must match its repository's last path segment.
-- **No authn/authz in the MVP.** All identity goes through `principal.Resolver`; tools never read credentials. The HTTP endpoint must not be exposed publicly; it listens on loopback by default, rejects cross-origin browser requests, and answers only to loopback names, `--public-url`'s host and `--allowed-host` (against DNS rebinding). Repos are created with one configured token (personal locally, bot in-cluster).
-- **Out of scope for v1**: operational actions (restart, scale, provision DBs), approvals, policy engine, scorecards.
+- **Go**, MCP Go SDK v1.8.x. TypeScript only for future MCP Apps bundles.
+- **Templates**: `text/template` + Sprig's hermetic functions (less `templates.notHermetic`, size-building ones bounded; `TestFuncsAreReviewed` lists all) + `goinitialisms`, all from `templates.Funcs()`, the one map used by server, CLI and templatise. A new function needs every server upgraded before templates use it. No Jinja. Only `.tmpl` files render (suffix stripped); the rest copy verbatim, so `${{ }}` needs no escaping. Paths may contain `{{ }}`. `conditions` in `feanor.yaml` (`feanor.json` still read) include or skip files. Guide: `docs/templates.md`.
+- **Deterministic rendering.** Never add non-hermetic functions. Previews are stored (`internal/preview`): `preview_id` keys an immutable record of the build (repository, manifest digest), inputs and destination, in the database when there is one, so any replica can create it, for an hour (a download link: its lifetime). `create_project` re-renders and refuses if the digest changed.
+- Every project gets `.feanor/answers.json` (template, version, digest, inputs), for upgrades and rediscovery.
+- **Storage**: Postgres (CloudNativePG in-cluster); `DATABASE_URL` unset → in memory.
+- **Migrations**: goose v3, `internal/catalog/postgres/migrations/NNNNN_name.sql`, applied by every replica on start under an advisory lock. Forward-only: no Down, never edit an applied one (`TestMigrationFiles`).
+- **No Kubernetes API**: no CRDs, client-go or service account token. Configuration is files (ConfigMaps in-cluster).
+- **OCI for anything authored.** `templates.Source` is the seam: `oci.Source` serves packages; `DirSource` is unsigned local dev, allowed only over stdio or loopback (or `--allow-local-on-network`). The image holds no templates. Signing is optional: verify against `--trust-policy` (Sigstore) or serve unverified with an explicit `--allow-unsigned`.
+  - **The list of packages** is append-only revisions in Postgres (the default with `DATABASE_URL` and no source flag; `feanor packages`, `templates push --publish`) or a packages file (`--packages`, references optionally pinned by digest, promoted by GitOps). `deploy/k8s` seeds the database from a ConfigMap (`packages import --if-empty`).
+  - Either list is checked on request, at most every few seconds; a broken edit or unreadable database keeps the last good set. Only the database's list may hold several versions of a template, one the default.
+  - The server resolves each reference to a digest and verifies and pulls that digest itself (no image volumes: a pod's are fixed at start, and one failed pull blocks it). Tags are re-resolved every `--template-resolve-interval` for now.
+- **Template identity**: `Template.Digest` is the content digest, whatever the source. The manifest digest (what cosign signs) sits beside it in `Template.Origin` and the audit event. A manifest's `name` must match its repository's last path segment.
+- **No authn/authz in the MVP.** Identity goes through `principal.Resolver`; tools never read credentials. HTTP is never public: loopback by default, cross-origin requests refused, answers only loopback names, `--public-url`'s host and `--allowed-host`. Repos are created with one token (personal locally, a bot in-cluster).
+- **Out of scope for v1**: operational actions, approvals, a policy engine, scorecards.
 
 ## Conventions
 
 ### General
 
-- Standard library first; add a dependency only when it clearly pays for itself. Check `go list -deps ./cmd/feanor` to see what actually lands in the binary.
+- Standard library first; a dependency must clearly pay for itself (`go list -deps ./cmd/feanor`).
 - Interfaces live with their consumer; keep them small.
-- **Functional core, imperative shell**, where feasible: decisions are pure functions over plain values (parse, plan, check, format), and effects (git, the file system, network, clocks, output) sit in a thin shell that gathers facts for the core and carries out what it decides. Test the core directly, without fakes; cover the shell with a few real end-to-end cases. `internal/templatise` is the example: `select.go` and `write.go` are its only shell. `internal/templates/oci` is another: `state.go` decides what a refresh does, and `Source` carries it out.
-- Before writing a helper, search for an existing one (the package you're in, then `internal/`). Only add one when it removes real duplication.
+- **Functional core, imperative shell** where feasible: decisions are pure functions over plain values; effects (git, files, network, clocks, output) sit in a thin shell. Test the core directly, without fakes; the shell with a few end-to-end cases. Examples: `internal/templatise` (shell: `select.go`, `write.go`), `internal/templates/oci` (`state.go` decides, `Source` acts).
+- Search for an existing helper (this package, then `internal/`) before writing one.
 - Log with `log/slog` to stderr only: stdout is the MCP stream under stdio.
-- `make lint` must pass. depguard enforces the SDK and Docker boundaries above. A `//nolint` needs a specific linter and a reason.
+- `make lint` must pass; depguard enforces the boundaries above. A `//nolint` names the linter and a reason.
 
-### Go idioms
+### Go
 
-- Use the modern standard library (`slices`, `maps`, `strings.Cut*`, `for i := range n`, `min`/`max`); the `modernize` linter flags the rest.
-- Match errors with `errors.Is`/`errors.As`, not by string, and wrap with `%w`. The exception is an upstream that gives nothing better (the GitHub 422 body); say so in a comment.
-- Give magic numbers a named constant or a comment saying where the value comes from.
-- Functions returning three or more values usually want a struct.
-- Work that must finish after the caller may have gone (audit writes, cleanup) uses `context.WithoutCancel(ctx)` plus its own `context.WithTimeout`, since `WithoutCancel` also drops the deadline.
+- Modern standard library (`slices`, `maps`, `strings.Cut*`, `for i := range n`, `min`/`max`); `modernize` flags the rest.
+- `errors.Is`/`errors.As`, never string matching (except an upstream with nothing better, say so); wrap with `%w`.
+- Magic numbers get a named constant or a comment saying where they come from.
+- Three or more return values usually want a struct.
+- Work that must outlive the caller (audit writes, cleanup): `context.WithoutCancel(ctx)` plus its own `context.WithTimeout`.
 
 ### Comments
 
-Comments are for a future reader who has only this repository.
-
-- Explain **why**, not what; state the invariant the code relies on. One or two lines is usually enough.
-- No history ("previously…", "changed to fix…"); that goes in the commit message. No references to conversations or plans.
-- Update or delete comments your change made wrong. Keep existing "why" comments that are still true.
+For a future reader with only this repository: why, not what; the invariant relied on; one or two lines. No history or references to conversations or plans (commit messages hold those). Fix or delete comments your change made wrong.
 
 ### MCP tools
 
-- Errors returned from tool handlers become MCP tool errors the agent reads, so make them actionable (say what to fix or which tool to call). `templates.InputError` lists every problem at once.
-- Tool errors may include upstream messages (GitHub's error text) but never credentials, tokens or connection strings.
-- Tool outputs are structured (typed Out structs). Keep field names snake_case and stable; avoid nil slices in outputs. The e2e tests decode outputs by wire name, so a rename fails there.
-- **Bound everything a caller controls**: list limits (`catalog.Filter.EffectiveLimit`), sizes returned inline (key files ≤ 4 KiB), retries and timeouts on outbound calls.
+- Handler errors reach the agent: make them actionable (what to fix, which tool to call). `templates.InputError` lists every problem at once.
+- Errors may quote upstream messages, never credentials, tokens or connection strings.
+- Outputs are typed structs: snake_case, stable names, no nil slices. e2e decodes by wire name.
+- **Bound everything a caller controls**: list limits (`catalog.Filter.EffectiveLimit`), inline sizes (key files ≤ 4 KiB), outbound retries and timeouts.
 
 ### Security
 
-- Filesystem access goes through `os.Root` (`os.OpenRoot`) scoped to the directory being read or written, never string-prefix checks on joined paths.
-- Templates are read once into memory (`templates.LoadDir`), so the digest covers exactly what gets rendered.
-- Validate every input at the boundary and bound its size (see `templates.MaxStringInput`). Inputs are data, never template code.
-- Never send `GITHUB_TOKEN` (or any credential) over plain HTTP to a non-loopback host.
+- Filesystem access through `os.Root` scoped to the directory, never prefix checks on joined paths.
+- Templates are read once into memory (`templates.LoadDir`), so the digest covers what renders.
+- Validate and bound every input at the boundary (`templates.MaxStringInput`). Inputs are data, never template code.
+- No credential over plain HTTP to a non-loopback host.
 
 ### Database
 
-- No queries in loops: batch, or use `= ANY($1)`.
-- Queries that page or limit need a total order: end `ORDER BY` with a unique column.
-- Run every query in a transaction on the transaction, not the pool.
+- No queries in loops: batch, or `= ANY($1)`.
+- Paged or limited queries end `ORDER BY` with a unique column.
+- Queries run in a transaction, on the transaction.
 
 ### Compatibility
 
-There are two replicas in-cluster, so a rolling deploy runs old and new binaries side by side, and a rollback leaves the newer schema in place.
+Two replicas in-cluster: a rolling deploy runs old and new side by side, and a rollback keeps the newer schema.
 
-- A migration must work with the previous release's binary: add columns nullable or with defaults; rename or drop in a later release, once nothing reads the old shape (expand, then contract).
-- Existing data must keep working. Before tightening validation (template manifests, inputs, names), check what existing templates and catalog rows look like, and say in the commit what breaks.
-- `preview_id` is versioned by its prefix (`pv3_`, a stored preview's key; `pv1_` and `pv2_` encoded the preview). A format change bumps the version, and old IDs fail with an error that says to preview again; `pv2_` IDs are still accepted, while their build is current, for one release.
-- Tool names and output fields are an API agents depend on: add fields freely, but don't rename or remove them.
+- Migrations work with the previous binary: add columns nullable or defaulted; rename or drop a release later (expand, then contract).
+- Existing data keeps working: before tightening validation, check existing templates and rows, and say in the commit what breaks.
+- `preview_id` is versioned by prefix (`pv3_`: a stored preview's key). A format change bumps it; old IDs fail with "preview again". `pv2_` is accepted for one release while its build is current.
+- Tool names and output fields are an API: add, never rename or remove.
 
 ## Testing
 
-All changes need tests, and tests must be able to fail: use distinct values per case, include negative cases, and go through the production code path rather than a shape production can't produce. When it isn't obvious that a test would catch the bug, break the code briefly and watch it fail.
+Tests must be able to fail: distinct values per case, negative cases, the production code path. When unsure a test catches the bug, break the code and watch it fail.
 
-- Table-driven tests with the standard library `testing` package (no testify).
-- Core packages are tested without the SDK, Postgres or network (`httptest` for GitHub, `MemoryStore` for the catalog).
-- Anything needing Docker goes in `e2e/`, whose own `go.mod` keeps testcontainers out of the main module. Each test gets a fresh database from `newDB(t)`.
-- Changes to SQL, migrations, tool inputs/outputs or the create flow need e2e coverage (`make test-e2e`); a new tool needs an e2e test through the binary.
+- Table-driven, standard `testing` (no testify).
+- Core packages without the SDK, Postgres or network (`httptest`, `MemoryStore`).
+- Docker only in `e2e/`, a fresh database per test (`newDB(t)`).
+- SQL, migrations, tool inputs/outputs and the create flow need e2e coverage; a new tool needs an e2e test through the binary.
 
 ## Commits
 
-- Commit straight to `main` until the repo has a remote; after that, branch and open PRs.
-- Messages follow [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): summary`, where type is `feat`, `fix`, `refactor`, `test`, `docs`, `build`, `ci` or `chore`, and scope is the package or area (`templates`, `catalog`, `mcpserver`, `e2e`). Mark breaking changes with `!` (`feat(templates)!: …`) and a `BREAKING CHANGE:` footer.
-- Keep a commit to one change. The body says what changed, why, and how it was verified.
+Branch and open PRs. [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): summary`, type one of `feat fix refactor test docs build ci chore`, scope the package or area; breaking changes get `!` and a `BREAKING CHANGE:` footer. One change per commit; the body says what, why and how it was verified.
 
 ## After changing X, also do Y
 
 | You changed | Then |
 | --- | --- |
-| The schema | Add a new `NNNNN_name.sql` migration (never edit an applied one); `make test-e2e` |
-| SQL queries in `catalog/postgres` | Same behaviour in `MemoryStore` (`catalog.Filter.Matches`); `make test-e2e` |
-| A tool, its inputs or outputs | The README tools table; the e2e decode structs in `e2e/mcp_test.go` |
-| A prompt | The README prompts table; an e2e test that gets it through the binary (`e2e/mcp_test.go`) |
-| The manifest format or template rules | `docs/templates.md`; `templates.Check` if `validate` should catch it; `make schema` if `templates.Manifest` (fields, `jsonschema` tags or `inputDescriptions`) changed, plus a case in `TestSchemaAgreesWithLoader` |
-| A flag or env var | The README flags table, the doc comment at the top of `cmd/feanor/main.go` and `feanor serve`'s help text; `deploy/k8s/feanor.yaml` and the `Dockerfile` CMD if in-cluster needs it |
-| A bundled template | Bump its `version` (semver); the digest changes, so earlier previews stop being creatable. `feanor templates validate` (also run by `TestTemplatesValidate`) |
+| The schema | A new migration; `make test-e2e` |
+| SQL in `catalog/postgres` | Same behaviour in `MemoryStore` (`catalog.Filter.Matches`); `make test-e2e` |
+| A tool, its inputs or outputs | README tools table; e2e decode structs (`e2e/mcp_test.go`) |
+| A prompt | README prompts table; an e2e test through the binary |
+| Manifest format or template rules | `docs/templates.md`; `templates.Check` if `validate` should catch it; `make schema` and a `TestSchemaAgreesWithLoader` case if `templates.Manifest` changed |
+| A flag or env var | README flags table, `cmd/feanor/main.go`'s doc comment, `serve`'s help; `deploy/k8s/feanor.yaml` and the `Dockerfile` CMD if in-cluster needs it |
+| A bundled template | Bump its `version` (earlier previews stop being creatable); `feanor templates validate` |
 | Dependencies | `make tidy` (all three modules) |
-| The Go version | `go.mod` in all three modules (the root, `e2e/`, `tools/`), the `Dockerfile` base image (its tag and digest: `docker buildx imagetools inspect golang:<version>`), and the README |
+| The Go version | `go.mod` in all three modules, the `Dockerfile` base image tag and digest (`docker buildx imagetools inspect golang:<version>`), the README |
+| Architecture or a design decision | This file, `docs/design.md` and the design doc it changes |
 
 ## Before you finish
 
-- [ ] `make lint` and `make test` pass; `make test-e2e` too if the change touches `catalog`, `mcpserver`, `cmd/feanor` or the create flow
+- [ ] `make lint` and `make test` pass; `make test-e2e` too when touching `catalog`, `mcpserver`, `cmd/feanor` or the create flow
 - [ ] New code has tests that can fail
-- [ ] Follow-ups from the "After changing X" table are done
-- [ ] Comments you added explain why and contain no history
+- [ ] The table above is done
+- [ ] New comments explain why, without history
 
-If a test fails in code you didn't touch, carry on with the work, but tell the user and resolve it before calling the task done.
+A failing test in code you didn't touch: carry on, tell the user, and resolve it before calling the task done.
 
-When a task produced a diff, ask the user once, briefly, whether to run a code review (the `/code-review` skill) before wrapping up. Don't run it automatically, and skip this for read-only work or if the user already declined in this session.
+After a task that produced a diff, ask once whether to run `/code-review`. Never run it unasked; skip it for read-only work or once declined.
 
-## Next steps (in build-plan order)
+## Next steps (build order)
 
-1. **OCI template source** (design doc: "Template packages in the server"): done. `oci.Source` refreshes in the background, resolves tags to digests, verifies keyless Sigstore bundles with `--trust-policy` (`--allow-unsigned` stays a permanent mode), and records the package in the create audit event. Packages come from a packages file (`--packages`, followed as it changes) or `--template-ref`. Possibly later: reporting each package's state through MCP (`list_templates`); key-based signatures; the overlay `base` field; a signed CI run proving keyless verification end to end.
-2. **GitHub polish**: branch protection, team permissions from the `owner` input, a GitHub App token source.
-3. **Discovery**: claims and their resolution, and the GitHub connector (`--discover`, `feanor discover`; archived, gone, the scan lease; `.feanor/answers.json` and `CODEOWNERS` read when a repository's head moves; drafts claimed by their pushed repository; `list_projects` search, `get_context_for` with a path, and claims and conflicts in `get_project`): done. Next: team owners (GitHub Teams), then `catalog-info.yaml`. GitLab after.
-4. **Drift and upgrades**: `propose_upgrade` (re-render old and new versions with stored inputs, open the diff as a PR). Re-rendering the old version needs its exact package: store the package repository and manifest digest per project (a catalog column and/or `.feanor/answers.json`, keeping previews deterministic) so the build can be fetched again.
-5. **MCP Apps** UI resources (template picker form, project list) and the tasks extension for long creates.
-6. **Auth**: an OAuth-backed `principal.Resolver`; create repos with the caller's identity.
+1. **OCI template source**: done (packages from the database list, a packages file or `--template-ref`; Sigstore verification; `list_templates` reports the revision and why a list is empty). Next: serve each revision's recorded digests on request, dropping `--template-resolve-interval`; load non-default versions on first request. Later: per-package state through MCP, key-based signatures, overlay `base`, a signed CI run proving keyless verification.
+2. **GitHub polish**: branch protection, team permissions from `owner`, a GitHub App token.
+3. **Discovery**: done (claims, resolution, the GitHub connector). Next: team owners (GitHub Teams), `catalog-info.yaml`, then GitLab.
+4. **Drift and upgrades**: `propose_upgrade` re-renders old and new versions with stored inputs and opens the diff as a PR. Needs each project's package repository and manifest digest stored (catalog and/or `answers.json`) to fetch the old build.
+5. **MCP Apps** (template picker, project list) and the tasks extension for long creates.
+6. **Auth**: an OAuth-backed `principal.Resolver`; repos created as the caller.

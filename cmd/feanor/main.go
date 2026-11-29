@@ -1,10 +1,10 @@
 // Command feanor runs the Feanor MCP server.
 //
 //	feanor serve                                     # stdio, for a local MCP client (Claude Code, Cursor, ...)
-//	feanor serve --transport http --addr :8080 --allowed-host feanor --packages packages.yaml --trust-policy trust.yaml --provider github  # in-cluster, Streamable HTTP at /mcp, answering to the Service name
+//	feanor serve --transport http --addr :8080 --allowed-host feanor --trust-policy trust.yaml --provider github  # in-cluster (DATABASE_URL set: the package list in the database), Streamable HTTP at /mcp, answering to the Service name
 //	feanor serve --transport http                    # on this machine only (127.0.0.1:8080); a template directory and local providers need loopback
 //	feanor serve --provider local --local-root ~/code --provider work=github,org=acme  # callers choose where
-//	feanor serve --transport http --addr :8080 --packages packages.yaml --trust-policy trust.yaml --provider client --public-url https://feanor.corp.example  # projects go to callers' machines
+//	feanor serve --transport http --addr :8080 --trust-policy trust.yaml --provider client --public-url https://feanor.corp.example  # projects go to callers' machines
 //	feanor serve --template-ref ghcr.io/acme/templates/go-service:1.0 --trust-policy trust.yaml  # templates from OCI, verified
 //	feanor serve --template-ref ghcr.io/acme/templates/go-service:1.0 --allow-unsigned           # ... or unverified
 //	feanor serve --packages packages.yaml --trust-policy trust.yaml   # templates listed in a packages file, followed as it changes
@@ -28,8 +28,8 @@
 //	               prefer, which checks no certificate).
 //	GITHUB_TOKEN   Token for --provider github.
 //	FEANOR_DISCOVERY_TOKEN  Read-only token for --discover and feanor discover (a connector's token-env can name another).
-//	DOCKER_CONFIG  Directory of the Docker config holding registry credentials for --packages, --template-ref
-//	               and templates push (default ~/.docker).
+//	DOCKER_CONFIG  Directory of the Docker config holding registry credentials for the package list
+//	               (database or --packages), --template-ref, templates push and feanor packages writes (default ~/.docker).
 package main
 
 import (

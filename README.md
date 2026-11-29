@@ -218,4 +218,4 @@ Editing Go code rebuilds and restarts Feanor; editing a template re-pushes it, a
 | `FEANOR_DEV_VERIFY=1` | with `release`: check `packages.yaml` with cosign and serve with `deploy/k8s`'s trust policy, so Feanor verifies every package's signature, as in-cluster (unsigned ones, your own included, are refused) |
  `make dev-down` stops it.
 
-Schema changes go in a new file in `internal/catalog/postgres/migrations/` (`00002_<name>.sql`, starting with `-- +goose Up`). Migrations are forward-only: no Down sections, and never edit one that has been applied.
+Schema changes go in a new file in `internal/catalog/postgres/migrations/` (the next number, `NNNNN_<name>.sql`, starting with `-- +goose Up`). Migrations are forward-only: no Down sections, and never edit one that has been applied.

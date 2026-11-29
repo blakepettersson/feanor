@@ -1,6 +1,6 @@
 # Design summary
 
-Full design doc: https://claude.ai/artifact/2CEsNUgWmCnB56NQzjuHbh
+Full design doc: https://claude.ai/artifact/2CEsNUgWmCnB56NQzjuHbh (written before the build; where it and this summary or AGENTS.md disagree, the later ones reflect what was built). Later designs: [Template packages in the database](https://claude.ai/artifact/JBJoVRcirGyY3WJvD5Wt5t) and the [discovery spec](https://claude.ai/artifact/7nQmSPbk3Jzi41KBmEeUhC).
 
 ## Thesis
 
@@ -8,29 +8,33 @@ Existing IDPs (Backstage, Port, Cortex, OpsLevel) are portals built for humans w
 
 ## v1 scope
 
-| In v1 | Later |
-| --- | --- |
-| List and search the org's projects | Operational actions (restart, scale, provision databases) |
-| Create a project from a standard template | Approvals and a policy engine (lean: Cedar + CEL) |
-| Browse templates and versions | Scorecards and campaigns |
-| Find projects on old template versions, open upgrade PRs | Incidents, on-call, cloud resources |
+v1 does two jobs: create a project from a standard template (preview, confirm, create, register), and list the projects in the organisation (those Feanor created, plus existing repositories found by discovery).
 
-Distribution: open source, installed by each organisation on its own Kubernetes cluster (Helm chart published as OCI). Primary user: the developer starting a project.
+| Next | Later |
+| --- | --- |
+| Drift and upgrades (`propose_upgrade`) | Operational actions (restart, scale, provision databases) |
+| MCP Apps UI and the tasks extension | Approvals and a policy engine (lean: Cedar + CEL) |
+| Auth: an OAuth-backed principal | Scorecards and campaigns; incidents, on-call, cloud resources |
+
+Distribution: open source, installed by each organisation on its own cluster (plain manifests in `deploy/k8s` today; a Helm chart later). Feanor never calls the Kubernetes API: configuration is files. Primary user: the developer starting a project.
 
 ## Principles
 
 1. MCP is the product API.
 2. Derive, don't declare: facts come from systems of record, each with provenance.
 3. Intent-level tools, not CRUD.
-4. Preview before create.
-5. Package everything reusable as signed OCI artifacts; Postgres holds only what the system observes or records.
+4. Preview before create: a preview is stored, so any replica can create it within the hour.
+5. Package everything reusable as signed OCI artifacts. Postgres holds what the system observes or records, plus the list of template packages to serve (the packages themselves stay in OCI).
 6. Templates are versioned products: every project records the template version it came from.
 7. Degrade gracefully: every rich UI also returns useful text and structured content.
 
 ## Build plan
 
-1. Templates and a thin catalog (this scaffold).
-2. Discovery of existing repos; claims model; curator agent.
-3. Drift and upgrades.
-4. MCP Apps UI and a small console.
-5. Later: operational actions, policy, scorecards. Auth arrives before anything is exposed beyond a trusted network.
+The order and status live in AGENTS.md ("Next steps"):
+
+1. OCI template source and the package list in Postgres: done (on-request serving of recorded digests and lazy non-default versions are next).
+2. GitHub polish: branch protection, team permissions, a GitHub App token.
+3. Discovery: claims, their resolution and the GitHub connector: done. A curator agent comes later.
+4. Drift and upgrades.
+5. MCP Apps UI and the tasks extension.
+6. Auth, before anything is exposed beyond a trusted network.
