@@ -1339,3 +1339,164 @@ func TestGetBuild(t *testing.T) {
 		t.Errorf("GetBuild after the package was removed: %v; want not found", err)
 	}
 }
+
+// With several versions listed, a bare name gets the listed default, not the
+// latest; another version is still requestable by version.
+func TestSetPackagesDefaults(t *testing.T) {
+	reg, clk := &registryFake{}, newClock()
+	reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
+	reg.push(t, repo, templateFS("2.0.0", "two\n"), "2.0.0")
+	src := mustNew(t, Options{Open: reg.open, Now: clk.now})
+	if err := src.SetPackages([]Package{{Ref: repo + ":1.0.0", Default: true}, {Ref: repo + ":2.0.0"}}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	got, err := src.Get(ctx, "svc")
+	if err != nil || got.Manifest.Version != "1.0.0" || !src.IsDefault(got) {
+		t.Fatalf("Get(svc) = %v, %v; want the default 1.0.0", got, err)
+	}
+	newer, err := src.Get(ctx, "svc@2.0.0")
+	if err != nil || src.IsDefault(newer) {
+		t.Errorf("Get(svc@2.0.0) = %v, %v; want 2.0.0, not the default", newer, err)
+	}
+	if list, err := src.List(ctx); err != nil || len(list) != 2 {
+		t.Errorf("List = %v, %v; want both versions", list, err)
+	}
+	// The default moves.
+	if err := src.SetPackages([]Package{{Ref: repo + ":1.0.0"}, {Ref: repo + ":2.0.0", Default: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := src.Get(ctx, "svc"); err != nil || got.Manifest.Version != "2.0.0" {
+		t.Errorf("after the default moved: %v, %v; want 2.0.0", got, err)
+	}
+}
+
+// A change of references is published at once when no refresh is running:
+// a removed package is gone from the very next read, before Run refreshes.
+func TestSetPackagesPublishesAtOnce(t *testing.T) {
+	reg, clk := &registryFake{}, newClock()
+	reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
+	src := mustNew(t, Options{Refs: []string{repo + ":1.0.0", "registry.test/acme/other:1.0.0"}, Open: reg.open, Now: clk.now})
+	if _, err := src.List(t.Context()); err != nil { // the first refresh
+		t.Fatal(err)
+	}
+	if err := src.SetRefs([]string{"registry.test/acme/other:1.0.0"}); err != nil {
+		t.Fatal(err)
+	}
+	// The embedded Source's List: no refresh in between.
+	if got, err := src.Source.Get(t.Context(), "svc"); err == nil {
+		t.Errorf("Get(svc) right after its package was removed = %v; want not found", got)
+	}
+}
+
+// --template-ref repeated with two versions of one template: a bare name
+// gets the latest, whatever the order they were given in.
+func TestSetRefsSeveralVersionsGetsLatest(t *testing.T) {
+	reg, clk := &registryFake{}, newClock()
+	reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
+	reg.push(t, repo, templateFS("2.0.0", "two\n"), "2.0.0")
+	src := mustNew(t, Options{Refs: []string{repo + ":2.0.0", repo + ":1.0.0"}, Open: reg.open, Now: clk.now})
+	got, err := src.Get(t.Context(), "svc")
+	if err != nil || got.Manifest.Version != "2.0.0" || !src.IsDefault(got) {
+		t.Fatalf("Get(svc) = %v, %v; want the latest, 2.0.0, as the default", got, err)
+	}
+	older, err := src.Get(t.Context(), "svc@1.0.0")
+	if err != nil || src.IsDefault(older) {
+		t.Errorf("Get(svc@1.0.0) = %v, %v; want 1.0.0, not the default", older, err)
+	}
+}
+
+// PublishedRevision is the revision of the list reads are served from.
+func TestPublishedRevision(t *testing.T) {
+	reg, clk := &registryFake{}, newClock()
+	reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
+	src := mustNew(t, Options{Open: reg.open, Now: clk.now})
+	if err := src.SetPackagesAt(5, []Package{{Ref: repo + ":1.0.0", Default: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.List(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := src.PublishedRevision(); got != 5 {
+		t.Errorf("PublishedRevision = %d; want 5", got)
+	}
+}
+
+// A default that failed to load says so and what to do, never to wait.
+func TestFailedDefaultSaysToNameAnotherVersion(t *testing.T) {
+	reg, clk := &registryFake{}, newClock()
+	reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
+	src := mustNew(t, Options{Open: reg.open, Now: clk.now})
+	if err := src.SetPackages([]Package{{Ref: repo + ":1.0.0"}, {Ref: repo + ":9.9.9", Default: true}}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := src.Get(t.Context(), "svc")
+	if !errors.Is(err, templates.ErrTemplateNotFound) || !strings.Contains(err.Error(), "default version failed to load; name another version") || strings.Contains(err.Error(), "still loading") {
+		t.Errorf("Get(svc) with a failed default: %v", err)
+	}
+	if got, err := src.Get(t.Context(), "svc@1.0.0"); err != nil || got.Manifest.Version != "1.0.0" {
+		t.Errorf("Get(svc@1.0.0) = %v, %v", got, err)
+	}
+}
+
+// A failed default with no other version listed doesn't send the agent to
+// look for one.
+func TestFailedOnlyDefaultHasNoVersionHint(t *testing.T) {
+	reg, clk := &registryFake{}, newClock()
+	src := mustNew(t, Options{Open: reg.open, Now: clk.now})
+	if err := src.SetPackages([]Package{{Ref: repo + ":9.9.9", Default: true}}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := src.Get(t.Context(), "svc")
+	if err == nil || !strings.Contains(err.Error(), "default version failed to load") || strings.Contains(err.Error(), "name another version") {
+		t.Errorf("Get(svc) with its only version failing: %v", err)
+	}
+}
+
+// A default moved off a failed version is loading, not failed, while a
+// refresh holds back the new list's publish: in file mode too, where every
+// list has revision 0.
+func TestMovedDefaultIsLoadingUntilPublished(t *testing.T) {
+	reg, clk := &registryFake{}, newClock()
+	reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
+	src := mustNew(t, Options{Open: reg.open, Now: clk.now})
+	if err := src.SetRefs([]string{repo + ":9.9.9"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.Get(t.Context(), "svc"); err == nil || !strings.Contains(err.Error(), "default version failed to load") {
+		t.Fatalf("Get(svc) with its default failing: %v", err)
+	}
+	src.refreshMu.Lock() // a refresh running, so the new list waits for it
+	err := src.SetRefs([]string{repo + ":1.0.0"})
+	src.refreshMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.Source.Get(t.Context(), "svc"); err == nil || !strings.Contains(err.Error(), "still loading") {
+		t.Errorf("Get(svc) before the new list is published: %v; want still loading", err)
+	}
+}
+
+// A list that changes only other packages leaves a failed default failed,
+// even before a refresh publishes it: the agent is told to name another
+// version, not to wait.
+func TestUnmovedDefaultStaysFailedUntilPublished(t *testing.T) {
+	reg, clk := &registryFake{}, newClock()
+	reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
+	src := mustNew(t, Options{Open: reg.open, Now: clk.now})
+	if err := src.SetPackagesAt(1, []Package{{Ref: repo + ":9.9.9", Default: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.Get(t.Context(), "svc"); err == nil || !strings.Contains(err.Error(), "default version failed to load") {
+		t.Fatalf("Get(svc) with its default failing: %v", err)
+	}
+	src.refreshMu.Lock() // a refresh running, so the new list waits for it
+	err := src.SetPackagesAt(2, []Package{{Ref: repo + ":9.9.9", Default: true}, {Ref: repo + ":1.0.0"}})
+	src.refreshMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.Source.Get(t.Context(), "svc"); err == nil || !strings.Contains(err.Error(), "default version failed to load") {
+		t.Errorf("Get(svc) with the same default before the new list is published: %v; want its default failed", err)
+	}
+}

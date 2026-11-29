@@ -48,11 +48,13 @@ fmt:
 	golangci-lint fmt ./...
 	cd e2e && golangci-lint fmt ./...
 
+# --templates explicitly: with DATABASE_URL exported (Tilt's host mode),
+# serve would otherwise read the package list from the database.
 run:
-	go run ./cmd/feanor serve
+	go run ./cmd/feanor serve --templates ./templates
 
 run-http:
-	go run ./cmd/feanor serve --transport http
+	go run ./cmd/feanor serve --transport http --templates ./templates
 
 # Local harness, all local processes: an in-memory OCI registry holding the
 # bundled templates, a packages file listing them, and feanor as a local

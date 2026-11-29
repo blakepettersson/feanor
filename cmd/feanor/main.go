@@ -16,7 +16,9 @@
 //
 // Environment:
 //
-//	DATABASE_URL   Postgres connection string. Unset: in-memory catalog (lost on restart).
+//	DATABASE_URL   Postgres connection string: the catalog and, with no --templates, --packages
+//	               or --template-ref, the template package list (needs --trust-policy or
+//	               --allow-unsigned). Unset: in-memory catalog (lost on restart), templates from ./templates.
 //	               Verified TLS (sslmode=verify-full) unless it or PGSSLMODE sets sslmode,
 //	               or a pg service is named (PGSERVICE, service=), whose file should then
 //	               set sslmode (unset there, PGSSLMODE applies, or else pgx's default

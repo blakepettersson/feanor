@@ -192,6 +192,27 @@ func Run(t *testing.T, newStore func(t *testing.T) packagelist.Store) {
 		}
 	})
 
+	t.Run("since", func(t *testing.T) {
+		s := newStore(t)
+		w := first
+		for i := range int64(3) {
+			w.BasedOn = i
+			if i > 0 {
+				w.Kind = packagelist.KindAdd
+			}
+			if _, err := s.Write(ctx, w); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := s.Since(ctx, 2)
+		if err != nil || len(got) != 2 || got[0].Number != 2 || got[1].Number != 3 || len(got[0].Entries) != 2 {
+			t.Errorf("Since(2) = %+v, %v; want revisions 2 and 3, oldest first, with entries", got, err)
+		}
+		if got, _ := s.Since(ctx, 4); len(got) != 0 || got == nil {
+			t.Errorf("Since(4) = %+v; want an empty, non-nil slice", got)
+		}
+	})
+
 	t.Run("racing writers: one wins", func(t *testing.T) {
 		s := newStore(t)
 		const writers = 8

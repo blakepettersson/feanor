@@ -22,6 +22,7 @@ type templateOut struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
 	Digest  string `json:"digest"`
+	Default bool   `json:"default"`
 }
 
 type previewOut struct {

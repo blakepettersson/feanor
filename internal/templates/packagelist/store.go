@@ -25,6 +25,10 @@ var (
 // MaxHistory bounds one History read.
 const MaxHistory = 100
 
+// MaxSince bounds one Since read: a preview older than this many revisions
+// is judged revoked rather than read without end.
+const MaxSince = 1000
+
 // Store records revisions. Writes are append-only: a revision, once
 // written, never changes.
 type Store interface {
@@ -40,6 +44,9 @@ type Store interface {
 	Revision(ctx context.Context, n int64) (Revision, error)
 	// History is up to limit revisions (at most MaxHistory), newest first.
 	History(ctx context.Context, limit int) ([]Revision, error)
+	// Since is revision n and those after it, oldest first, at most
+	// MaxSince+1 of them, so a caller can tell there were more.
+	Since(ctx context.Context, n int64) ([]Revision, error)
 }
 
 // HistoryLimit is limit within (0, MaxHistory], so a read is bounded
@@ -147,6 +154,16 @@ func (m *MemoryStore) History(_ context.Context, limit int) ([]Revision, error) 
 	out := []Revision{}
 	for i := len(m.revs) - 1; i >= 0 && len(out) < limit; i-- {
 		out = append(out, clone(m.revs[i]))
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) Since(_ context.Context, n int64) ([]Revision, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []Revision{}
+	for i := max(n, 1); i <= int64(len(m.revs)) && len(out) <= MaxSince; i++ {
+		out = append(out, clone(m.revs[i-1]))
 	}
 	return out, nil
 }
