@@ -2,12 +2,11 @@ package catalog
 
 import (
 	"encoding/json"
-	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,12 +31,9 @@ func at(c Claim, o, f time.Time) Claim {
 
 func TestNewClaim(t *testing.T) {
 	c := claim(t, FromGitHubTeams, AttrOwner, "platform")
-	if c.Confidence != Inferred || string(c.Value) != `"platform"` {
-		t.Errorf("teams owner = %+v", c)
-	}
-	if c := claim(t, FromGitHubRepo, AttrRepoURL, "https://github.com/acme/api"); c.Confidence != Observed {
-		t.Errorf("repo url confidence = %q", c.Confidence)
-	}
+	assert.Equal(t, Inferred, c.Confidence, "teams owner")
+	assert.Equal(t, `"platform"`, string(c.Value), "teams owner")
+	assert.Equal(t, Observed, claim(t, FromGitHubRepo, AttrRepoURL, "https://github.com/acme/api").Confidence, "repo url confidence")
 	// What Feanor writes passes: a v-prefixed or bare semver, a real digest,
 	// and the short ones tests use, all in the OCI grammar.
 	// Feanor's own claim isn't held to them: it is a template Feanor served.
@@ -50,9 +46,8 @@ func TestNewClaim(t *testing.T) {
 		claim(t, FromGitHubAnswers, AttrTemplate, ok)
 	}
 	tmpl := claim(t, FromFeanor, AttrTemplate, TemplateClaim{Name: "go-service", Version: "1.0.0"})
-	if tmpl.Confidence != Declared || !strings.Contains(string(tmpl.Value), `"inputs":{}`) {
-		t.Errorf("template without inputs = %s (%s)", tmpl.Value, tmpl.Confidence)
-	}
+	assert.Equal(t, Declared, tmpl.Confidence, "template without inputs")
+	assert.Contains(t, string(tmpl.Value), `"inputs":{}`, "template without inputs")
 	for _, tc := range []struct {
 		name, source, attribute string
 		value                   any
@@ -78,9 +73,8 @@ func TestNewClaim(t *testing.T) {
 		{"archived as a string", FromGitHubRepo, AttrArchived, "true", "bool"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := NewClaim(tc.source, tc.attribute, tc.value); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("err = %v, want it to mention %q", err, tc.want)
-			}
+			_, err := NewClaim(tc.source, tc.attribute, tc.value)
+			assert.ErrorContains(t, err, tc.want)
 		})
 	}
 }
@@ -95,16 +89,11 @@ func TestFeanorClaims(t *testing.T) {
 	var attrs []string
 	for _, c := range got {
 		attrs = append(attrs, c.Attribute)
-		if c.Source != FromFeanor || c.Confidence != Declared {
-			t.Errorf("claim %+v", c)
-		}
+		assert.Equal(t, FromFeanor, c.Source, "claim %+v", c)
+		assert.Equal(t, Declared, c.Confidence, "claim %+v", c)
 	}
-	if want := []string{AttrName, AttrOwner, AttrRepoURL, AttrTemplate}; !slices.Equal(attrs, want) {
-		t.Errorf("attributes = %v, want %v", attrs, want)
-	}
-	if r := Resolve(got).Apply(Project{}); !reflect.DeepEqual(r, p) {
-		t.Errorf("claims don't resolve back to the project:\n got %+v\nwant %+v", r, p)
-	}
+	assert.Equal(t, []string{AttrName, AttrOwner, AttrRepoURL, AttrTemplate}, attrs, "attributes")
+	assert.Equal(t, p, Resolve(got).Apply(Project{}), "claims don't resolve back to the project")
 
 	// A draft: no repository, and a template with nothing beyond a name.
 	got, err = FeanorClaims(Project{Name: "ledger", TemplateName: "py-service"})
@@ -113,17 +102,14 @@ func TestFeanorClaims(t *testing.T) {
 	for _, c := range got {
 		attrs = append(attrs, c.Attribute)
 	}
-	if want := []string{AttrName, AttrTemplate}; !slices.Equal(attrs, want) {
-		t.Errorf("draft attributes = %v, want %v", attrs, want)
-	}
+	assert.Equal(t, []string{AttrName, AttrTemplate}, attrs, "draft attributes")
 	// A blank owner is skipped, not an error that fails registration.
 	got, err = FeanorClaims(Project{Name: "audit", Owner: "  "})
-	if err != nil || len(got) != 1 || got[0].Attribute != AttrName {
-		t.Errorf("blank owner: claims %+v, err %v", got, err)
-	}
-	if _, err := FeanorClaims(Project{}); err == nil {
-		t.Error("a project without a name made claims")
-	}
+	require.NoError(t, err, "blank owner")
+	require.Len(t, got, 1, "blank owner")
+	assert.Equal(t, AttrName, got[0].Attribute, "blank owner")
+	_, err = FeanorClaims(Project{})
+	assert.Error(t, err, "a project without a name made claims")
 }
 
 func TestReplaceClaims(t *testing.T) {
@@ -140,32 +126,27 @@ func TestReplaceClaims(t *testing.T) {
 		at(owner(FromFeanor, "payments"), t0, t1), // unchanged: confirmed, not re-observed
 		// repo_url is gone: Feanor no longer claims it.
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("got  %+v\nwant %+v", got, want)
-	}
+	assert.Equal(t, want, got)
 
 	got, err = ReplaceClaims(got, FromFeanor, []Claim{owner(FromFeanor, "platform")}, t2)
 	require.NoError(t, err)
-	if want := []Claim{codeowners, at(owner(FromFeanor, "platform"), t2, t2)}; !reflect.DeepEqual(got, want) {
-		t.Errorf("a changed value is observed again:\n got %+v\nwant %+v", got, want)
-	}
+	assert.Equal(t, []Claim{codeowners, at(owner(FromFeanor, "platform"), t2, t2)}, got, "a changed value is observed again")
 
 	// The same value as Postgres returns it, keys reordered and spaced, is
 	// still the same value.
 	tmpl := claim(t, FromFeanor, AttrTemplate, TemplateClaim{Name: "go-service", Version: "1.0.0", Digest: "sha256:ab"})
 	stored := at(tmpl, t0, t0)
 	stored.Value = json.RawMessage(`{"name": "go-service", "inputs": {}, "digest": "sha256:ab", "version": "1.0.0"}`)
-	if got, err := ReplaceClaims([]Claim{stored}, FromFeanor, []Claim{tmpl}, t1); err != nil || !got[0].ObservedAt.Equal(t0) {
-		t.Errorf("jsonb spelling counted as a change: %+v %v", got, err)
-	}
+	got, err = ReplaceClaims([]Claim{stored}, FromFeanor, []Claim{tmpl}, t1)
+	require.NoError(t, err, "jsonb spelling")
+	assert.WithinDuration(t, t0, got[0].ObservedAt, 0, "jsonb spelling counted as a change")
 
 	for name, next := range map[string][]Claim{
 		"another source's claim": {owner(FromGitHubCodeowners, "payments")},
 		"an attribute twice":     {owner(FromFeanor, "a"), owner(FromFeanor, "b")},
 	} {
-		if _, err := ReplaceClaims(current, FromFeanor, next, t1); err == nil {
-			t.Errorf("%s: accepted", name)
-		}
+		_, err := ReplaceClaims(current, FromFeanor, next, t1)
+		assert.Error(t, err, "%s: accepted", name)
 	}
 }
 
@@ -223,22 +204,14 @@ func TestResolve(t *testing.T) {
 			for attr, c := range r.Chosen {
 				chosen[attr] = c.Source
 			}
-			if !reflect.DeepEqual(chosen, tc.want.chosen) {
-				t.Errorf("chosen = %v, want %v", chosen, tc.want.chosen)
-			}
+			assert.Equal(t, tc.want.chosen, chosen, "chosen")
 			var conflicts []string
 			for _, c := range r.Conflicts {
-				if c.Chosen.Source != r.Chosen[c.Attribute].Source {
-					t.Errorf("conflict %+v isn't against the chosen claim", c)
-				}
+				assert.Equal(t, r.Chosen[c.Attribute].Source, c.Chosen.Source, "conflict %+v isn't against the chosen claim", c)
 				conflicts = append(conflicts, c.Attribute+":"+c.Other.Source)
 			}
-			if !slices.Equal(conflicts, tc.want.conflicts) {
-				t.Errorf("conflicts = %v, want %v", conflicts, tc.want.conflicts)
-			}
-			if r.Conflicts == nil {
-				t.Error("nil conflicts")
-			}
+			assert.Equal(t, tc.want.conflicts, conflicts, "conflicts")
+			assert.NotNil(t, r.Conflicts, "nil conflicts")
 		})
 	}
 }
@@ -246,9 +219,7 @@ func TestResolve(t *testing.T) {
 func TestApply(t *testing.T) {
 	p := Project{ID: "prj_1", Name: "billing", Owner: "payments", RepoURL: "https://github.com/acme/billing", TemplateName: "go-service", TemplateVersion: "1.0.0"}
 	// No claims: name and repo URL stay, the rest no source says any more.
-	if got := Resolve(nil).Apply(p); !reflect.DeepEqual(got, Project{ID: p.ID, Name: p.Name, RepoURL: p.RepoURL}) {
-		t.Errorf("no claims = %+v", got)
-	}
+	assert.Equal(t, Project{ID: p.ID, Name: p.Name, RepoURL: p.RepoURL}, Resolve(nil).Apply(p), "no claims")
 	got := Resolve([]Claim{
 		claim(t, FromGitHubCodeowners, AttrOwner, "ledger"),
 		claim(t, FromGitHubAnswers, AttrTemplate, TemplateClaim{Name: "go-service", Version: "1.1.0", Digest: "sha256:cd", Inputs: map[string]any{"port": float64(9090)}}),
@@ -257,9 +228,7 @@ func TestApply(t *testing.T) {
 	}).Apply(p)
 	want := p
 	want.Owner, want.TemplateVersion, want.TemplateDigest, want.Inputs = "ledger", "1.1.0", "sha256:cd", map[string]any{"port": float64(9090)}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("got  %+v\nwant %+v", got, want)
-	}
+	assert.Equal(t, want, got)
 }
 
 // Putting back a project as read, with another source's owner resolved into
@@ -270,34 +239,29 @@ func TestPutProjectClaimsIgnoresEchoes(t *testing.T) {
 	name := at(claim(t, FromFeanor, AttrName, "ledger"), t0, t0)
 	current := []Claim{name, codeowners, feanor}
 	read := Resolve(current).Apply(Project{ID: "prj_1"})
-	if read.Owner != "ledger-team" {
-		t.Fatalf("read owner = %q", read.Owner)
-	}
+	require.Equal(t, "ledger-team", read.Owner, "read owner")
 	read.RepoURL = "https://github.com/acme/ledger"
 	got, p, err := PutProjectClaims(current, read, t1)
 	require.NoError(t, err)
 	want := []Claim{name, codeowners, at(feanor, t0, t1), at(claim(t, FromFeanor, AttrRepoURL, read.RepoURL), t1, t1)}
 	want[0].ConfirmedAt = t1
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("got  %+v\nwant %+v", got, want)
-	}
-	if p.Owner != "ledger-team" || len(Resolve(got).Conflicts) != 1 {
-		t.Errorf("owner %q, conflicts %+v", p.Owner, Resolve(got).Conflicts)
-	}
+	assert.Equal(t, want, got)
+	assert.Equal(t, "ledger-team", p.Owner, "owner")
+	assert.Len(t, Resolve(got).Conflicts, 1, "conflicts")
 
 	// No earlier Feanor claim: the echo isn't recorded as Feanor's.
 	got, _, err = PutProjectClaims([]Claim{name, codeowners}, read, t1)
 	require.NoError(t, err)
-	if s := attributes(got); s != "name owner(github.codeowners) repo_url" {
-		t.Errorf("claims = %s", s)
-	}
+	assert.Equal(t, "name owner(github.codeowners) repo_url", attributes(got), "claims")
 
 	// A changed owner is Feanor's new claim.
 	read.Owner = "platform"
 	got, p, _ = PutProjectClaims(current, read, t1)
-	if c := got[2]; c.Source != FromFeanor || string(c.Value) != `"platform"` || !c.ObservedAt.Equal(t1) || p.Owner != "ledger-team" {
-		t.Errorf("changed owner: %+v, resolved %q", c, p.Owner)
-	}
+	c := got[2]
+	assert.Equal(t, FromFeanor, c.Source, "changed owner")
+	assert.Equal(t, `"platform"`, string(c.Value), "changed owner")
+	assert.WithinDuration(t, t1, c.ObservedAt, 0, "changed owner observed")
+	assert.Equal(t, "ledger-team", p.Owner, "changed owner resolved")
 }
 
 func TestSameValue(t *testing.T) {
@@ -320,9 +284,7 @@ func TestSameValue(t *testing.T) {
 		// Go writes float64 -0 as -0; Postgres numeric has no negative zero.
 		{`-0`, `0`, true},
 	} {
-		if got := sameValue(json.RawMessage(tc.a), json.RawMessage(tc.b)); got != tc.want {
-			t.Errorf("sameValue(%s, %s) = %v, want %v", tc.a, tc.b, got, tc.want)
-		}
+		assert.Equal(t, tc.want, sameValue(json.RawMessage(tc.a), json.RawMessage(tc.b)), "sameValue(%s, %s)", tc.a, tc.b)
 	}
 }
 
@@ -330,15 +292,13 @@ func TestSameValue(t *testing.T) {
 // error, so a value shown is never one Resolve treated as unreadable.
 func TestDecodeValue(t *testing.T) {
 	v, err := DecodeValue([]byte(`{"seed": 9007199254740993} `))
-	if b, _ := json.Marshal(v); err != nil || string(b) != `{"seed":9007199254740993}` {
-		t.Errorf("exact number: %s, %v", b, err)
-	}
+	b, _ := json.Marshal(v)
+	require.NoError(t, err, "exact number")
+	assert.Equal(t, `{"seed":9007199254740993}`, string(b), "exact number")
 	for _, bad := range []string{`"a" "b"`, `{`, `1e1000000000`, ``} {
-		if _, err := DecodeValue([]byte(bad)); err == nil {
-			t.Errorf("%q decoded", bad)
-		}
-		if sameValue(json.RawMessage(bad), json.RawMessage(" "+bad)) { // different bytes: decoded to compare
-			t.Errorf("%q: Resolve compares what DecodeValue can't read", bad)
-		}
+		_, err := DecodeValue([]byte(bad))
+		require.Error(t, err, "%q decoded", bad)
+		// Different bytes: decoded to compare.
+		assert.False(t, sameValue(json.RawMessage(bad), json.RawMessage(" "+bad)), "%q: Resolve compares what DecodeValue can't read", bad)
 	}
 }

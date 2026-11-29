@@ -2,11 +2,13 @@ package e2e
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
 
 	"github.com/stretchr/testify/require"
 
@@ -52,13 +54,9 @@ func TestPostgresMigrateIsIdempotent(t *testing.T) {
 	dbURL := newDB(t)
 	openStore(t, dbURL)
 	v := migratedVersion(t, dbURL)
-	if v < 1 {
-		t.Fatalf("version after first open = %d", v)
-	}
+	require.GreaterOrEqual(t, v, int64(1), "version after first open")
 	openStore(t, dbURL) // nothing pending: must not fail or re-apply
-	if got := migratedVersion(t, dbURL); got != v {
-		t.Errorf("version changed on second open: %d -> %d", v, got)
-	}
+	assert.Equal(t, v, migratedVersion(t, dbURL), "version changed on second open")
 }
 
 // Replicas start at the same time; the advisory lock must serialise them.
@@ -76,9 +74,7 @@ func TestPostgresConcurrentMigrate(t *testing.T) {
 		}()
 	}
 	for range replicas {
-		if err := <-errs; err != nil {
-			t.Errorf("concurrent Open: %v", err)
-		}
+		require.NoError(t, <-errs, "concurrent Open")
 	}
 }
 
@@ -104,12 +100,11 @@ func TestPostgresAdoptsPreGooseDatabase(t *testing.T) {
 	require.NoError(t, err)
 	s := openStore(t, dbURL)
 	// Rows created while the project was called Forge get the new source.
-	if p, err := s.GetProject(ctx, "old"); err != nil || p.Name != "legacy" || p.Source != catalog.SourceFeanor {
-		t.Errorf("existing row after migrate: %+v %v", p, err)
-	}
-	if v := migratedVersion(t, dbURL); v < 2 {
-		t.Errorf("goose version = %d", v)
-	}
+	p, err := s.GetProject(ctx, "old")
+	require.NoError(t, err, "existing row after migrate")
+	assert.Equal(t, "legacy", p.Name, "existing row after migrate")
+	assert.Equal(t, catalog.SourceFeanor, p.Source, "existing row after migrate")
+	assert.GreaterOrEqual(t, migratedVersion(t, dbURL), int64(2), "goose version")
 }
 
 func TestPostgresRoundTrip(t *testing.T) {
@@ -119,18 +114,17 @@ func TestPostgresRoundTrip(t *testing.T) {
 	require.NoError(t, s.PutProject(ctx, want))
 	got, err := s.GetProject(ctx, "p1")
 	require.NoError(t, err)
-	if got.Name != want.Name || got.RepoURL != want.RepoURL || got.Inputs["port"] != float64(8080) || !got.CreatedAt.Equal(want.CreatedAt) {
-		t.Errorf("round trip:\n got %+v\nwant %+v", got, want)
-	}
-	if _, err := s.GetProject(ctx, "missing"); !errors.Is(err, catalog.ErrNotFound) {
-		t.Errorf("missing: want ErrNotFound, got %v", err)
-	}
+	assert.Equal(t, want.Name, got.Name, "round trip")
+	assert.Equal(t, want.RepoURL, got.RepoURL, "round trip")
+	assert.InDelta(t, float64(8080), got.Inputs["port"], 0, "round trip")
+	assert.WithinDuration(t, want.CreatedAt, got.CreatedAt, 0, "round trip")
+	_, err = s.GetProject(ctx, "missing")
+	require.ErrorIs(t, err, catalog.ErrNotFound, "missing")
 	// Upsert by ID.
 	want.Owner = "payments"
 	require.NoError(t, s.PutProject(ctx, want))
-	if got, _ := s.GetProject(ctx, "p1"); got.Owner != "payments" {
-		t.Errorf("upsert: owner = %q", got.Owner)
-	}
+	got, _ = s.GetProject(ctx, "p1")
+	assert.Equal(t, "payments", got.Owner, "upsert")
 }
 
 func TestPostgresNameConflict(t *testing.T) {
@@ -138,9 +132,7 @@ func TestPostgresNameConflict(t *testing.T) {
 	s := openStore(t, newDB(t))
 	require.NoError(t, s.PutProject(ctx, project("p1", "my-svc", "a", "", "", 0)))
 	for _, name := range []string{"my-svc", "My-Svc"} { // names are unique case-insensitively
-		if err := s.PutProject(ctx, project("p-"+name, name, "a", "", "", 0)); !errors.Is(err, catalog.ErrConflict) {
-			t.Errorf("%s: want ErrConflict, got %v", name, err)
-		}
+		require.ErrorIs(t, s.PutProject(ctx, project("p-"+name, name, "a", "", "", 0)), catalog.ErrConflict, name)
 	}
 }
 
@@ -175,14 +167,7 @@ func TestPostgresListFilters(t *testing.T) {
 			for _, p := range ps {
 				got = append(got, p.ID)
 			}
-			if len(got) != len(tc.want) {
-				t.Fatalf("got %v, want %v", got, tc.want)
-			}
-			for i := range got {
-				if got[i] != tc.want[i] {
-					t.Fatalf("got %v, want %v", got, tc.want)
-				}
-			}
+			require.Equal(t, tc.want, got)
 		})
 	}
 }
@@ -191,20 +176,17 @@ func TestPostgresAppendAudit(t *testing.T) {
 	ctx := t.Context()
 	dbURL := newDB(t)
 	s := openStore(t, dbURL)
-	if err := s.AppendAudit(ctx, catalog.AuditEvent{
+	require.NoError(t, s.AppendAudit(ctx, catalog.AuditEvent{
 		At: base, Principal: "e2e", Action: "project.create", Subject: "p1",
 		Details: map[string]any{"repo_url": "https://github.com/acme/svc"},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}))
 	conn, err := pgx.Connect(ctx, dbURL)
 	require.NoError(t, err)
 	defer func() { _ = conn.Close(ctx) }()
 	var action, repoURL string
 	require.NoError(t, conn.QueryRow(ctx, `SELECT action, details->>'repo_url' FROM audit_log`).Scan(&action, &repoURL))
-	if action != "project.create" || repoURL != "https://github.com/acme/svc" {
-		t.Errorf("audit row: %s %s", action, repoURL)
-	}
+	assert.Equal(t, "project.create", action, "audit row")
+	assert.Equal(t, "https://github.com/acme/svc", repoURL, "audit row")
 
 	// Append-only, for anyone connected, the app's own role included.
 	for _, q := range []string{
@@ -218,17 +200,15 @@ func TestPostgresAppendAudit(t *testing.T) {
 		// test's role, not the trigger, refused; its TG_OP shows which
 		// trigger fired.
 		op, _, _ := strings.Cut(q, " ")
-		if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != "42501" || !strings.Contains(pgErr.Message, "append-only: "+op+" refused") {
-			t.Errorf("%s: %v", q, err)
-		}
+		var pgErr *pgconn.PgError
+		require.ErrorAs(t, err, &pgErr, q)
+		assert.Equal(t, "42501", pgErr.Code, q)
+		assert.Contains(t, pgErr.Message, "append-only: "+op+" refused", q)
 	}
-	if err := s.AppendAudit(ctx, catalog.AuditEvent{At: base, Principal: "e2e", Action: "project.linked", Subject: "p1"}); err != nil {
-		t.Errorf("appending after: %v", err)
-	}
+	require.NoError(t, s.AppendAudit(ctx, catalog.AuditEvent{At: base, Principal: "e2e", Action: "project.linked", Subject: "p1"}), "appending after")
 	var n int
-	if err := conn.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE principal = 'e2e'`).Scan(&n); err != nil || n != 2 {
-		t.Errorf("rows = %d, %v; want both, unchanged", n, err)
-	}
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE principal = 'e2e'`).Scan(&n))
+	assert.Equal(t, 2, n, "rows: want both, unchanged")
 }
 
 // observed is a repository as discovery records it, with the fields query
@@ -271,9 +251,8 @@ func TestListQuery(t *testing.T) {
 		obs := s.(interface {
 			Observe(context.Context, []catalog.Observation, time.Time) (catalog.ObserveResult, error)
 		})
-		if _, err := obs.Observe(ctx, page, base); err != nil {
-			t.Fatal(err)
-		}
+		_, err := obs.Observe(ctx, page, base)
+		require.NoError(t, err)
 		for _, tc := range []struct {
 			filter catalog.Filter
 			want   string // names, sorted
@@ -296,16 +275,16 @@ func TestListQuery(t *testing.T) {
 			{catalog.Filter{Query: "SERVICE Über"}, "uber"},
 			{catalog.Filter{Language: "RUST"}, "uber"},
 		} {
-			ps, err := s.ListProjects(ctx, tc.filter)
-			require.NoError(t, err)
-			var got []string
-			for _, p := range ps {
-				got = append(got, p.Name)
-			}
-			slices.Sort(got)
-			if strings.Join(got, " ") != tc.want {
-				t.Errorf("%s %+v: got %v, want %s", name, tc.filter, got, tc.want)
-			}
+			t.Run(fmt.Sprintf("query %q language %q owner %q", tc.filter.Query, tc.filter.Language, tc.filter.Owner), func(t *testing.T) {
+				ps, err := s.ListProjects(ctx, tc.filter)
+				require.NoError(t, err)
+				var got []string
+				for _, p := range ps {
+					got = append(got, p.Name)
+				}
+				slices.Sort(got)
+				assert.Equal(t, tc.want, strings.Join(got, " "), "%s %+v", name, tc.filter)
+			})
 		}
 	}
 }

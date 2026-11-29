@@ -124,7 +124,8 @@ Two replicas in-cluster: a rolling deploy runs old and new side by side, and a r
 
 Tests must be able to fail: distinct values per case, negative cases, the production code path. When unsure a test catches the bug, break the code and watch it fail.
 
-- Table-driven, standard `testing` (no testify).
+- Table-driven, with testify: `require` for what the test can't continue past, `assert` otherwise, expected first, and a message naming the case or step when it isn't obvious. `testifylint` enforces the rest; never `require` in a goroutine.
+- Timing-dependent tests run under `testing/synctest`, not real sleeps or polling.
 - Core packages without the SDK, Postgres or network (`httptest`, `MemoryStore`).
 - Docker only in `e2e/`, a fresh database per test (`newDB(t)`).
 - SQL, migrations, tool inputs/outputs and the create flow need e2e coverage; a new tool needs an e2e test through the binary.

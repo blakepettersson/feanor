@@ -5,11 +5,12 @@ package storetest
 
 import (
 	"context"
-	"errors"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/blakepettersson/feanor/internal/templates/packagelist"
 )
@@ -38,84 +39,67 @@ func Run(t *testing.T, newStore func(t *testing.T) packagelist.Store) {
 
 	t.Run("empty", func(t *testing.T) {
 		s := newStore(t)
-		if n, err := s.LatestNumber(ctx); err != nil || n != 0 {
-			t.Errorf("LatestNumber = %d, %v; want 0, nil", n, err)
-		}
-		if _, err := s.Latest(ctx); !errors.Is(err, packagelist.ErrNoRevision) {
-			t.Errorf("Latest err = %v; want ErrNoRevision", err)
-		}
-		if _, err := s.Revision(ctx, 1); !errors.Is(err, packagelist.ErrNoRevision) {
-			t.Errorf("Revision(1) err = %v; want ErrNoRevision", err)
-		}
+		n, err := s.LatestNumber(ctx)
+		require.NoError(t, err, "LatestNumber")
+		assert.Zero(t, n, "LatestNumber")
+		_, err = s.Latest(ctx)
+		require.ErrorIs(t, err, packagelist.ErrNoRevision, "Latest")
+		_, err = s.Revision(ctx, 1)
+		require.ErrorIs(t, err, packagelist.ErrNoRevision, "Revision(1)")
 		h, err := s.History(ctx, 10)
-		if err != nil || h == nil || len(h) != 0 {
-			t.Errorf("History = %v, %v; want an empty, non-nil slice", h, err)
-		}
+		require.NoError(t, err, "History")
+		assert.NotNil(t, h, "History: want an empty, non-nil slice")
+		assert.Empty(t, h, "History: want an empty, non-nil slice")
 	})
 
 	t.Run("round trip", func(t *testing.T) {
 		s := newStore(t)
 		r, err := s.Write(ctx, first)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if r.Number != 1 || r.BasedOn != 0 || r.Kind != packagelist.KindImport || r.CreatedBy != "alice" || r.Reason != "seed" || r.CreatedAt.IsZero() {
-			t.Errorf("Write = %+v", r)
-		}
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), r.Number, "Write")
+		assert.Zero(t, r.BasedOn, "Write")
+		assert.Equal(t, packagelist.KindImport, r.Kind, "Write")
+		assert.Equal(t, "alice", r.CreatedBy, "Write")
+		assert.Equal(t, "seed", r.Reason, "Write")
+		assert.False(t, r.CreatedAt.IsZero(), "Write: CreatedAt unset")
 		got, err := s.Latest(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		want := []packagelist.Entry{Entry("api", "2.0.0", true), Entry("web", "1.0.0", true)}
-		if !slices.Equal(got.Entries, want) {
-			t.Errorf("Latest entries = %+v; want %+v (Sort order)", got.Entries, want)
-		}
-		if !got.CreatedAt.Equal(r.CreatedAt) {
-			t.Errorf("CreatedAt read %v; written %v", got.CreatedAt, r.CreatedAt)
-		}
+		assert.Equal(t, want, got.Entries, "Latest entries: want Sort order")
+		assert.WithinDuration(t, r.CreatedAt, got.CreatedAt, 0, "CreatedAt read back")
 		// What a caller does with a returned list doesn't reach the store.
 		got.Entries[0].Ref = "changed"
 		again, _ := s.Revision(ctx, 1)
-		if again.Entries[0].Ref == "changed" {
-			t.Error("a returned revision shares its entries with the store")
-		}
+		assert.NotEqual(t, "changed", again.Entries[0].Ref, "a returned revision shares its entries with the store")
 	})
 
 	t.Run("an empty list is a list", func(t *testing.T) {
 		s := newStore(t)
 		w, err := s.Write(ctx, packagelist.Write{Kind: packagelist.KindImport, CreatedBy: "alice"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if w.Entries == nil {
-			t.Error("Write returned a nil list; want an empty one")
-		}
+		require.NoError(t, err)
+		assert.NotNil(t, w.Entries, "Write returned a nil list; want an empty one")
 		r, err := s.Latest(ctx)
-		if err != nil || r.Entries == nil || len(r.Entries) != 0 {
-			t.Errorf("Latest = %+v, %v; want revision 1 with an empty, non-nil list", r, err)
-		}
+		require.NoError(t, err, "Latest")
+		assert.NotNil(t, r.Entries, "Latest: want revision 1 with an empty, non-nil list")
+		assert.Empty(t, r.Entries, "Latest: want revision 1 with an empty, non-nil list")
 	})
 
 	t.Run("stale writes are refused", func(t *testing.T) {
 		s := newStore(t)
-		if _, err := s.Write(ctx, first); err != nil {
-			t.Fatal(err)
-		}
+		_, err := s.Write(ctx, first)
+		require.NoError(t, err)
 		second := first
 		second.BasedOn, second.Kind = 1, packagelist.KindAdd
-		if _, err := s.Write(ctx, second); err != nil {
-			t.Fatal(err)
-		}
+		_, err = s.Write(ctx, second)
+		require.NoError(t, err)
 		for _, basedOn := range []int64{0, 1, 3, 99} {
 			w := second
 			w.BasedOn = basedOn
-			if _, err := s.Write(ctx, w); !errors.Is(err, packagelist.ErrStale) {
-				t.Errorf("based on %d: err = %v; want ErrStale", basedOn, err)
-			}
+			_, err := s.Write(ctx, w)
+			require.ErrorIs(t, err, packagelist.ErrStale, "based on %d", basedOn)
 		}
-		if n, _ := s.LatestNumber(ctx); n != 2 {
-			t.Errorf("LatestNumber = %d after refused writes; want 2", n)
-		}
+		n, _ := s.LatestNumber(ctx)
+		assert.Equal(t, int64(2), n, "LatestNumber after refused writes")
 	})
 
 	t.Run("an invalid write writes nothing", func(t *testing.T) {
@@ -123,49 +107,40 @@ func Run(t *testing.T, newStore func(t *testing.T) packagelist.Store) {
 		bad := first
 		bad.Entries = []packagelist.Entry{Entry("web", "1.0.0", false)} // no default
 		_, err := s.Write(ctx, bad)
-		if err == nil || errors.Is(err, packagelist.ErrStale) {
-			t.Errorf("err = %v; want a validation error", err)
-		}
-		if n, _ := s.LatestNumber(ctx); n != 0 {
-			t.Errorf("LatestNumber = %d; want 0", n)
-		}
+		require.Error(t, err, "want a validation error")
+		require.NotErrorIs(t, err, packagelist.ErrStale, "want a validation error")
+		n, _ := s.LatestNumber(ctx)
+		assert.Zero(t, n, "LatestNumber")
 	})
 
 	t.Run("rollback", func(t *testing.T) {
 		s := newStore(t)
-		if _, err := s.Write(ctx, first); err != nil {
-			t.Fatal(err)
-		}
+		_, err := s.Write(ctx, first)
+		require.NoError(t, err)
 		missing := packagelist.Write{BasedOn: 1, Kind: packagelist.KindRollback, CreatedBy: "bob", RolledBackTo: 5, Entries: first.Entries}
-		if _, err := s.Write(ctx, missing); !errors.Is(err, packagelist.ErrNoRevision) {
-			t.Errorf("rollback to 5: err = %v; want ErrNoRevision", err)
-		}
+		_, err = s.Write(ctx, missing)
+		require.ErrorIs(t, err, packagelist.ErrNoRevision, "rollback to 5")
 		// A stale rollback is stale, whether or not its target exists by now.
-		if _, err := s.Write(ctx, packagelist.Write{BasedOn: 1, Kind: packagelist.KindAdd, CreatedBy: "carol", Entries: first.Entries}); err != nil {
-			t.Fatal(err)
-		}
+		_, err = s.Write(ctx, packagelist.Write{BasedOn: 1, Kind: packagelist.KindAdd, CreatedBy: "carol", Entries: first.Entries})
+		require.NoError(t, err)
 		stale := missing
 		stale.RolledBackTo = 2
-		if _, err := s.Write(ctx, stale); !errors.Is(err, packagelist.ErrStale) {
-			t.Errorf("stale rollback to 2: err = %v; want ErrStale", err)
-		}
+		_, err = s.Write(ctx, stale)
+		require.ErrorIs(t, err, packagelist.ErrStale, "stale rollback to 2")
 		// History can't claim a restore that never happened.
 		wrong := missing
 		wrong.BasedOn, wrong.RolledBackTo = 2, 1
 		wrong.Entries = []packagelist.Entry{Entry("web", "1.0.0", true)}
-		if _, err := s.Write(ctx, wrong); !errors.Is(err, packagelist.ErrNotRestored) {
-			t.Errorf("rollback to 1 with another list: err = %v; want ErrNotRestored", err)
-		}
+		_, err = s.Write(ctx, wrong)
+		require.ErrorIs(t, err, packagelist.ErrNotRestored, "rollback to 1 with another list")
 		ok := missing
 		ok.BasedOn, ok.RolledBackTo = 2, 1
 		r, err := s.Write(ctx, ok)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		got, _ := s.Revision(ctx, r.Number)
-		if got.Kind != packagelist.KindRollback || got.RolledBackTo != 1 || got.BasedOn != 2 {
-			t.Errorf("rollback read back as %+v", got)
-		}
+		assert.Equal(t, packagelist.KindRollback, got.Kind, "rollback read back")
+		assert.Equal(t, int64(1), got.RolledBackTo, "rollback read back")
+		assert.Equal(t, int64(2), got.BasedOn, "rollback read back")
 	})
 
 	t.Run("history", func(t *testing.T) {
@@ -176,20 +151,18 @@ func Run(t *testing.T, newStore func(t *testing.T) packagelist.Store) {
 			if i > 0 {
 				w.Kind = packagelist.KindAdd
 			}
-			if _, err := s.Write(ctx, w); err != nil {
-				t.Fatal(err)
-			}
+			_, err := s.Write(ctx, w)
+			require.NoError(t, err)
 		}
 		h, err := s.History(ctx, 2)
-		if err != nil {
-			t.Fatal(err)
+		require.NoError(t, err)
+		if assert.Len(t, h, 2, "History(2): want revisions 3 and 2") {
+			assert.Equal(t, int64(3), h[0].Number, "History(2)")
+			assert.Equal(t, int64(2), h[1].Number, "History(2)")
+			assert.Len(t, h[0].Entries, 2, "History(2): want revisions with their entries")
 		}
-		if len(h) != 2 || h[0].Number != 3 || h[1].Number != 2 || len(h[0].Entries) != 2 {
-			t.Errorf("History(2) = %+v; want revisions 3 and 2 with their entries", h)
-		}
-		if all, _ := s.History(ctx, 0); len(all) != 3 {
-			t.Errorf("History(0) has %d revisions; want all 3", len(all))
-		}
+		all, _ := s.History(ctx, 0)
+		assert.Len(t, all, 3, "History(0): want all 3")
 	})
 
 	t.Run("since", func(t *testing.T) {
@@ -200,17 +173,19 @@ func Run(t *testing.T, newStore func(t *testing.T) packagelist.Store) {
 			if i > 0 {
 				w.Kind = packagelist.KindAdd
 			}
-			if _, err := s.Write(ctx, w); err != nil {
-				t.Fatal(err)
-			}
+			_, err := s.Write(ctx, w)
+			require.NoError(t, err)
 		}
 		got, err := s.Since(ctx, 2)
-		if err != nil || len(got) != 2 || got[0].Number != 2 || got[1].Number != 3 || len(got[0].Entries) != 2 {
-			t.Errorf("Since(2) = %+v, %v; want revisions 2 and 3, oldest first, with entries", got, err)
+		require.NoError(t, err, "Since(2)")
+		if assert.Len(t, got, 2, "Since(2): want revisions 2 and 3") {
+			assert.Equal(t, int64(2), got[0].Number, "Since(2): want oldest first")
+			assert.Equal(t, int64(3), got[1].Number, "Since(2): want oldest first")
+			assert.Len(t, got[0].Entries, 2, "Since(2): want revisions with entries")
 		}
-		if got, _ := s.Since(ctx, 4); len(got) != 0 || got == nil {
-			t.Errorf("Since(4) = %+v; want an empty, non-nil slice", got)
-		}
+		got, _ = s.Since(ctx, 4)
+		assert.NotNil(t, got, "Since(4): want an empty, non-nil slice")
+		assert.Empty(t, got, "Since(4): want an empty, non-nil slice")
 	})
 
 	t.Run("racing writers: one wins", func(t *testing.T) {
@@ -224,15 +199,12 @@ func Run(t *testing.T, newStore func(t *testing.T) packagelist.Store) {
 		wg.Wait()
 		won := 0
 		for _, err := range errs {
-			switch {
-			case err == nil:
+			if err == nil {
 				won++
-			case !errors.Is(err, packagelist.ErrStale):
-				t.Errorf("a losing writer got %v; want ErrStale", err)
+			} else {
+				require.ErrorIs(t, err, packagelist.ErrStale, "a losing writer")
 			}
 		}
-		if won != 1 {
-			t.Errorf("%d writers won; want exactly 1", won)
-		}
+		assert.Equal(t, 1, won, "writers won; want exactly 1")
 	})
 }

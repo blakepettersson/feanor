@@ -9,6 +9,7 @@ import (
 	"testing"
 	"unicode"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -17,22 +18,15 @@ import (
 func TestMigrationFiles(t *testing.T) {
 	names, err := fs.Glob(migrations, "migrations/*.sql")
 	require.NoError(t, err)
-	if len(names) == 0 {
-		t.Fatal("no migrations embedded")
-	}
+	require.NotEmpty(t, names, "no migrations embedded")
 	for i, name := range names { // fs.Glob returns lexical order, which is apply order
 		t.Run(name, func(t *testing.T) {
-			if want := fmt.Sprintf("migrations/%05d_", i+1); !strings.HasPrefix(name, want) {
-				t.Errorf("want prefix %s (5-digit, sequential, no gaps)", want)
-			}
+			want := fmt.Sprintf("migrations/%05d_", i+1)
+			assert.True(t, strings.HasPrefix(name, want), "want prefix %s (5-digit, sequential, no gaps)", want)
 			b, err := fs.ReadFile(migrations, name)
 			require.NoError(t, err)
-			if !strings.HasPrefix(string(b), "-- +goose Up\n") {
-				t.Error(`must start with "-- +goose Up"`)
-			}
-			if strings.Contains(string(b), "+goose Down") {
-				t.Error("migrations are forward-only: remove the Down section")
-			}
+			assert.True(t, strings.HasPrefix(string(b), "-- +goose Up\n"), `must start with "-- +goose Up"`)
+			assert.NotContains(t, string(b), "+goose Down", "migrations are forward-only: remove the Down section")
 		})
 	}
 }
@@ -52,9 +46,7 @@ func checkBlankIsGoSpace(t *testing.T, name string) {
 	b, err := fs.ReadFile(migrations, name)
 	require.NoError(t, err)
 	m := regexp.MustCompile(`owner ~ '\[\^([^\]]*)\]'`).FindStringSubmatch(string(b))
-	if m == nil {
-		t.Fatalf("no owner ~ '[^...]' bracket in %s", name)
-	}
+	require.NotNil(t, m, "no owner ~ '[^...]' bracket in %s", name)
 	listed := map[rune]bool{}
 	var runes []rune
 	for rest := m[1]; rest != ""; {
@@ -76,9 +68,7 @@ func checkBlankIsGoSpace(t *testing.T, name string) {
 		listed[r] = true
 	}
 	for r := range rune(unicode.MaxRune + 1) {
-		if unicode.IsSpace(r) != listed[r] {
-			t.Errorf("U+%04X: unicode.IsSpace = %v, listed in the migration = %v", r, unicode.IsSpace(r), listed[r])
-		}
+		assert.Equal(t, unicode.IsSpace(r), listed[r], "U+%04X: unicode.IsSpace vs listed in the migration", r)
 	}
 }
 

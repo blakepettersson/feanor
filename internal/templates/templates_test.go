@@ -1,9 +1,7 @@
 package templates
 
 import (
-	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -14,6 +12,7 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Masterminds/sprig/v3"
@@ -51,6 +50,17 @@ func mustLoad(t *testing.T, fsys fstest.MapFS) *Template {
 	return tpl
 }
 
+// assertErr asserts that err is nil when want is "" and contains want
+// otherwise.
+func assertErr(t *testing.T, err error, want string, msgAndArgs ...any) {
+	t.Helper()
+	if want == "" {
+		assert.NoError(t, err, msgAndArgs...)
+	} else {
+		assert.ErrorContains(t, err, want, msgAndArgs...)
+	}
+}
+
 func files(r *Rendered) map[string]File {
 	m := map[string]File{}
 	for _, f := range r.Files {
@@ -65,42 +75,29 @@ func TestRender(t *testing.T) {
 	require.NoError(t, err, "Render")
 	got := files(r)
 
-	if s := string(got["README.md"].Content); s != "# billing\nOwned by team-pay on port 8080.\n" {
-		t.Errorf("README rendered as %q", s)
-	}
-	if s := string(got[".github/workflows/ci.yml"].Content); !strings.Contains(s, "${{ github.sha }}") {
-		t.Errorf("non-.tmpl file must be copied verbatim, got %q", s)
-	}
-	if _, ok := got["cmd/billing/main.go"]; !ok {
-		t.Errorf("templated path not rendered; files: %v", keys(got))
-	}
-	if _, ok := got["Dockerfile"]; !ok {
-		t.Errorf("Dockerfile should be included when with_docker defaults to true")
-	}
-	if !got["scripts/run.sh"].Executable {
-		t.Errorf("executable bit lost")
-	}
-	if r.Repo.Name != "billing" || !r.Repo.Private {
-		t.Errorf("repo = %+v", r.Repo)
-	}
-	if len(r.Repo.Topics) != 2 || r.Repo.Topics[1] != "tier-3" {
-		t.Errorf("topics = %v", r.Repo.Topics)
+	assert.Equal(t, "# billing\nOwned by team-pay on port 8080.\n", string(got["README.md"].Content), "README")
+	assert.Contains(t, string(got[".github/workflows/ci.yml"].Content), "${{ github.sha }}", "non-.tmpl file must be copied verbatim")
+	assert.Contains(t, keys(got), "cmd/billing/main.go", "templated path not rendered")
+	assert.Contains(t, keys(got), "Dockerfile", "Dockerfile should be included when with_docker defaults to true")
+	assert.True(t, got["scripts/run.sh"].Executable, "executable bit lost")
+	assert.Equal(t, "billing", r.Repo.Name, "repo")
+	assert.True(t, r.Repo.Private, "repo private")
+	if assert.Len(t, r.Repo.Topics, 2, "topics") {
+		assert.Equal(t, "tier-3", r.Repo.Topics[1], "topics")
 	}
 
 	var a Answers
 	require.NoError(t, json.Unmarshal(got[AnswersPath].Content, &a), "answers")
-	if a.Template != "svc" || a.Digest != tpl.Digest || a.Inputs["owner"] != "team-pay" {
-		t.Errorf("answers = %+v", a)
-	}
+	assert.Equal(t, "svc", a.Template, "answers")
+	assert.Equal(t, tpl.Digest, a.Digest, "answers")
+	assert.Equal(t, "team-pay", a.Inputs["owner"], "answers")
 }
 
 func TestRenderCondition(t *testing.T) {
 	tpl := mustLoad(t, testFS())
 	r, err := Render(tpl, map[string]any{"name": "billing", "owner": "x", "with_docker": false}, nil)
 	require.NoError(t, err)
-	if _, ok := files(r)["Dockerfile"]; ok {
-		t.Errorf("Dockerfile should be skipped when with_docker=false")
-	}
+	assert.NotContains(t, keys(files(r)), "Dockerfile", "Dockerfile should be skipped when with_docker=false")
 }
 
 func TestRenderDeterministic(t *testing.T) {
@@ -108,13 +105,10 @@ func TestRenderDeterministic(t *testing.T) {
 	in := map[string]any{"name": "billing", "owner": "x"}
 	a, _ := Render(tpl, in, nil)
 	b, _ := Render(tpl, in, nil)
-	if len(a.Files) != len(b.Files) {
-		t.Fatal("file count differs")
-	}
+	require.Len(t, b.Files, len(a.Files), "file count differs")
 	for i := range a.Files {
-		if a.Files[i].Path != b.Files[i].Path || !bytes.Equal(a.Files[i].Content, b.Files[i].Content) {
-			t.Fatalf("render not deterministic at %s", a.Files[i].Path)
-		}
+		require.Equal(t, a.Files[i].Path, b.Files[i].Path, "render not deterministic at %s", a.Files[i].Path)
+		require.Equal(t, a.Files[i].Content, b.Files[i].Content, "render not deterministic at %s", a.Files[i].Path)
 	}
 }
 
@@ -124,20 +118,11 @@ func TestResolveInputsReportsAllProblems(t *testing.T) {
 		"name": "Bad Name", "port": 1.5, "tier": "9", "nope": 1,
 	})
 	var ie *InputError
-	if !errors.As(err, &ie) {
-		t.Fatalf("want InputError, got %v", err)
-	}
+	require.ErrorAs(t, err, &ie)
 	want := []string{"name:", "nope: unknown", "owner: required", "port:", "tier:"}
 	for _, w := range want {
-		found := false
-		for _, p := range ie.Problems {
-			if strings.HasPrefix(p, w) {
-				found = true
-			}
-		}
-		if !found {
-			t.Errorf("missing problem %q in %v", w, ie.Problems)
-		}
+		found := slices.ContainsFunc(ie.Problems, func(p string) bool { return strings.HasPrefix(p, w) })
+		assert.True(t, found, "missing problem %q in %v", w, ie.Problems)
 	}
 }
 
@@ -147,9 +132,8 @@ func TestCoercion(t *testing.T) {
 		"name": "ok-name", "owner": "o", "port": float64(9000), "with_docker": "false",
 	})
 	require.NoError(t, err)
-	if got["port"] != 9000 || got["with_docker"] != false {
-		t.Errorf("coercion failed: %v", got)
-	}
+	assert.Equal(t, 9000, got["port"], "coercion failed")
+	assert.Equal(t, false, got["with_docker"], "coercion failed")
 }
 
 // Int inputs are bounded, so a template looping over one can't be made to
@@ -157,27 +141,24 @@ func TestCoercion(t *testing.T) {
 func TestIntInputBounds(t *testing.T) {
 	m := mustLoad(t, testFS()).Manifest
 	for _, ok := range []any{1_000_000, -1_000_000, float64(1_000_000), "999999"} {
-		if _, err := m.ResolveInputs(map[string]any{"name": "ok", "owner": "o", "port": ok}); err != nil {
-			t.Errorf("%v: %v", ok, err)
-		}
+		_, err := m.ResolveInputs(map[string]any{"name": "ok", "owner": "o", "port": ok})
+		require.NoError(t, err, "%v", ok)
 	}
 	for _, bad := range []any{1_000_001, int64(-1_000_001), float64(35184372088832), float64(1e300), "9223372036854775807", "99999999999999999999"} {
 		// An integer out of range is told the range, however it was spelled.
-		if _, err := m.ResolveInputs(map[string]any{"name": "ok", "owner": "o", "port": bad}); err == nil || !strings.Contains(err.Error(), "from -1000000 to 1000000") {
-			t.Errorf("%v: %v", bad, err)
-		}
+		_, err := m.ResolveInputs(map[string]any{"name": "ok", "owner": "o", "port": bad})
+		require.ErrorContains(t, err, "from -1000000 to 1000000", "%v", bad)
 	}
-	if _, err := m.ResolveInputs(map[string]any{"name": "ok", "owner": "o", "port": 1.5}); err == nil {
-		t.Error("1.5 accepted")
-	}
+	_, err := m.ResolveInputs(map[string]any{"name": "ok", "owner": "o", "port": 1.5})
+	require.Error(t, err, "1.5 accepted")
 	// The value is echoed in the error only in part.
 	for _, long := range []string{strings.Repeat("9", 1<<20), strings.Repeat("x", 1<<20)} {
 		_, err := m.ResolveInputs(map[string]any{"name": "ok", "owner": "o", "port": long})
-		switch {
-		case err == nil:
-			t.Errorf("a 1 MiB string %.8q... accepted", long)
-		case len(err.Error()) > 512 || !strings.Contains(err.Error(), strconv.Quote(long[:maxEcho])+"..."):
-			t.Errorf("a 1 MiB string: %d bytes of error, want its first %d and a mark", len(err.Error()), maxEcho)
+		require.Error(t, err, "a 1 MiB string %.8q... accepted", long)
+		// Checked only once the message is short, so a failure doesn't
+		// print the whole value.
+		if assert.LessOrEqual(t, len(err.Error()), 512, "a 1 MiB string: bytes of error") {
+			assert.Contains(t, err.Error(), strconv.Quote(long[:maxEcho])+"...", "a 1 MiB string: want its first %d and a mark", maxEcho)
 		}
 	}
 }
@@ -188,43 +169,35 @@ func TestRenderOutputBounded(t *testing.T) {
 	fsys["files/a.txt.tmpl"] = &fstest.MapFile{Data: []byte(`{{ range until 40 }}{{ repeat 1048576 "a" }}{{ end }}`)}
 	fsys["files/b.txt.tmpl"] = &fstest.MapFile{Data: []byte(`{{ range until 40 }}{{ repeat 1048576 "b" }}{{ end }}`)}
 	_, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, Funcs())
-	if !errors.Is(err, errRenderTooLarge) {
-		t.Errorf("80 MiB across two files: %v", err)
-	}
+	require.ErrorIs(t, err, errRenderTooLarge, "80 MiB across two files")
 	delete(fsys, "files/b.txt.tmpl")
-	if _, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, Funcs()); err != nil {
-		t.Errorf("40 MiB: %v", err)
-	}
+	_, err = Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, Funcs())
+	require.NoError(t, err, "40 MiB")
 	// Files copied as they are count too.
 	fsys["files/big.bin"] = &fstest.MapFile{Data: make([]byte, 30<<20)}
-	if _, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, Funcs()); !errors.Is(err, errRenderTooLarge) {
-		t.Errorf("40 MiB rendered and 30 MiB copied: %v", err)
-	}
+	_, err = Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, Funcs())
+	require.ErrorIs(t, err, errRenderTooLarge, "40 MiB rendered and 30 MiB copied")
 	// A file whose path renders empty is not written, so it doesn't count.
 	delete(fsys, "files/big.bin")
 	fsys[`files/{{ if false }}big.bin{{ end }}`] = &fstest.MapFile{Data: make([]byte, 30<<20)}
-	if _, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, Funcs()); err != nil {
-		t.Errorf("40 MiB rendered and 30 MiB skipped: %v", err)
-	}
+	_, err = Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, Funcs())
+	require.NoError(t, err, "40 MiB rendered and 30 MiB skipped")
 	fsys[`files/{{ if false }}big.txt{{ end }}.tmpl`] = &fstest.MapFile{Data: []byte(`{{ range until 30 }}{{ repeat 1048576 "c" }}{{ end }}`)}
-	if _, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, Funcs()); err != nil {
-		t.Errorf("40 MiB rendered and a 30 MiB template skipped: %v", err)
-	}
+	_, err = Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, Funcs())
+	assert.NoError(t, err, "40 MiB rendered and a 30 MiB template skipped")
 }
 
 func TestPathEscapeRejected(t *testing.T) {
 	fsys := testFS()
 	fsys["files/{{ .name }}.tmpl"] = &fstest.MapFile{Data: []byte("x")}
 	tpl := mustLoad(t, fsys)
-	if _, err := Render(tpl, map[string]any{"name": "ok", "owner": "o"}, nil); err != nil {
-		t.Fatalf("plain templated path should work: %v", err)
-	}
+	_, err := Render(tpl, map[string]any{"name": "ok", "owner": "o"}, nil)
+	require.NoError(t, err, "plain templated path should work")
 	fsys["files/escape.tmpl"] = &fstest.MapFile{Data: []byte("x")}
 	fsys["files/{{ \"..\" }}/evil"] = &fstest.MapFile{Data: []byte("x")}
 	tpl = mustLoad(t, fsys)
-	if _, err := Render(tpl, map[string]any{"name": "ok", "owner": "o"}, nil); err == nil {
-		t.Fatal("expected error for a path escaping the project")
-	}
+	_, err = Render(tpl, map[string]any{"name": "ok", "owner": "o"}, nil)
+	require.Error(t, err, "expected error for a path escaping the project")
 }
 
 func TestDigestChangesWithContent(t *testing.T) {
@@ -232,9 +205,7 @@ func TestDigestChangesWithContent(t *testing.T) {
 	fsys := testFS()
 	fsys["files/README.md.tmpl"] = &fstest.MapFile{Data: []byte("changed")}
 	b := mustLoad(t, fsys)
-	if a.Digest == b.Digest {
-		t.Fatal("digest should change when content changes")
-	}
+	require.NotEqual(t, a.Digest, b.Digest, "digest should change when content changes")
 }
 
 func TestManifestValidation(t *testing.T) {
@@ -249,9 +220,8 @@ func TestManifestValidation(t *testing.T) {
 		"bad default":           `{"name":"x","version":"1","repo":{"name":"x"},"inputs":[{"name":"a","type":"bool","default":"maybe"}]}`,
 	}
 	for name, m := range cases {
-		if _, err := ParseManifest([]byte(m)); err == nil {
-			t.Errorf("%s: expected error", name)
-		}
+		_, err := ParseManifest([]byte(m))
+		assert.Error(t, err, name)
 	}
 }
 
@@ -274,8 +244,11 @@ func TestOptionalEnum(t *testing.T) {
 		{map[string]any{"tier": "gold"}, false},
 		{map[string]any{"tier": "bronze"}, true},
 	} {
-		if _, err := m.ResolveInputs(tc.given); (err != nil) != tc.wantErr {
-			t.Errorf("%v: err = %v, wantErr %v", tc.given, err, tc.wantErr)
+		_, err := m.ResolveInputs(tc.given)
+		if tc.wantErr {
+			assert.Error(t, err, "%v", tc.given)
+		} else {
+			assert.NoError(t, err, "%v", tc.given)
 		}
 	}
 }
@@ -283,9 +256,8 @@ func TestOptionalEnum(t *testing.T) {
 func TestSymlinkRejected(t *testing.T) {
 	fsys := testFS()
 	fsys["files/link"] = &fstest.MapFile{Data: []byte("../../secret"), Mode: fs.ModeSymlink}
-	if _, err := Load(fsys); err == nil || !strings.Contains(err.Error(), "symlink") {
-		t.Errorf("want symlink error, got %v", err)
-	}
+	_, err := Load(fsys)
+	assert.ErrorContains(t, err, "symlink")
 }
 
 func TestDirSourceMultipleVersions(t *testing.T) {
@@ -308,16 +280,16 @@ func TestDirSourceMultipleVersions(t *testing.T) {
 		{"svc@4.0.0", ""},
 		{"nope", ""},
 	} {
-		tpl, err := src.Get(t.Context(), tc.ref)
-		if tc.wantVersion == "" {
-			if !errors.Is(err, ErrTemplateNotFound) {
-				t.Errorf("%s: want not found, got %v", tc.ref, err)
+		t.Run(tc.ref, func(t *testing.T) {
+			tpl, err := src.Get(t.Context(), tc.ref)
+			if tc.wantVersion == "" {
+				require.ErrorIs(t, err, ErrTemplateNotFound)
+				return
 			}
-			continue
-		}
-		if err != nil || tpl.Manifest.Version != tc.wantVersion {
-			t.Errorf("%s: want %s, got %v %v", tc.ref, tc.wantVersion, tpl, err)
-		}
+			if assert.NoError(t, err) {
+				assert.Equal(t, tc.wantVersion, tpl.Manifest.Version)
+			}
+		})
 	}
 }
 
@@ -345,22 +317,21 @@ func TestDirSourceGetByDigest(t *testing.T) {
 		{"svc@" + other.Digest, ""}, // a digest only matches under its own name
 		{"svc@" + strings.TrimPrefix(old.Digest, "sha256:"), ""},
 	} {
-		tpl, err := src.Get(ctx, tc.ref)
-		if tc.wantVersion == "" {
-			if !errors.Is(err, ErrTemplateNotFound) {
-				t.Errorf("%s: want not found, got %v %v", tc.ref, tpl, err)
+		t.Run(tc.ref, func(t *testing.T) {
+			tpl, err := src.Get(ctx, tc.ref)
+			if tc.wantVersion == "" {
+				require.ErrorIs(t, err, ErrTemplateNotFound, "%s: got %v", tc.ref, tpl)
+				return
 			}
-			continue
-		}
-		if err != nil || tpl.Manifest.Version != tc.wantVersion || tpl.Digest != old.Digest {
-			t.Errorf("%s: want %s, got %v %v", tc.ref, tc.wantVersion, tpl, err)
-		}
+			if assert.NoError(t, err) {
+				assert.Equal(t, tc.wantVersion, tpl.Manifest.Version)
+				assert.Equal(t, old.Digest, tpl.Digest)
+			}
+		})
 	}
 	// A digest miss lists each build's digest, not just its version.
 	_, err = src.Get(ctx, "svc@sha256:"+strings.Repeat("1", 64))
-	if err == nil || !strings.Contains(err.Error(), "svc@1.0.0 ("+old.Digest+")") {
-		t.Errorf("digest miss should list digests, got %v", err)
-	}
+	assert.ErrorContains(t, err, "svc@1.0.0 ("+old.Digest+")", "digest miss should list digests")
 }
 
 func TestDirSourceReportsLoadErrors(t *testing.T) {
@@ -372,19 +343,19 @@ func TestDirSourceReportsLoadErrors(t *testing.T) {
 	}
 	src := DirSource{Root: root}
 	all, err := src.List(t.Context())
-	if err != nil || len(all) != 1 {
-		t.Fatalf("List: %d templates, %v", len(all), err)
-	}
+	require.NoError(t, err, "List")
+	require.Len(t, all, 1, "List")
 	for _, tc := range []struct {
 		ref, want string
 	}{
 		{"bad", "must be semver"},
 		{"good@9.9.9", "available: good@1.0.0"},
 	} {
-		_, err := src.Get(t.Context(), tc.ref)
-		if !errors.Is(err, ErrTemplateNotFound) || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%s: want not found mentioning %q, got %v", tc.ref, tc.want, err)
-		}
+		t.Run(tc.ref, func(t *testing.T) {
+			_, err := src.Get(t.Context(), tc.ref)
+			require.ErrorIs(t, err, ErrTemplateNotFound)
+			assert.ErrorContains(t, err, tc.want)
+		})
 	}
 }
 
@@ -404,12 +375,7 @@ func TestStringInputLimits(t *testing.T) {
 		{"a\x00b", `control character '\x00'`},
 	} {
 		_, err := Render(tpl, map[string]any{"name": "ok", "owner": tc.owner}, nil)
-		switch {
-		case tc.wantErr == "" && err != nil:
-			t.Errorf("%q: unexpected error %v", tc.owner, err)
-		case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
-			t.Errorf("%q: error %v, want %q", tc.owner, err, tc.wantErr)
-		}
+		assertErr(t, err, tc.wantErr, "%q", tc.owner)
 	}
 }
 
@@ -422,9 +388,8 @@ func TestGitPathRejected(t *testing.T) {
 	} {
 		fsys := testFS()
 		fsys[p] = &fstest.MapFile{Data: []byte("x")}
-		if _, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, nil); err == nil || !strings.Contains(err.Error(), "inside .git") {
-			t.Errorf("%s: want .git error, got %v", p, err)
-		}
+		_, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, nil)
+		require.ErrorContains(t, err, "inside .git", p)
 	}
 	fsys := testFS()
 	fsys["files/.gitignore"] = &fstest.MapFile{Data: []byte("x")} // a prefix match is fine
@@ -433,9 +398,8 @@ func TestGitPathRejected(t *testing.T) {
 	fsys["files/git/x"] = &fstest.MapFile{Data: []byte("x")}
 	fsys["files/git~2/x"] = &fstest.MapFile{Data: []byte("x")}
 	fsys["files/.gitx:y/x"] = &fstest.MapFile{Data: []byte("x")}
-	if _, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, nil); err != nil {
-		t.Errorf(".gitignore: %v", err)
-	}
+	_, err := Render(mustLoad(t, fsys), map[string]any{"name": "ok", "owner": "o"}, nil)
+	assert.NoError(t, err, ".gitignore")
 }
 
 // writeTemplate writes a minimal valid template into dir.
@@ -460,14 +424,14 @@ func TestDirSourceRejectsSymlinks(t *testing.T) {
 		{"leak.txt", filepath.Join(outside, "secret")},
 		{"dir", outside},
 	} {
-		root := t.TempDir()
-		dir := filepath.Join(root, "svc")
-		writeTemplate(t, dir, "# x\n")
-		require.NoError(t, os.Symlink(tc.link, filepath.Join(dir, FilesDir, tc.name)))
-		_, err := DirSource{Root: root}.Get(t.Context(), "svc")
-		if err == nil || !strings.Contains(err.Error(), "symlinks are not allowed") {
-			t.Errorf("%s: want symlink error, got %v", tc.name, err)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "svc")
+			writeTemplate(t, dir, "# x\n")
+			require.NoError(t, os.Symlink(tc.link, filepath.Join(dir, FilesDir, tc.name)))
+			_, err := DirSource{Root: root}.Get(t.Context(), "svc")
+			assert.ErrorContains(t, err, "symlinks are not allowed")
+		})
 	}
 }
 
@@ -483,8 +447,8 @@ func TestDirSourceSnapshot(t *testing.T) {
 	r, err := Render(tpl, nil, nil)
 	require.NoError(t, err)
 	for _, f := range r.Files {
-		if f.Path == "README.md" && string(f.Content) != "original\n" {
-			t.Errorf("rendered %q from disk, want the loaded snapshot", f.Content)
+		if f.Path == "README.md" {
+			assert.Equal(t, "original\n", string(f.Content), "rendered from disk, want the loaded snapshot")
 		}
 	}
 }
@@ -515,9 +479,7 @@ conditions:
 		b, _ := json.Marshal(m)
 		got = append(got, string(b))
 	}
-	if got[0] != got[1] {
-		t.Errorf("YAML and JSON parse differently:\n%s\n%s", got[0], got[1])
-	}
+	assert.Equal(t, got[1], got[0], "YAML and JSON parse differently")
 }
 
 func TestParseManifestErrors(t *testing.T) {
@@ -528,9 +490,8 @@ func TestParseManifestErrors(t *testing.T) {
 		{"name: x\nversion: 1.0.0\nname: y\nrepo: {name: x}\n", `mapping key "name" already defined at line 1`},
 		{"name: x\nversion: 1.0.0\nrepo:\n  name: [x\n", "line 3"},
 	} {
-		if _, err := ParseManifest([]byte(tc.src)); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%q: error %v, want %q", tc.src, err, tc.want)
-		}
+		_, err := ParseManifest([]byte(tc.src))
+		assert.ErrorContains(t, err, tc.want, "%q", tc.src)
 	}
 }
 
@@ -550,9 +511,7 @@ func TestManifestFileNames(t *testing.T) {
 			fsys[f] = &fstest.MapFile{Data: []byte(m)}
 		}
 		_, err := Load(fsys)
-		if (tc.wantErr == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
-			t.Errorf("%v: error %v, want %q", tc.files, err, tc.wantErr)
-		}
+		assertErr(t, err, tc.wantErr, "%v", tc.files)
 	}
 }
 
@@ -585,9 +544,7 @@ func TestCheck(t *testing.T) {
 				return
 			}
 			for _, w := range tc.want {
-				if err == nil || !strings.Contains(err.Error(), w) {
-					t.Errorf("error %v, want it to contain %q", err, w)
-				}
+				assert.ErrorContains(t, err, w)
 			}
 		})
 	}
@@ -624,9 +581,7 @@ repo: {name: "{{ .name }}"}
 			for p, c := range tc.files {
 				fsys[p] = &fstest.MapFile{Data: []byte(c)}
 			}
-			if err := Check(mustLoad(t, fsys), nil); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("error %v, want %q", err, tc.want)
-			}
+			assert.ErrorContains(t, Check(mustLoad(t, fsys), nil), tc.want)
 		})
 	}
 }
@@ -637,9 +592,8 @@ func TestRenderRejectsInvalidRepoName(t *testing.T) {
 			ManifestFile: {Data: []byte("name: svc\nversion: 1.0.0\ninputs: [{name: repo_name}]\nrepo: {name: \"{{ .repo_name }}\"}\n")},
 			"files/a":    {Data: []byte("x")},
 		}
-		if _, err := Render(mustLoad(t, fsys), map[string]any{"repo_name": name}, nil); err == nil || !strings.Contains(err.Error(), "not a valid repository name") {
-			t.Errorf("%q: error %v", name, err)
-		}
+		_, err := Render(mustLoad(t, fsys), map[string]any{"repo_name": name}, nil)
+		assert.ErrorContains(t, err, "not a valid repository name", "%q", name)
 	}
 }
 
@@ -650,10 +604,11 @@ func TestExamples(t *testing.T) {
 		{`{name: tier, enum: ["1", "2"], example: "3"}`, `example "3" is not one of 1, 2`},
 		{`{name: slug, pattern: "^[a-z]+$", example: Nope}`, `example "Nope" does not match`},
 	} {
-		src := "name: x\nversion: 1.0.0\nrepo: {name: x}\ninputs:\n  - " + tc.input + "\n"
-		if _, err := ParseManifest([]byte(src)); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%s: error %v, want %q", tc.input, err, tc.want)
-		}
+		t.Run(tc.input, func(t *testing.T) {
+			src := "name: x\nversion: 1.0.0\nrepo: {name: x}\ninputs:\n  - " + tc.input + "\n"
+			_, err := ParseManifest([]byte(src))
+			require.ErrorContains(t, err, tc.want)
+		})
 	}
 
 	// Check needs a default or example for required inputs, uses the
@@ -673,12 +628,7 @@ func TestExamples(t *testing.T) {
 			fsys[p] = &fstest.MapFile{Data: []byte(c)}
 		}
 		err := Check(mustLoad(t, fsys), sprig.HermeticTxtFuncMap())
-		if tc.want == "" && err != nil {
-			t.Errorf("%v: unexpected error %v", tc.files, err)
-		}
-		if tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
-			t.Errorf("%v: error %v, want %q", tc.files, err, tc.want)
-		}
+		assertErr(t, err, tc.want, "%v", tc.files)
 	}
 }
 
@@ -726,11 +676,10 @@ func TestCheckSamplesAreRealInputs(t *testing.T) {
 				fsys[p] = &fstest.MapFile{Data: []byte(c)}
 			}
 			err := Check(mustLoad(t, fsys), sprig.HermeticTxtFuncMap())
-			if tc.want == "" && err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
-				t.Fatalf("error %v, want %q", err, tc.want)
+			if tc.want == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.want)
 			}
 		})
 	}
@@ -739,15 +688,10 @@ func TestCheckSamplesAreRealInputs(t *testing.T) {
 func TestFeanorYmlIsReported(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "feanor.yml"), []byte("name: x\n"), 0o644))
-	if !HasManifest(dir) {
-		t.Error("a directory with feanor.yml should be treated as a (broken) template")
-	}
-	if _, err := LoadDir(dir); err == nil || !strings.Contains(err.Error(), "name it feanor.yaml") {
-		t.Errorf("error %v", err)
-	}
-	if HasManifest(filepath.Join(dir, "feanor.yml")) {
-		t.Error("a file is not a template directory")
-	}
+	assert.True(t, HasManifest(dir), "a directory with feanor.yml should be treated as a (broken) template")
+	_, err := LoadDir(dir)
+	require.ErrorContains(t, err, "name it feanor.yaml")
+	assert.False(t, HasManifest(filepath.Join(dir, "feanor.yml")), "a file is not a template directory")
 }
 
 func TestParseManifestFormats(t *testing.T) {
@@ -768,9 +712,7 @@ func TestParseManifestFormats(t *testing.T) {
 		{"wrong shape for the whole manifest", "- a\n- b\n", "the manifest: want templates.Manifest, got array"},
 	} {
 		_, err := ParseManifest([]byte(tc.src))
-		if (tc.wantErr == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
-			t.Errorf("%s: error %v, want %q", tc.name, err, tc.wantErr)
-		}
+		assertErr(t, err, tc.wantErr, tc.name)
 	}
 }
 
@@ -780,9 +722,8 @@ func TestStrayFeanorYmlBesideFeanorJSON(t *testing.T) {
 		"feanor.yml":       {Data: []byte("unrelated: true\n")},
 		"files/a":          {Data: []byte("x")},
 	}
-	if _, err := Load(fsys); err != nil {
-		t.Errorf("feanor.json template with a stray feanor.yml: %v", err)
-	}
+	_, err := Load(fsys)
+	assert.NoError(t, err, "feanor.json template with a stray feanor.yml")
 }
 
 // A template whose path renders empty is skipped by the render, so Check
@@ -793,13 +734,9 @@ func TestCheckSkipsTemplateWithEmptyPath(t *testing.T) {
 		"files/a":    {Data: []byte("x")},
 		"files/{{ if .db }}db.yaml{{ end }}.tmpl": {Data: []byte("{{ .db.host }}")},
 	}
-	if err := Check(mustLoad(t, fsys), nil); err != nil {
-		t.Errorf("skipped template executed: %v", err)
-	}
+	require.NoError(t, Check(mustLoad(t, fsys), nil), "skipped template executed")
 	fsys["files/{{ if .db }}db.yaml{{ end }}.tmpl"] = &fstest.MapFile{Data: []byte("{{ if .db }}")}
-	if err := Check(mustLoad(t, fsys), nil); err == nil || !strings.Contains(err.Error(), "unexpected EOF") {
-		t.Errorf("skipped template not parsed: %v", err)
-	}
+	assert.ErrorContains(t, Check(mustLoad(t, fsys), nil), "unexpected EOF", "skipped template not parsed")
 }
 
 func TestCheckWithoutSamples(t *testing.T) {
@@ -810,9 +747,7 @@ func TestCheckWithoutSamples(t *testing.T) {
 	}
 	err := Check(mustLoad(t, fsys), nil)
 	for _, want := range []string{"add an example", "unexpected EOF"} {
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("error %v, want it to contain %q", err, want)
-		}
+		assert.ErrorContains(t, err, want)
 	}
 }
 
@@ -822,28 +757,22 @@ func TestCheckLeavesOptionalInputsOut(t *testing.T) {
 		ManifestFile:   {Data: []byte("name: svc\nversion: 1.0.0\nrepo: {name: svc}\ninputs: [{name: db, example: pg/main}]\n")},
 		"files/a.tmpl": {Data: []byte(`{{ index (splitList "/" .db) 1 }}`)},
 	}
-	if err := Check(mustLoad(t, fsys), sprig.HermeticTxtFuncMap()); err == nil || !strings.Contains(err.Error(), "index out of range") {
-		t.Errorf("error %v, want the failure a preview without db would hit", err)
-	}
+	assert.ErrorContains(t, Check(mustLoad(t, fsys), sprig.HermeticTxtFuncMap()), "index out of range", "want the failure a preview without db would hit")
 }
 
 func TestQuoteHintOnlyForText(t *testing.T) {
 	_, err := ParseManifest([]byte("name: x\nversion: 1.0.0\nrepo: {name: x, private: \"yes\"}\n"))
-	if err == nil || strings.Contains(err.Error(), "quote") {
-		t.Errorf("error %v: a bool field must not get the quoting hint", err)
-	}
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "quote", "a bool field must not get the quoting hint")
 }
 
 func TestPreRenameManifestsAreReported(t *testing.T) {
 	for _, name := range []string{"forge.yaml", "forge.json", "forge.yml"} {
 		dir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("name: x\n"), 0o644))
-		if !HasManifest(dir) {
-			t.Errorf("%s: should be treated as a (broken) template, so its error is shown", name)
-		}
-		if _, err := LoadDir(dir); err == nil || !strings.Contains(err.Error(), "found "+name+": Forge is now called Feanor; rename it feanor.yaml") {
-			t.Errorf("%s: want a rename error, got %v", name, err)
-		}
+		assert.True(t, HasManifest(dir), "%s: should be treated as a (broken) template, so its error is shown", name)
+		_, err := LoadDir(dir)
+		require.ErrorContains(t, err, "found "+name+": Forge is now called Feanor; rename it feanor.yaml", name)
 	}
 	// A current manifest wins over a stray old one.
 	dir := t.TempDir()
@@ -851,9 +780,8 @@ func TestPreRenameManifestsAreReported(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644))
 	}
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, FilesDir), 0o755))
-	if _, err := LoadDir(dir); err != nil {
-		t.Errorf("feanor.json beside a stray forge.yaml: %v", err)
-	}
+	_, err := LoadDir(dir)
+	assert.NoError(t, err, "feanor.json beside a stray forge.yaml")
 }
 
 func TestRepoTeams(t *testing.T) {
@@ -892,34 +820,29 @@ func TestRepoTeams(t *testing.T) {
 			nil, "listed twice",
 		},
 	} {
-		tpl, err := Load(manifest(tc.teams))
-		if err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
-		r, err := Render(tpl, tc.inputs, nil)
-		if tc.wantErr != "" {
-			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-				t.Errorf("%s: want error %q, got %v", tc.name, tc.wantErr, err)
+		t.Run(tc.name, func(t *testing.T) {
+			tpl, err := Load(manifest(tc.teams))
+			require.NoError(t, err)
+			r, err := Render(tpl, tc.inputs, nil)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
 			}
-			continue
-		}
-		if err != nil || !slices.Equal(r.Repo.Teams, tc.want) {
-			t.Errorf("%s: teams = %v, %v; want %v", tc.name, r.Repo.Teams, err, tc.want)
-		}
+			if assert.NoError(t, err) {
+				assert.Equal(t, tc.want, r.Repo.Teams, "teams")
+			}
+		})
 	}
 	// A bad permission fails at load, naming the allowed roles.
-	if _, err := Load(manifest(`[{name: sre, permission: write}]`)); err == nil || !strings.Contains(err.Error(), "pull, triage, push, maintain, admin") {
-		t.Errorf("bad permission: %v", err)
-	}
+	_, err := Load(manifest(`[{name: sre, permission: write}]`))
+	require.ErrorContains(t, err, "pull, triage, push, maintain, admin", "bad permission")
 	// templates validate (Check) catches a team that renders to a bad slug.
 	tpl, err := Load(fstest.MapFS{
 		"feanor.yaml": {Data: []byte("name: svc\nversion: 1.0.0\ninputs:\n  - {name: owner, required: true, example: payments}\nrepo:\n  name: x\n  teams: [{name: \"{{ .owner }} team\", permission: push}]\n")},
 		"files/a.txt": {Data: []byte("a")},
 	})
 	require.NoError(t, err)
-	if err := Check(tpl, nil); err == nil || !strings.Contains(err.Error(), "not a GitHub team slug") {
-		t.Errorf("Check: %v", err)
-	}
+	assert.ErrorContains(t, Check(tpl, nil), "not a GitHub team slug", "Check")
 }
 
 func TestTeamList(t *testing.T) {
@@ -934,9 +857,7 @@ func TestTeamList(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := TeamList(tt.teams); got != tt.want {
-				t.Errorf("TeamList = %q, want %q", got, tt.want)
-			}
+			assert.Equal(t, tt.want, TeamList(tt.teams))
 		})
 	}
 }
@@ -946,9 +867,7 @@ func TestIsTeamSlug(t *testing.T) {
 		"payments": true, "sre-oncall": true, "team_2": true, "0ps": true, strings.Repeat("a", 100): true,
 		"": false, "Payments": false, "-sre": false, "_sre": false, "pay ments": false, "acme/payments": false, strings.Repeat("a", 101): false,
 	} {
-		if got := IsTeamSlug(s); got != want {
-			t.Errorf("IsTeamSlug(%q) = %v, want %v", s, got, want)
-		}
+		assert.Equal(t, want, IsTeamSlug(s), "IsTeamSlug(%q)", s)
 	}
 }
 
@@ -957,9 +876,7 @@ func TestGoInitialisms(t *testing.T) {
 		"billing-api": "BillingAPI", "user_id": "UserID", "http-server": "HTTPServer", "payments": "Payments",
 		"json api v2": "JSONAPIV2", "Billing-Api": "BillingAPI", "": "", "a": "A", "utf8-reader": "UTF8Reader",
 	} {
-		if got := GoInitialisms(in); got != want {
-			t.Errorf("GoInitialisms(%q) = %q, want %q", in, got, want)
-		}
+		assert.Equal(t, want, GoInitialisms(in), "GoInitialisms(%q)", in)
 	}
 }
 
@@ -969,19 +886,13 @@ func TestGoInitialisms(t *testing.T) {
 func TestFuncs(t *testing.T) {
 	fm := Funcs()
 	for _, name := range []string{"snakecase", "camelcase", "goinitialisms"} {
-		if fm[name] == nil {
-			t.Errorf("%s missing", name)
-		}
+		assert.NotNil(t, fm[name], "%s missing", name)
 	}
 	for _, name := range []string{"now", "date", "randAlpha", "env", "expandenv", "uuidv4"} {
-		if fm[name] != nil {
-			t.Errorf("%s is not hermetic", name)
-		}
+		assert.Nil(t, fm[name], "%s is not hermetic", name)
 	}
 	fm["goinitialisms"] = nil
-	if Funcs()["goinitialisms"] == nil {
-		t.Error("Funcs shares its map between calls")
-	}
+	assert.NotNil(t, Funcs()["goinitialisms"], "Funcs shares its map between calls")
 }
 
 // go-service writes module_prefix into CODEOWNERS, so its pattern keeps out
@@ -993,14 +904,12 @@ func TestGoServiceModulePrefix(t *testing.T) {
 		return map[string]any{"name": "billing-api", "owner": "payments", "module_prefix": prefix}
 	}
 	for _, ok := range []string{"github.com/acme", "github.com/acme/", "gitlab.example.com/group/sub", "example.com"} {
-		if _, err := tpl.Manifest.ResolveInputs(in(ok)); err != nil {
-			t.Errorf("%q: %v", ok, err)
-		}
+		_, err := tpl.Manifest.ResolveInputs(in(ok))
+		require.NoError(t, err, "%q", ok)
 	}
 	for _, bad := range []string{"mallory @acme", "github.com/acme @mallory", "@acme", "github.com/../x y", "github.com/acme\n* @evil", "github.com/acme/..", "github.com/./x"} {
-		if _, err := tpl.Manifest.ResolveInputs(in(bad)); err == nil {
-			t.Errorf("%q accepted", bad)
-		}
+		_, err := tpl.Manifest.ResolveInputs(in(bad))
+		assert.Error(t, err, "%q accepted", bad)
 	}
 }
 
@@ -1008,9 +917,7 @@ func TestGoServiceModulePrefix(t *testing.T) {
 // first path, however it's read there; patterned, enum, int and bool inputs,
 // inputs used only in contents, and paths that don't parse give none.
 func TestWarnings(t *testing.T) {
-	if got := Warnings(mustLoad(t, testFS()), Funcs()); len(got) != 0 {
-		t.Errorf("without unpatterned path inputs: %q", got)
-	}
+	assert.Empty(t, Warnings(mustLoad(t, testFS()), Funcs()), "without unpatterned path inputs")
 	for _, c := range []struct {
 		paths []string
 		want  string // the warned path; empty for no warning
@@ -1039,11 +946,10 @@ func TestWarnings(t *testing.T) {
 			fsys[p] = &fstest.MapFile{Data: []byte("x")}
 		}
 		got := Warnings(mustLoad(t, fsys), Funcs())
-		switch {
-		case c.want == "" && len(got) != 0:
-			t.Errorf("%q: Warnings = %q, want none", c.paths, got)
-		case c.want != "" && (len(got) != 1 || !strings.Contains(got[0], `input "owner" is used in the path `+c.want+" but")):
-			t.Errorf("%q: Warnings = %q, want one for owner at %s", c.paths, got, c.want)
+		if c.want == "" {
+			assert.Empty(t, got, "%q: want no warnings", c.paths)
+		} else if assert.Len(t, got, 1, "%q: want one warning", c.paths) {
+			assert.Contains(t, got[0], `input "owner" is used in the path `+c.want+" but", "%q", c.paths)
 		}
 	}
 }
@@ -1060,8 +966,6 @@ func TestCanonicalVersion(t *testing.T) {
 		{"", ""},
 	}
 	for _, tt := range tests {
-		if got := CanonicalVersion(tt.in); got != tt.want {
-			t.Errorf("CanonicalVersion(%q) = %q; want %q", tt.in, got, tt.want)
-		}
+		assert.Equal(t, tt.want, CanonicalVersion(tt.in), "CanonicalVersion(%q)", tt.in)
 	}
 }

@@ -2,12 +2,11 @@ package catalog
 
 import (
 	"fmt"
-	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -117,35 +116,30 @@ func TestPlanObserve(t *testing.T) {
 			writes: "prj_new1=api[github.repo]", skipped: "API",
 		},
 	} {
-		claimsBefore := fmt.Sprint(tc.claims)
-		foundBefore := fmt.Sprint(tc.found)
-		plan, err := PlanObserve(tc.found, tc.claims, tc.page, t1, ids())
-		if err != nil {
-			t.Errorf("%s: %v", tc.name, err)
-			continue
-		}
-		var skipped, linked, confirm []string
-		for _, s := range plan.Result.Skipped {
-			skipped = append(skipped, s.Name)
-		}
-		for _, p := range plan.Result.Linked {
-			linked = append(linked, p.ID)
-		}
-		for _, c := range plan.Confirm {
-			confirm = append(confirm, c.ProjectID+"["+strings.Join(c.Sources, ",")+"]")
-		}
-		got := fmt.Sprintf("writes %q skipped %q linked %q confirm %q", written(plan), strings.Join(skipped, " "), strings.Join(linked, " "), strings.Join(confirm, " "))
-		want := fmt.Sprintf("writes %q skipped %q linked %q confirm %q", tc.writes, tc.skipped, tc.linked, tc.confirm)
-		if got != want {
-			t.Errorf("%s:\n got %s\nwant %s", tc.name, got, want)
-		}
-		if fmt.Sprint(tc.claims) != claimsBefore || fmt.Sprint(tc.found) != foundBefore {
-			t.Errorf("%s: PlanObserve modified its inputs", tc.name)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			claimsBefore := fmt.Sprint(tc.claims)
+			foundBefore := fmt.Sprint(tc.found)
+			plan, err := PlanObserve(tc.found, tc.claims, tc.page, t1, ids())
+			require.NoError(t, err)
+			var skipped, linked, confirm []string
+			for _, s := range plan.Result.Skipped {
+				skipped = append(skipped, s.Name)
+			}
+			for _, p := range plan.Result.Linked {
+				linked = append(linked, p.ID)
+			}
+			for _, c := range plan.Confirm {
+				confirm = append(confirm, c.ProjectID+"["+strings.Join(c.Sources, ",")+"]")
+			}
+			got := fmt.Sprintf("writes %q skipped %q linked %q confirm %q", written(plan), strings.Join(skipped, " "), strings.Join(linked, " "), strings.Join(confirm, " "))
+			want := fmt.Sprintf("writes %q skipped %q linked %q confirm %q", tc.writes, tc.skipped, tc.linked, tc.confirm)
+			assert.Equal(t, want, got)
+			assert.Equal(t, claimsBefore, fmt.Sprint(tc.claims), "PlanObserve modified its claims")
+			assert.Equal(t, foundBefore, fmt.Sprint(tc.found), "PlanObserve modified its projects")
+		})
 	}
-	if _, err := PlanObserve(nil, nil, []Observation{{}}, t1, ids()); err == nil {
-		t.Error("an observation without an external ID was planned")
-	}
+	_, err := PlanObserve(nil, nil, []Observation{{}}, t1, ids())
+	assert.Error(t, err, "an observation without an external ID was planned")
 }
 
 // A page that fails part way changes nothing in MemoryStore: the plan is
@@ -154,27 +148,23 @@ func TestMemoryStoreObserveIsAtomic(t *testing.T) {
 	s := NewMemoryStore()
 	s.Now = func() time.Time { return t0 }
 	expires := t0.Add(time.Hour)
-	if err := s.PutProject(t.Context(), Project{
+	require.NoError(t, s.PutProject(t.Context(), Project{
 		ID: "prj_draft", Name: "ledger", Source: SourceFeanor,
 		State: StateClient, DraftExpiresAt: &expires,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}))
 	before, err := s.Claims(t.Context(), "prj_draft")
-	if err != nil || len(before) == 0 {
-		t.Fatalf("draft claims = %+v, %v", before, err)
-	}
+	require.NoError(t, err)
+	require.NotEmpty(t, before, "draft claims")
 	// Past the draft's expiry, so a page that went through would delete it.
 	_, err = s.Observe(t.Context(), []Observation{repo(t, "R_1", "api", false), {}}, expires.Add(time.Minute))
-	if err == nil {
-		t.Fatal("a page with a broken observation was recorded")
+	require.Error(t, err, "a page with a broken observation was recorded")
+	all, _ := s.ListProjects(t.Context(), Filter{IncludeGone: true})
+	if assert.Len(t, all, 1, "a failed page changed the store") {
+		assert.Equal(t, "prj_draft", all[0].ID, "a failed page changed the store")
 	}
-	if all, _ := s.ListProjects(t.Context(), Filter{IncludeGone: true}); len(all) != 1 || all[0].ID != "prj_draft" {
-		t.Errorf("a failed page changed the store: %+v", all)
-	}
-	if after, err := s.Claims(t.Context(), "prj_draft"); err != nil || !reflect.DeepEqual(after, before) {
-		t.Errorf("a failed page changed the draft's claims: %+v, want %+v (%v)", after, before, err)
-	}
+	after, err := s.Claims(t.Context(), "prj_draft")
+	require.NoError(t, err)
+	assert.Equal(t, before, after, "a failed page changed the draft's claims")
 }
 
 // A draft expires by the page's time throughout Observe, as in the Postgres
@@ -185,20 +175,18 @@ func TestMemoryStoreObserveExpiresDraftsByPageTime(t *testing.T) {
 	s := NewMemoryStore()
 	s.Now = func() time.Time { return t0 }
 	expires := t0.Add(time.Hour)
-	if err := s.PutProject(ctx, Project{
+	require.NoError(t, s.PutProject(ctx, Project{
 		ID: "prj_draft", Name: "ledger", Owner: "payments", Source: SourceFeanor,
 		State: StateClient, DraftExpiresAt: &expires,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}))
 	res, err := s.Observe(ctx, []Observation{repo(t, "R_1", "ledger", false)}, expires.Add(time.Minute))
-	if err != nil || len(res.Skipped) != 0 {
-		t.Fatalf("observing past the draft's expiry: %+v, %v", res, err)
-	}
+	require.NoError(t, err, "observing past the draft's expiry")
+	require.Empty(t, res.Skipped, "observing past the draft's expiry")
 	ps, err := s.ListProjects(ctx, Filter{Name: "ledger"})
-	if err != nil || len(ps) != 1 || ps[0].ID == "prj_draft" || ps[0].ExternalID != "github.com:R_1" {
-		t.Errorf("projects = %+v, %v", ps, err)
-	}
+	require.NoError(t, err)
+	require.Len(t, ps, 1, "projects")
+	assert.NotEqual(t, "prj_draft", ps[0].ID, "the expired draft is still listed")
+	assert.Equal(t, "github.com:R_1", ps[0].ExternalID)
 }
 
 func TestPlanPut(t *testing.T) {
@@ -210,19 +198,18 @@ func TestPlanPut(t *testing.T) {
 	}}
 
 	plan, err := PlanPut(p, nil, nil, nil, t1)
-	if err != nil || plan.Absorbed != "" || !slices.Equal(plan.Sources, []string{FromFeanor}) || plan.Project.ID != "prj_1" {
-		t.Errorf("no holders: %+v, %v", plan, err)
-	}
+	require.NoError(t, err, "no holders")
+	assert.Empty(t, plan.Absorbed, "no holders")
+	assert.Equal(t, []string{FromFeanor}, plan.Sources, "no holders")
+	assert.Equal(t, "prj_1", plan.Project.ID, "no holders")
 
 	// Its own repository, discovered first: taken over, with its claims.
 	plan, err = PlanPut(p, nil, []Project{discovered}, theirs, t1)
-	if err != nil || plan.Absorbed != "prj_d" || plan.Project.ExternalID != "github.com:R_1" ||
-		!slices.Equal(plan.Sources, []string{FromFeanor, FromGitHubRepo, FromGitHubCodeowners}) {
-		t.Errorf("absorbing: %+v, %v", plan, err)
-	}
-	if plan.Project.Owner != "ledger-team" {
-		t.Errorf("the absorbed CODEOWNERS owner wasn't resolved: %q", plan.Project.Owner)
-	}
+	require.NoError(t, err, "absorbing")
+	assert.Equal(t, "prj_d", plan.Absorbed, "absorbing")
+	assert.Equal(t, "github.com:R_1", plan.Project.ExternalID, "absorbing")
+	assert.Equal(t, []string{FromFeanor, FromGitHubRepo, FromGitHubCodeowners}, plan.Sources, "absorbing")
+	assert.Equal(t, "ledger-team", plan.Project.Owner, "the absorbed CODEOWNERS owner wasn't resolved")
 
 	// Another repository of that name, or one Feanor made: not absorbed (the
 	// store refuses the name).
@@ -231,9 +218,9 @@ func TestPlanPut(t *testing.T) {
 	feanorMade := discovered
 	feanorMade.Source = SourceFeanor
 	for _, h := range []Project{elsewhere, feanorMade} {
-		if plan, err := PlanPut(p, nil, []Project{h}, theirs, t1); err != nil || plan.Absorbed != "" {
-			t.Errorf("%s at %s: %+v, %v", h.Source, h.RepoURL, plan, err)
-		}
+		plan, err := PlanPut(p, nil, []Project{h}, theirs, t1)
+		require.NoError(t, err, "%s at %s", h.Source, h.RepoURL)
+		assert.Empty(t, plan.Absorbed, "%s at %s", h.Source, h.RepoURL)
 	}
 }
 
@@ -259,8 +246,6 @@ func TestMissedScan(t *testing.T) {
 		{"already gone", with(func(q *Project) { q.State = StateGone }), stale, false},
 		{"a draft", with(func(q *Project) { q.State = StateClient }), stale, false},
 	} {
-		if got := MissedScan(tc.p, tc.claims, scan, cutoff); got != tc.want {
-			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
-		}
+		assert.Equal(t, tc.want, MissedScan(tc.p, tc.claims, scan, cutoff), "%s", tc.name)
 	}
 }

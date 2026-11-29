@@ -1,11 +1,11 @@
 package catalog
 
 import (
-	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -28,14 +28,17 @@ func TestObserveProject(t *testing.T) {
 
 	p, cs, err := ObserveProject(nil, nil, o, "prj_new", t0)
 	require.NoError(t, err)
-	if p.ID != "prj_new" || p.Name != "billing" || p.Namespace != "acme" || p.ExternalID != "github.com:R_1" ||
-		p.Source != SourceDiscovered || p.Description != "Payments API" || strings.Join(p.Topics, ",") != "go,payments" ||
-		p.RepoURL != "https://github.com/acme/billing" || p.State != "" || !p.CreatedAt.Equal(t0) {
-		t.Errorf("new project = %+v", p)
-	}
-	if len(cs) != 5 {
-		t.Errorf("claims = %s", attributes(cs))
-	}
+	assert.Equal(t, "prj_new", p.ID, "new project")
+	assert.Equal(t, "billing", p.Name, "new project")
+	assert.Equal(t, "acme", p.Namespace, "new project")
+	assert.Equal(t, "github.com:R_1", p.ExternalID, "new project")
+	assert.Equal(t, SourceDiscovered, p.Source, "new project")
+	assert.Equal(t, "Payments API", p.Description, "new project")
+	assert.Equal(t, "go,payments", strings.Join(p.Topics, ","), "new project")
+	assert.Equal(t, "https://github.com/acme/billing", p.RepoURL, "new project")
+	assert.Empty(t, p.State, "new project")
+	assert.WithinDuration(t, t0, p.CreatedAt, 0, "new project")
+	assert.Len(t, cs, 5, "claims = %s", attributes(cs))
 
 	// A project Feanor created, seen for the first time: its own claims and
 	// fields stay, the repository's are added, and a rename wins.
@@ -45,19 +48,19 @@ func TestObserveProject(t *testing.T) {
 	renamed := repo(t, "R_1", "billing-api", true)
 	p, cs, err = ObserveProject(&created, mine, renamed, "unused", t1)
 	require.NoError(t, err)
-	if p.ID != "prj_1" || p.Source != SourceFeanor || p.Owner != "payments" || p.Name != "billing-api" || p.State != StateArchived || p.Description != "" {
-		t.Errorf("matched project = %+v", p)
-	}
-	if got := attributes(cs); got != "archived(github.repo) name(github.repo) name owner repo_url(github.repo) repo_url" {
-		t.Errorf("claims = %s", got)
-	}
+	assert.Equal(t, "prj_1", p.ID, "matched project")
+	assert.Equal(t, SourceFeanor, p.Source, "matched project")
+	assert.Equal(t, "payments", p.Owner, "matched project")
+	assert.Equal(t, "billing-api", p.Name, "matched project")
+	assert.Equal(t, StateArchived, p.State, "matched project")
+	assert.Empty(t, p.Description, "matched project")
+	assert.Equal(t, "archived(github.repo) name(github.repo) name owner repo_url(github.repo) repo_url", attributes(cs), "claims")
 
 	// Seen again after being marked gone: back, and unarchived.
 	p.State = StateGone
 	p, _, err = ObserveProject(&p, cs, repo(t, "R_1", "billing-api", false), "unused", t2)
-	if err != nil || p.State != "" {
-		t.Errorf("gone project seen again: state %q, %v", p.State, err)
-	}
+	require.NoError(t, err, "gone project seen again")
+	assert.Empty(t, p.State, "gone project seen again")
 
 	// A row with no claims (written by a release before claims): its fields
 	// are Feanor's record, kept rather than cleared, and claimed from now on.
@@ -66,23 +69,19 @@ func TestObserveProject(t *testing.T) {
 		RepoURL: "https://github.com/acme/ledger", Source: SourceFeanor, CreatedAt: t0,
 	}
 	p, cs, err = ObserveProject(&legacy, nil, repo(t, "R_3", "ledger", false), "unused", t1)
-	if err != nil || p.Owner != "payments" || p.TemplateName != "go-service" || p.TemplateVersion != "1.0.0" {
-		t.Errorf("claimless row: %+v, %v", p, err)
-	}
-	if got := attributes(cs); got != "archived(github.repo) name(github.repo) name owner repo_url(github.repo) repo_url template" {
-		t.Errorf("claimless row's claims = %s", got)
-	}
+	require.NoError(t, err, "claimless row")
+	assert.Equal(t, "payments", p.Owner, "claimless row")
+	assert.Equal(t, "go-service", p.TemplateName, "claimless row")
+	assert.Equal(t, "1.0.0", p.TemplateVersion, "claimless row")
+	assert.Equal(t, "archived(github.repo) name(github.repo) name owner repo_url(github.repo) repo_url template", attributes(cs), "claimless row's claims")
 
-	if _, _, err := ObserveProject(nil, nil, Observation{Namespace: "acme", Sources: o.Sources, Claims: o.Claims}, "x", t0); err == nil {
-		t.Error("an observation without an external ID was recorded")
-	}
+	_, _, err = ObserveProject(nil, nil, Observation{Namespace: "acme", Sources: o.Sources, Claims: o.Claims}, "x", t0)
+	require.Error(t, err, "an observation without an external ID was recorded")
 	noName := Observation{ExternalID: "github.com:R_2", Sources: []string{FromGitHubRepo}, Claims: []Claim{claim(t, FromGitHubRepo, AttrArchived, false)}}
-	if _, _, err := ObserveProject(nil, nil, noName, "x", t0); err == nil {
-		t.Error("an observation without a name was recorded")
-	}
-	if _, _, err := ObserveProject(nil, nil, Observation{ExternalID: "x", Sources: []string{FromGitHubRepo}, Claims: mine}, "x", t0); err == nil {
-		t.Error("Feanor's claims were recorded as GitHub's")
-	}
+	_, _, err = ObserveProject(nil, nil, noName, "x", t0)
+	require.Error(t, err, "an observation without a name was recorded")
+	_, _, err = ObserveProject(nil, nil, Observation{ExternalID: "x", Sources: []string{FromGitHubRepo}, Claims: mine}, "x", t0)
+	require.Error(t, err, "Feanor's claims were recorded as GitHub's")
 }
 
 func TestGoneBefore(t *testing.T) {
@@ -107,9 +106,8 @@ func TestGoneBefore(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := GoneBefore(tc.this, tc.earlier)
-			if ok != tc.ok || !got.Equal(tc.want) {
-				t.Errorf("GoneBefore = %v, %v; want %v, %v", got, ok, tc.want, tc.ok)
-			}
+			assert.Equal(t, tc.ok, ok, "GoneBefore ok")
+			assert.WithinDuration(t, tc.want, got, 0, "GoneBefore")
 		})
 	}
 }
@@ -126,41 +124,38 @@ func TestMemoryStoreObserve(t *testing.T) {
 		res, err := s.Observe(ctx, page, start)
 		skipped := res.Skipped
 		require.NoError(t, err)
-		if _, err := s.FinishScan(ctx, Scan{Connector: "github", Namespace: "acme", Source: FromGitHubRepo, StartedAt: start, FinishedAt: start, Complete: complete}); err != nil {
-			t.Fatal(err)
-		}
+		_, err = s.FinishScan(ctx, Scan{Connector: "github", Namespace: "acme", Source: FromGitHubRepo, StartedAt: start, FinishedAt: start, Complete: complete})
+		require.NoError(t, err)
 		return skipped
 	}
 	skipped := scan(t0, true, repo(t, "R_1", "billing", false), repo(t, "R_2", "ledger", false), repo(t, "R_3", "api", false))
 	// ledger is a live draft's name: skipped, not renamed or merged.
-	if len(skipped) != 1 || skipped[0].Name != "ledger" || !strings.Contains(skipped[0].Reason, "prj_draft") {
-		t.Errorf("skipped = %+v", skipped)
+	if assert.Len(t, skipped, 1, "skipped") {
+		assert.Equal(t, "ledger", skipped[0].Name, "skipped")
+		assert.Contains(t, skipped[0].Reason, "prj_draft", "skipped")
 	}
-	if p, _ := s.GetProject(ctx, "prj_mine"); p.ExternalID != "github.com:R_1" || p.Source != SourceFeanor {
-		t.Errorf("Feanor's project wasn't matched by URL: %+v", p)
-	}
-	if all, _ := s.ListProjects(ctx, Filter{}); len(all) != 3 {
-		t.Errorf("projects = %+v", all)
-	}
+	p, _ := s.GetProject(ctx, "prj_mine")
+	assert.Equal(t, "github.com:R_1", p.ExternalID, "Feanor's project wasn't matched by URL")
+	assert.Equal(t, SourceFeanor, p.Source, "Feanor's project wasn't matched by URL")
+	all, _ := s.ListProjects(ctx, Filter{})
+	assert.Len(t, all, 3, "projects")
 
 	// api is missing from two complete scans, with an incomplete one
 	// between that marks nothing.
 	scan(t1, true, repo(t, "R_1", "billing", false))
 	scan(t1.Add(time.Minute), false)
-	if list, _ := s.ListProjects(ctx, Filter{Name: "api"}); len(list) != 1 {
-		t.Fatalf("api marked gone after one complete scan: %+v", list)
-	}
+	list, _ := s.ListProjects(ctx, Filter{Name: "api"})
+	require.Len(t, list, 1, "api marked gone after one complete scan")
 	scan(t2, true, repo(t, "R_1", "billing", false))
-	if list, _ := s.ListProjects(ctx, Filter{Name: "api"}); len(list) != 0 {
-		t.Errorf("api listed after two complete scans missed it: %+v", list)
-	}
-	if list, _ := s.ListProjects(ctx, Filter{Name: "api", IncludeGone: true}); len(list) != 1 || list[0].State != StateGone {
-		t.Errorf("gone api = %+v", list)
+	list, _ = s.ListProjects(ctx, Filter{Name: "api"})
+	assert.Empty(t, list, "api listed after two complete scans missed it")
+	list, _ = s.ListProjects(ctx, Filter{Name: "api", IncludeGone: true})
+	if assert.Len(t, list, 1, "gone api") {
+		assert.Equal(t, StateGone, list[0].State, "gone api")
 	}
 	// Feanor's project, seen every time, stays.
-	if p, _ := s.GetProject(ctx, "prj_mine"); p.State != "" {
-		t.Errorf("billing state = %q", p.State)
-	}
+	p, _ = s.GetProject(ctx, "prj_mine")
+	assert.Empty(t, p.State, "billing state")
 }
 
 // A complete scan marks gone only its own host's repositories, and a
@@ -176,25 +171,20 @@ func TestMemoryStoreGoneScope(t *testing.T) {
 		require.NoError(t, err)
 		return n
 	}
-	if _, err := s.Observe(ctx, []Observation{repo(t, "R_1", "api", false), repo(t, "R_2", "web", false), ghe}, t0); err != nil {
-		t.Fatal(err)
-	}
+	_, err := s.Observe(ctx, []Observation{repo(t, "R_1", "api", false), repo(t, "R_2", "web", false), ghe}, t0)
+	require.NoError(t, err)
 	finish(t0, "github.com:")
 	finish(t0, "ghe.example:")
 	// web is renamed to api's name: skipped, but seen.
-	if res, _ := s.Observe(ctx, []Observation{repo(t, "R_1", "api", false), repo(t, "R_2", "api", false)}, t1); len(res.Skipped) != 1 {
-		t.Fatalf("skipped = %+v", res)
-	}
+	res, _ := s.Observe(ctx, []Observation{repo(t, "R_1", "api", false), repo(t, "R_2", "api", false)}, t1)
+	require.Len(t, res.Skipped, 1, "skipped")
 	finish(t1, "github.com:")
-	if _, err := s.Observe(ctx, []Observation{repo(t, "R_1", "api", false), repo(t, "R_2", "api", false)}, t2); err != nil {
-		t.Fatal(err)
-	}
-	if n := finish(t2, "github.com:"); n != 0 {
-		t.Errorf("github.com's scans marked %d gone; web is renamed and tools is on another host", n)
-	}
-	if last, _ := s.LastScans(ctx, "github.com:", "acme"); !last.Completed.Equal(t2) || !last.Attempted.Equal(t2) {
-		t.Errorf("LastScans = %+v", last)
-	}
+	_, err = s.Observe(ctx, []Observation{repo(t, "R_1", "api", false), repo(t, "R_2", "api", false)}, t2)
+	require.NoError(t, err)
+	assert.Zero(t, finish(t2, "github.com:"), "github.com's scans marked repositories gone; web is renamed and tools is on another host")
+	last, _ := s.LastScans(ctx, "github.com:", "acme")
+	assert.WithinDuration(t, t2, last.Completed, 0, "LastScans completed")
+	assert.WithinDuration(t, t2, last.Attempted, 0, "LastScans attempted")
 }
 
 // A scan that records a repository between Feanor creating it and
@@ -204,58 +194,51 @@ func TestMemoryStoreAbsorbsOwnRepository(t *testing.T) {
 	ctx := t.Context()
 	s := NewMemoryStore()
 	s.Now = func() time.Time { return t1 }
-	if _, err := s.Observe(ctx, []Observation{repo(t, "R_1", "payments", false, claim(t, FromGitHubRepo, AttrDescription, "Payments"))}, t0); err != nil {
-		t.Fatal(err)
-	}
+	_, err := s.Observe(ctx, []Observation{repo(t, "R_1", "payments", false, claim(t, FromGitHubRepo, AttrDescription, "Payments"))}, t0)
+	require.NoError(t, err)
 	created := Project{ID: "prj_mine", Name: "payments", Owner: "team-pay", RepoURL: "https://github.com/acme/payments", Source: SourceFeanor, CreatedAt: t1}
 	// A put that fails leaves the discovered project in place.
 	bad := created
 	bad.Owner = strings.Repeat("o", maxClaimString+1)
-	if err := s.PutProject(ctx, bad); err == nil {
-		t.Fatal("an oversized owner was accepted")
-	}
-	if all, _ := s.ListProjects(ctx, Filter{}); len(all) != 1 || all[0].ExternalID != "github.com:R_1" {
-		t.Fatalf("after a failed put: %+v", all)
-	}
-	require.NoError(t, s.PutProject(ctx, created), "registering the repository discovery saw first")
+	require.Error(t, s.PutProject(ctx, bad), "an oversized owner was accepted")
 	all, _ := s.ListProjects(ctx, Filter{})
-	if len(all) != 1 || all[0].ID != "prj_mine" || all[0].ExternalID != "github.com:R_1" || all[0].Namespace != "acme" ||
-		all[0].Source != SourceFeanor || all[0].Description != "Payments" || all[0].Owner != "team-pay" {
-		t.Errorf("projects = %+v", all)
+	require.Len(t, all, 1, "after a failed put")
+	require.Equal(t, "github.com:R_1", all[0].ExternalID, "after a failed put")
+	require.NoError(t, s.PutProject(ctx, created), "registering the repository discovery saw first")
+	all, _ = s.ListProjects(ctx, Filter{})
+	if assert.Len(t, all, 1, "projects") {
+		assert.Equal(t, "prj_mine", all[0].ID)
+		assert.Equal(t, "github.com:R_1", all[0].ExternalID)
+		assert.Equal(t, "acme", all[0].Namespace)
+		assert.Equal(t, SourceFeanor, all[0].Source)
+		assert.Equal(t, "Payments", all[0].Description)
+		assert.Equal(t, "team-pay", all[0].Owner)
 	}
 	cs, _ := s.Claims(ctx, "prj_mine")
-	if got := attributes(cs); got != "archived(github.repo) description(github.repo) name(github.repo) name owner repo_url(github.repo) repo_url" {
-		t.Errorf("claims = %s", got)
-	}
+	assert.Equal(t, "archived(github.repo) description(github.repo) name(github.repo) name owner repo_url(github.repo) repo_url", attributes(cs), "claims")
 	// Discovery's next scan finds the same project by external ID.
-	if res, err := s.Observe(ctx, []Observation{repo(t, "R_1", "payments", false)}, t2); err != nil || len(res.Skipped) != 0 {
-		t.Errorf("next scan: %+v, %v", res, err)
-	}
-	if all, _ := s.ListProjects(ctx, Filter{}); len(all) != 1 {
-		t.Errorf("projects after the next scan = %+v", all)
-	}
+	res, err := s.Observe(ctx, []Observation{repo(t, "R_1", "payments", false)}, t2)
+	require.NoError(t, err, "next scan")
+	assert.Empty(t, res.Skipped, "next scan")
+	all, _ = s.ListProjects(ctx, Filter{})
+	assert.Len(t, all, 1, "projects after the next scan")
 
 	// Another repository of that name is a real clash.
 	other := created
 	other.ID, other.RepoURL = "prj_other", "https://github.com/acme-labs/payments"
-	if err := s.PutProject(ctx, other); !errors.Is(err, ErrConflict) {
-		t.Errorf("a different repository's name: %v", err)
-	}
+	assert.ErrorIs(t, s.PutProject(ctx, other), ErrConflict, "a different repository's name")
 }
 
 func TestMemoryStoreScanLease(t *testing.T) {
 	s := NewMemoryStore()
 	release, err := s.TryScanLease(t.Context())
-	if err != nil || release == nil {
-		t.Fatalf("first lease: %v", err)
-	}
-	if again, _ := s.TryScanLease(t.Context()); again != nil {
-		t.Error("a second lease while the first is held")
-	}
+	require.NoError(t, err, "first lease")
+	require.NotNil(t, release, "first lease")
+	again, _ := s.TryScanLease(t.Context())
+	assert.Nil(t, again, "a second lease while the first is held")
 	release()
-	if again, _ := s.TryScanLease(t.Context()); again == nil {
-		t.Error("no lease after release")
-	}
+	again, _ = s.TryScanLease(t.Context())
+	assert.NotNil(t, again, "no lease after release")
 }
 
 func TestSameRepoURL(t *testing.T) {
@@ -268,9 +251,7 @@ func TestSameRepoURL(t *testing.T) {
 		{"https://github.com/acme/billing", "https://github.com/acme/billing-api", false},
 		{"", "", false},
 	} {
-		if got := SameRepoURL(tc.a, tc.b); got != tc.want {
-			t.Errorf("SameRepoURL(%q, %q) = %v", tc.a, tc.b, got)
-		}
+		assert.Equal(t, tc.want, SameRepoURL(tc.a, tc.b), "SameRepoURL(%q, %q)", tc.a, tc.b)
 	}
 }
 
@@ -282,28 +263,22 @@ func TestMemoryStoreScanHistoryBounded(t *testing.T) {
 	start := t0
 	for i := range 50 {
 		for _, ns := range []string{"acme", "acme-labs"} {
-			if _, err := s.FinishScan(ctx, Scan{Connector: "github", Namespace: ns, StartedAt: start, FinishedAt: start, Complete: i%3 != 0}); err != nil {
-				t.Fatal(err)
-			}
+			_, err := s.FinishScan(ctx, Scan{Connector: "github", Namespace: ns, StartedAt: start, FinishedAt: start, Complete: i%3 != 0})
+			require.NoError(t, err)
 		}
 		start = start.Add(time.Minute)
 	}
-	if n := len(s.scans); n != 2 {
-		t.Errorf("%d scans kept, want 2", n)
-	}
+	assert.Len(t, s.scans, 2, "scans kept")
 	// The last scan (i = 49) was complete; i = 48 was the last cut short.
-	if last, _ := s.LastScans(ctx, "github", "acme"); !last.Completed.Equal(t0.Add(49*time.Minute)) || !last.Attempted.Equal(t0.Add(49*time.Minute)) {
-		t.Errorf("LastScans = %+v", last)
-	}
-	if _, err := s.FinishScan(ctx, Scan{Connector: "github", Namespace: "acme", StartedAt: start, FinishedAt: start}); err != nil {
-		t.Fatal(err)
-	}
-	if last, _ := s.LastScans(ctx, "github", "acme"); !last.Completed.Equal(t0.Add(49*time.Minute)) || !last.Attempted.Equal(start) {
-		t.Errorf("LastScans after an incomplete scan = %+v", last)
-	}
-	if len(s.attempts) != 2 {
-		t.Errorf("%d attempts kept, want 2", len(s.attempts))
-	}
+	last, _ := s.LastScans(ctx, "github", "acme")
+	assert.WithinDuration(t, t0.Add(49*time.Minute), last.Completed, 0, "LastScans completed")
+	assert.WithinDuration(t, t0.Add(49*time.Minute), last.Attempted, 0, "LastScans attempted")
+	_, err := s.FinishScan(ctx, Scan{Connector: "github", Namespace: "acme", StartedAt: start, FinishedAt: start})
+	require.NoError(t, err)
+	last, _ = s.LastScans(ctx, "github", "acme")
+	assert.WithinDuration(t, t0.Add(49*time.Minute), last.Completed, 0, "LastScans completed after an incomplete scan")
+	assert.WithinDuration(t, start, last.Attempted, 0, "LastScans attempted after an incomplete scan")
+	assert.Len(t, s.attempts, 2, "attempts kept")
 }
 
 // A source an observation lists replaces its claims, even with none (a file
@@ -315,25 +290,19 @@ func TestObserveProjectSources(t *testing.T) {
 	o.Sources = []string{FromGitHubRepo, FromGitHubCodeowners, FromGitHubAnswers}
 	p, cs, err := ObserveProject(nil, nil, o, "prj_1", t0)
 	require.NoError(t, err)
-	if p.Owner != "payments" || p.TemplateName != "go-service" {
-		t.Fatalf("project = %+v", p)
-	}
+	require.Equal(t, "payments", p.Owner, "project")
+	require.Equal(t, "go-service", p.TemplateName, "project")
 	// CODEOWNERS deleted; answers.json not read this time.
 	next := repo(t, "R_1", "billing", false)
 	next.Sources = []string{FromGitHubRepo, FromGitHubCodeowners}
 	p, cs, err = ObserveProject(&p, cs, next, "prj_1", t1)
 	require.NoError(t, err)
-	if got := attributes(cs); got != "archived(github.repo) name(github.repo) repo_url(github.repo) template(github.answers)" {
-		t.Errorf("claims = %s", got)
-	}
-	if p.TemplateName != "go-service" {
-		t.Errorf("template = %q", p.TemplateName)
-	}
+	assert.Equal(t, "archived(github.repo) name(github.repo) repo_url(github.repo) template(github.answers)", attributes(cs), "claims")
+	assert.Equal(t, "go-service", p.TemplateName, "template")
 	// A claim from a source the observation doesn't list is a bug.
 	bad := repo(t, "R_1", "billing", false, owner)
-	if _, _, err := ObserveProject(nil, nil, bad, "prj_2", t0); err == nil || !strings.Contains(err.Error(), "doesn't list") {
-		t.Errorf("unlisted source: %v", err)
-	}
+	_, _, err = ObserveProject(nil, nil, bad, "prj_2", t0)
+	assert.ErrorContains(t, err, "doesn't list", "unlisted source")
 }
 
 // A repository pushed from a draft, recognised by its answers.json, claims
@@ -357,18 +326,19 @@ func TestMemoryStoreClaimsDraft(t *testing.T) {
 	}
 	res, err := s.Observe(ctx, []Observation{pushed("R_1", "ledger", inputs), pushed("R_2", "audit", map[string]any{"name": "other"})}, t1)
 	require.NoError(t, err)
-	if len(res.Linked) != 1 || res.Linked[0].ID != "prj_ledger" || len(res.Skipped) != 1 || res.Skipped[0].Name != "audit" {
-		t.Fatalf("result = %+v", res)
-	}
+	require.Len(t, res.Linked, 1, "linked")
+	require.Equal(t, "prj_ledger", res.Linked[0].ID, "linked")
+	require.Len(t, res.Skipped, 1, "skipped")
+	require.Equal(t, "audit", res.Skipped[0].Name, "skipped")
 	p, _ := s.GetProject(ctx, "prj_ledger")
-	if p.State != "" || p.DraftExpiresAt != nil || p.ExternalID != "github.com:R_1" || p.RepoURL != "https://github.com/acme/ledger" || p.Source != SourceFeanor || p.Owner != "payments" {
-		t.Errorf("claimed draft = %+v", p)
-	}
-	if p, _ := s.GetProject(ctx, "prj_audit"); p.State != StateClient {
-		t.Errorf("draft with other answers = %+v", p)
-	}
+	assert.Empty(t, p.State, "claimed draft")
+	assert.Nil(t, p.DraftExpiresAt, "claimed draft")
+	assert.Equal(t, "github.com:R_1", p.ExternalID, "claimed draft")
+	assert.Equal(t, "https://github.com/acme/ledger", p.RepoURL, "claimed draft")
+	assert.Equal(t, SourceFeanor, p.Source, "claimed draft")
+	assert.Equal(t, "payments", p.Owner, "claimed draft")
+	p, _ = s.GetProject(ctx, "prj_audit")
+	assert.Equal(t, StateClient, p.State, "draft with other answers")
 	// An expired draft is never claimed.
-	if ClaimsDraft(Project{State: StateClient, DraftExpiresAt: &t0}, nil, pushed("R_3", "x", inputs), t1) {
-		t.Error("an expired draft was claimed")
-	}
+	assert.False(t, ClaimsDraft(Project{State: StateClient, DraftExpiresAt: &t0}, nil, pushed("R_3", "x", inputs), t1), "an expired draft was claimed")
 }

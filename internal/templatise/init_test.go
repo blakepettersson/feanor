@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/blakepettersson/feanor/internal/templates"
@@ -22,9 +23,9 @@ func TestParseReplace(t *testing.T) {
 		"https://x.example/?a=b=endpoint": {Value: "https://x.example/?a=b", Input: "endpoint", Type: templates.TypeString},
 		"db:5432=dsn:string":              {Value: "db:5432", Input: "dsn", Type: templates.TypeString},
 	} {
-		if got, err := ParseReplace(in); err != nil || got != want {
-			t.Errorf("ParseReplace(%q) = %+v, %v; want %+v", in, got, err, want)
-		}
+		got, err := ParseReplace(in)
+		require.NoError(t, err, "ParseReplace(%q)", in)
+		assert.Equal(t, want, got, "ParseReplace(%q)", in)
 	}
 	for in, want := range map[string]string{
 		"billing":           "want VALUE=INPUT",
@@ -38,9 +39,8 @@ func TestParseReplace(t *testing.T) {
 		"billing=Service":   "input names are",
 		"billing=my-name":   "input names are",
 	} {
-		if _, err := ParseReplace(in); err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("ParseReplace(%q) = %v, want %q", in, err, want)
-		}
+		_, err := ParseReplace(in)
+		assert.ErrorContains(t, err, want, "ParseReplace(%q)", in)
 	}
 }
 
@@ -68,18 +68,12 @@ func TestRewriteRoundTrips(t *testing.T) {
 	} {
 		out := rewrite(text, sorted, nil)
 		got := renderString(t, out, given)
-		if got != text {
-			t.Errorf("rewrite(%q) = %q, which renders %q", text, out, got)
-		}
+		assert.Equal(t, text, got, "rewrite(%q) = %q, which renders differently", text, out)
 	}
 	// Longest first: billing-api isn't billing plus "-api".
-	if out := rewrite("billing-api", sorted, nil); out != "{{ .name }}" {
-		t.Errorf("longest first: %q", out)
-	}
+	assert.Equal(t, "{{ .name }}", rewrite("billing-api", sorted, nil), "longest first")
 	// Digits inside a hex run are left; on their own they're replaced.
-	if out := rewrite("@a8081f :8081", sorted, nil); out != "@a8081f :{{ .port }}" {
-		t.Errorf("hex run: %q", out)
-	}
+	assert.Equal(t, "@a8081f :{{ .port }}", rewrite("@a8081f :8081", sorted, nil), "hex run")
 }
 
 // count agrees with rewrite on what gets replaced: a "{{" in the text is
@@ -87,21 +81,15 @@ func TestRewriteRoundTrips(t *testing.T) {
 func TestCountAgreesWithRewrite(t *testing.T) {
 	reps := []Replacement{{Value: "{name}", Input: "name"}}
 	for text, want := range map[string]int{"{{name}": 0, "x{name}": 1, "{name}{name}": 2} {
-		if got := count([]byte(text), reps, nil).values["{name}"]; got != want {
-			t.Errorf("count(%q) = %d, want %d", text, got, want)
-		}
-		if got := strings.Count(rewrite(text, reps, nil), "{{ .name }}"); got != want {
-			t.Errorf("rewrite(%q) replaced %d, want %d", text, got, want)
-		}
+		assert.Equal(t, want, count([]byte(text), reps, nil).values["{name}"], "count(%q)", text)
+		assert.Equal(t, want, strings.Count(rewrite(text, reps, nil), "{{ .name }}"), "rewrite(%q) replaced", text)
 	}
 }
 
 func TestSidecarPathIsAbsolute(t *testing.T) {
 	wd, err := os.Getwd()
 	require.NoError(t, err)
-	if got, want := SidecarPath("."), wd+".init.json"; got != want {
-		t.Errorf(`SidecarPath(".") = %q, want %q`, got, want)
-	}
+	assert.Equal(t, wd+".init.json", SidecarPath("."), `SidecarPath(".")`)
 }
 
 // renderString renders text as a one-file template with the given values.
@@ -118,9 +106,7 @@ func renderString(t *testing.T, text string, given map[string]any) string {
 	tpl, err := p.Load()
 	require.NoError(t, err)
 	r, err := templates.Render(tpl, given, funcs)
-	if err != nil {
-		t.Fatalf("render %q: %v", text, err)
-	}
+	require.NoError(t, err, "render %q", text)
 	for _, f := range r.Files {
 		if f.Path == "out.txt" {
 			return string(f.Content)
@@ -159,12 +145,10 @@ func TestPlanInit(t *testing.T) {
 	}})
 	require.NoError(t, err)
 	// Only paths a replacement changed: the escaped {{cookiecutter.x}} isn't.
-	if want := []Rename{
+	assert.Equal(t, []Rename{
 		{From: "billing-api/main.go", To: "{{ .name }}/main.go"},
 		{From: "deploy/eu-west/notes.txt", To: "deploy/{{ .region2 }}/notes.txt"},
-	}; !slices.Equal(plan.Renamed, want) {
-		t.Errorf("renamed = %v, want %v", plan.Renamed, want)
-	}
+	}, plan.Renamed)
 	files := map[string]OutFile{}
 	for _, f := range plan.Files {
 		files[f.Path] = f
@@ -179,33 +163,22 @@ func TestPlanInit(t *testing.T) {
 		`files/{{ "{{" }}cookiecutter.x}}/keep.md`: "kept\n",
 		`files/icon.tmpl{{ "" }}`:                  "\x00binary named .tmpl", // copied, and not rendered
 	} {
-		if got, ok := files[path]; !ok || string(got.Content) != want {
-			t.Errorf("%s = %q (present %v), want %q", path, got.Content, ok, want)
-		}
+		assert.Contains(t, files, path)
+		assert.Equal(t, want, string(files[path].Content), path)
 	}
-	if f := files["files/run.sh.tmpl"]; !f.Executable || files["files/LICENSE"].Executable {
-		t.Errorf("executable bits: run.sh %v, LICENSE %v", f.Executable, files["files/LICENSE"].Executable)
-	}
-	if !slices.Equal(plan.Lockfiles, []string{"go.sum"}) {
-		t.Errorf("lockfiles = %v", plan.Lockfiles)
-	}
-	if !slices.Contains(plan.Rewritten, "chart/values.yaml.tmpl") || slices.Contains(plan.Rewritten, "LICENSE") {
-		t.Errorf("rewritten = %v", plan.Rewritten)
-	}
-	if got := hitCount(plan.Hits, "billing-api"); got != 3 { // README, main.go and run.sh contents; paths aren't counted
-		t.Errorf("billing-api hits = %d (%+v)", got, plan.Hits)
-	}
-	if !slices.ContainsFunc(plan.Warnings, func(w string) bool { return strings.Contains(w, `"nowhere" (region) appears in no rewritten file`) }) {
-		t.Errorf("warnings = %v", plan.Warnings)
-	}
+	assert.True(t, files["files/run.sh.tmpl"].Executable, "run.sh executable")
+	assert.False(t, files["files/LICENSE"].Executable, "LICENSE executable")
+	assert.Equal(t, []string{"go.sum"}, plan.Lockfiles)
+	assert.Contains(t, plan.Rewritten, "chart/values.yaml.tmpl")
+	assert.NotContains(t, plan.Rewritten, "LICENSE")
+	// README, main.go and run.sh contents; paths aren't counted.
+	assert.Equal(t, 3, hitCount(plan.Hits, "billing-api"), "billing-api hits: %+v", plan.Hits)
+	assert.True(t, slices.ContainsFunc(plan.Warnings, func(w string) bool { return strings.Contains(w, `"nowhere" (region) appears in no rewritten file`) }), "warnings = %v", plan.Warnings)
 	// A value replaced only in a path is reported as such, and was used: no
 	// warning.
-	if len(plan.PathsOnly) != 1 || plan.PathsOnly[0].Value != "eu-west" {
-		t.Errorf("paths only = %+v", plan.PathsOnly)
-	}
-	if slices.ContainsFunc(plan.Warnings, func(w string) bool { return strings.Contains(w, `"eu-west"`) }) {
-		t.Errorf("warnings = %v", plan.Warnings)
-	}
+	require.Len(t, plan.PathsOnly, 1)
+	assert.Equal(t, "eu-west", plan.PathsOnly[0].Value)
+	assert.False(t, slices.ContainsFunc(plan.Warnings, func(w string) bool { return strings.Contains(w, `"eu-west"`) }), "warnings = %v", plan.Warnings)
 	// Nor is a directory's name counted once per file under it.
 	many := map[string]string{"README.md": "billing-api\n"}
 	for i := range frequentValue + 1 {
@@ -216,25 +189,19 @@ func TestPlanInit(t *testing.T) {
 		{Value: "eu-west", Input: "region", Type: templates.TypeString},
 	}})
 	require.NoError(t, err)
-	if slices.ContainsFunc(manyPlan.Warnings, func(w string) bool { return strings.Contains(w, `"eu-west"`) }) {
-		t.Errorf("one directory warned as frequent: %v", manyPlan.Warnings)
-	}
+	assert.False(t, slices.ContainsFunc(manyPlan.Warnings, func(w string) bool { return strings.Contains(w, `"eu-west"`) }), "one directory warned as frequent: %v", manyPlan.Warnings)
 
 	// The plan loads, and reproduces its source.
 	rep, err := CheckPlan(plan, src, nil, nil)
 	require.NoError(t, err)
-	if !rep.RoundTrip.OK() {
-		t.Errorf("round trip = %+v", rep.RoundTrip)
-	}
+	assert.True(t, rep.RoundTrip.OK(), "round trip = %+v", rep.RoundTrip)
 	// The binary still holds the name, and the leak check says so; the
 	// lockfile does too, by design, so it isn't a leak (it is listed above).
 	var leaked []string
 	for _, l := range rep.LeakCheck.Leaks {
 		leaked = append(leaked, l.Path)
 	}
-	if want := []string{"logo.png"}; !slices.Equal(leaked, want) {
-		t.Errorf("leaks in %v, want %v", leaked, want)
-	}
+	assert.Equal(t, []string{"logo.png"}, leaked, "leaks")
 }
 
 func hitCount(hits []Hit, value string) int {
@@ -258,9 +225,10 @@ func TestPlanInitRefuses(t *testing.T) {
 		{[]Replacement{{Value: "billing-api", Input: "name"}, {Value: "billing-api", Input: "other"}}, "given twice"},
 		{[]Replacement{{Value: "", Input: "name"}}, "empty"},
 	} {
-		if _, err := PlanInit(src, InitOptions{Name: "x", Replacements: tc.reps}); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%+v: %v, want %q", tc.reps, err, tc.want)
-		}
+		t.Run(tc.want, func(t *testing.T) {
+			_, err := PlanInit(src, InitOptions{Name: "x", Replacements: tc.reps})
+			require.ErrorContains(t, err, tc.want, "%+v", tc.reps)
+		})
 	}
 	// An input name that isn't one is quoted in feanor.yaml, so the loader
 	// names it rather than reading a YAML comment.
@@ -269,15 +237,13 @@ func TestPlanInitRefuses(t *testing.T) {
 		{Value: "billing", Input: "a#b", Type: templates.TypeString},
 	}})
 	require.NoError(t, err)
-	if _, err := CheckPlan(plan, src, nil, nil); err == nil || !strings.Contains(err.Error(), `"a#b"`) {
-		t.Errorf("bad input name: %v", err)
-	}
+	_, err = CheckPlan(plan, src, nil, nil)
+	require.ErrorContains(t, err, `"a#b"`, "bad input name")
 	// A template name the loader refuses fails the check, not the plan.
 	plan, err = PlanInit(src, InitOptions{Name: "Bad Name", Replacements: []Replacement{{Value: "billing-api", Input: "name", Type: templates.TypeString}}})
 	require.NoError(t, err)
-	if _, err := CheckPlan(plan, src, nil, nil); err == nil || !strings.Contains(err.Error(), "doesn't load") {
-		t.Errorf("bad name: %v", err)
-	}
+	_, err = CheckPlan(plan, src, nil, nil)
+	assert.ErrorContains(t, err, "doesn't load", "bad name")
 }
 
 func TestManifest(t *testing.T) {
@@ -291,18 +257,18 @@ func TestManifest(t *testing.T) {
 	require.NoError(t, err)
 	b, warnings := manifestFor(opts, given)
 	m, err := templates.ParseManifest(b)
-	if err != nil {
-		t.Fatalf("%v\n%s", err, b)
-	}
-	if m.Name != "svc" || m.Title != "Svc" || m.Version != "0.1.0" || len(m.Inputs) != 3 || m.Inputs[0].Pattern != "" || len(m.Repo.Teams) != 0 {
-		t.Errorf("manifest = %+v", m)
-	}
-	if m.Inputs[2].Type != templates.TypeInt || fmt.Sprint(m.Inputs[2].Example) != "8081" {
-		t.Errorf("port = %+v", m.Inputs[2])
-	}
-	if len(warnings) != 3 || !strings.Contains(warnings[0], "no pattern") || !strings.Contains(warnings[2], "repo.teams left out") {
-		t.Errorf("warnings = %v", warnings)
-	}
+	require.NoError(t, err, "%s", b)
+	assert.Equal(t, "svc", m.Name)
+	assert.Equal(t, "Svc", m.Title)
+	assert.Equal(t, "0.1.0", m.Version)
+	require.Len(t, m.Inputs, 3)
+	assert.Empty(t, m.Inputs[0].Pattern)
+	assert.Empty(t, m.Repo.Teams)
+	assert.Equal(t, templates.TypeInt, m.Inputs[2].Type, "port")
+	assert.Equal(t, "8081", fmt.Sprint(m.Inputs[2].Example), "port")
+	require.Len(t, warnings, 3)
+	assert.Contains(t, warnings[0], "no pattern")
+	assert.Contains(t, warnings[2], "repo.teams left out")
 
 	// Values that fit get the standard patterns and the team.
 	opts.Replacements[0].Value, opts.Replacements[1].Value = "billing-api", "payments"
@@ -310,9 +276,11 @@ func TestManifest(t *testing.T) {
 	given = rs.given
 	b, warnings = manifestFor(opts, given)
 	m, err = templates.ParseManifest(b)
-	if err != nil || m.Inputs[0].Pattern == "" || m.Inputs[1].Pattern == "" || len(m.Repo.Teams) != 1 || len(warnings) != 0 {
-		t.Errorf("manifest = %+v, %v, warnings %v", m, err, warnings)
-	}
+	require.NoError(t, err)
+	assert.NotEmpty(t, m.Inputs[0].Pattern, "name's pattern")
+	assert.NotEmpty(t, m.Inputs[1].Pattern, "owner's pattern")
+	assert.Len(t, m.Repo.Teams, 1)
+	assert.Empty(t, warnings)
 }
 
 func TestWritePlan(t *testing.T) {
@@ -324,60 +292,49 @@ func TestWritePlan(t *testing.T) {
 	sc := Sidecar{Source: "/src", Given: map[string]string{"name": "x"}, Keeps: []Keep{{Value: "a", Path: "b"}}}
 	require.NoError(t, WritePlan(dir, plan, sc))
 	info, err := os.Stat(filepath.Join(dir, "files/bin/run.sh"))
-	if err != nil || info.Mode().Perm()&0o111 == 0 {
-		t.Errorf("run.sh: %v, %v", info, err)
-	}
+	require.NoError(t, err)
+	assert.NotZero(t, info.Mode().Perm()&0o111, "run.sh isn't executable")
 	var got Sidecar
 	b, _ := os.ReadFile(dir + ".init.json")
-	if err := json.Unmarshal(b, &got); err != nil || got.Source != "/src" || got.Given["name"] != "x" || got.Keeps[0] != sc.Keeps[0] {
-		t.Errorf("sidecar = %+v, %v", got, err)
-	}
+	require.NoError(t, json.Unmarshal(b, &got))
+	assert.Equal(t, "/src", got.Source)
+	assert.Equal(t, "x", got.Given["name"])
+	require.NotEmpty(t, got.Keeps)
+	assert.Equal(t, sc.Keeps[0], got.Keeps[0])
 
 	// A rerun replaces it whole: a file the new plan lacks is gone.
 	require.NoError(t, WritePlan(dir, InitPlan{Files: plan.Files[:1]}, sc))
-	if _, err := os.Stat(filepath.Join(dir, "files")); !os.IsNotExist(err) {
-		t.Errorf("rerun kept an old file: %v", err)
-	}
+	_, err = os.Stat(filepath.Join(dir, "files"))
+	require.ErrorIs(t, err, os.ErrNotExist, "rerun kept an old file")
 
 	// A write that fails leaves the previous template in place, and no
 	// temporary directory behind.
 	bad := InitPlan{Files: []OutFile{plan.Files[0], {Path: "feanor.yaml/x", Content: []byte("x")}}}
-	if err := WritePlan(dir, bad, sc); err == nil {
-		t.Error("a write that can't succeed succeeded")
-	}
-	if _, err := os.Stat(filepath.Join(dir, "feanor.yaml")); err != nil {
-		t.Errorf("the previous template is gone: %v", err)
-	}
-	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(dir), ".tpl.init-*")); len(left) != 0 {
-		t.Errorf("left behind: %v", left)
-	}
+	require.Error(t, WritePlan(dir, bad, sc), "a write that can't succeed succeeded")
+	_, err = os.Stat(filepath.Join(dir, "feanor.yaml"))
+	require.NoError(t, err, "the previous template is gone")
+	left, _ := filepath.Glob(filepath.Join(filepath.Dir(dir), ".tpl.init-*"))
+	assert.Empty(t, left, "left behind")
 
 	// A rerun from inside the template, as ".", replaces it too.
 	t.Chdir(dir)
-	if err := WritePlan(".", plan, sc); err != nil {
-		t.Errorf("rerun as .: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "files/bin/run.sh")); err != nil {
-		t.Errorf("rerun as . didn't write: %v", err)
-	}
+	require.NoError(t, WritePlan(".", plan, sc), "rerun as .")
+	_, err = os.Stat(filepath.Join(dir, "files/bin/run.sh"))
+	require.NoError(t, err, "rerun as . didn't write")
 
 	// A file in OUT's place is never removed.
 	file := filepath.Join(t.TempDir(), "f")
 	write(t, filepath.Dir(file), "f", "mine", 0o644)
 	write(t, filepath.Dir(file), "f.init.json", "{}", 0o644)
-	if err := WritePlan(file, plan, sc); err == nil || !strings.Contains(err.Error(), "not a directory") {
-		t.Errorf("a file: %v", err)
-	}
+	require.ErrorContains(t, WritePlan(file, plan, sc), "not a directory", "a file")
 
 	// A directory init didn't make is left alone.
 	other := t.TempDir()
 	write(t, other, "mine.txt", "keep me", 0o644)
-	if err := WritePlan(other, plan, sc); err == nil || !strings.Contains(err.Error(), "already exists") {
-		t.Errorf("an existing directory: %v", err)
-	}
-	if b, err := os.ReadFile(filepath.Join(other, "mine.txt")); err != nil || string(b) != "keep me" {
-		t.Errorf("mine.txt = %q, %v", b, err)
-	}
+	require.ErrorContains(t, WritePlan(other, plan, sc), "already exists", "an existing directory")
+	b, err = os.ReadFile(filepath.Join(other, "mine.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "keep me", string(b), "mine.txt")
 }
 
 func TestParseInput(t *testing.T) {
@@ -388,21 +345,18 @@ func TestParseInput(t *testing.T) {
 		"endpoint=https://x.example/?a=b": {Value: "https://x.example/?a=b", Input: "endpoint", Type: templates.TypeString},
 	} {
 		got, err := ParseInput(in)
-		if err != nil || got != want {
-			t.Errorf("%s: %+v, %v; want %+v", in, got, err, want)
-		}
+		require.NoError(t, err, in)
+		assert.Equal(t, want, got, in)
 	}
 	for _, bad := range []string{"owner", "=x", "owner=", "replicas:int=03", "flag:bool=yes", "x:float=1", "my flag=x", "Owner=x", "with-docker:bool=true"} {
-		if _, err := ParseInput(bad); err == nil || !strings.Contains(err.Error(), "--input") {
-			t.Errorf("%s: %v", bad, err)
-		}
+		_, err := ParseInput(bad)
+		assert.ErrorContains(t, err, "--input", bad)
 	}
 }
 
 func TestParseInputName(t *testing.T) {
-	if _, err := ParseInput("name=ledger"); err == nil || !strings.Contains(err.Error(), "comes from --replace") {
-		t.Errorf("--input name: %v", err)
-	}
+	_, err := ParseInput("name=ledger")
+	assert.ErrorContains(t, err, "comes from --replace", "--input name")
 }
 
 // An --input declares an input whose value isn't in the source: the
@@ -420,33 +374,28 @@ func TestPlanInitInputs(t *testing.T) {
 	}
 	plan, err := PlanInit(src, opts)
 	require.NoError(t, err)
-	if want := map[string]any{"name": "guestbook", "owner": "platform-team", "with_docker": "true", "replicas": "3"}; fmt.Sprint(plan.Given) != fmt.Sprint(want) {
-		t.Errorf("given = %v, want %v", plan.Given, want)
-	}
+	want := map[string]any{"name": "guestbook", "owner": "platform-team", "with_docker": "true", "replicas": "3"}
+	assert.Equal(t, fmt.Sprint(want), fmt.Sprint(plan.Given), "given")
 	tpl, err := plan.Load()
 	require.NoError(t, err)
 	inputs := map[string]templates.Input{}
 	for _, in := range tpl.Manifest.Inputs {
 		inputs[in.Name] = in
 	}
-	if in := inputs["owner"]; !in.Required || in.Pattern != ownerPattern || in.Example != "platform-team" {
-		t.Errorf("owner = %+v", in)
-	}
-	if in := inputs["with_docker"]; in.Type != templates.TypeBool || in.Example != true {
-		t.Errorf("with_docker = %+v", in)
-	}
-	if in := inputs["replicas"]; in.Type != templates.TypeInt || fmt.Sprint(in.Example) != "3" {
-		t.Errorf("replicas = %+v", in)
-	}
-	if len(tpl.Manifest.Repo.Teams) != 1 {
-		t.Errorf("an --input owner that is a team slug gets team access: %+v", tpl.Manifest.Repo)
-	}
-	if !slices.Equal(plan.Rewritten, []string{"README.md"}) || len(plan.Warnings) != 0 {
-		t.Errorf("rewritten %v, warnings %v", plan.Rewritten, plan.Warnings)
-	}
-	if rep, err := CheckPlan(plan, src, nil, nil); err != nil || !rep.OK() {
-		t.Errorf("checks: %+v, %v", rep, err)
-	}
+	owner := inputs["owner"]
+	assert.True(t, owner.Required, "owner required")
+	assert.Equal(t, ownerPattern, owner.Pattern, "owner")
+	assert.Equal(t, any("platform-team"), owner.Example, "owner")
+	assert.Equal(t, templates.TypeBool, inputs["with_docker"].Type, "with_docker")
+	assert.Equal(t, any(true), inputs["with_docker"].Example, "with_docker")
+	assert.Equal(t, templates.TypeInt, inputs["replicas"].Type, "replicas")
+	assert.Equal(t, "3", fmt.Sprint(inputs["replicas"].Example), "replicas")
+	assert.Len(t, tpl.Manifest.Repo.Teams, 1, "an --input owner that is a team slug gets team access")
+	assert.Equal(t, []string{"README.md"}, plan.Rewritten)
+	assert.Empty(t, plan.Warnings)
+	rep, err := CheckPlan(plan, src, nil, nil)
+	require.NoError(t, err, "checks")
+	assert.True(t, rep.OK(), "checks: %+v", rep)
 	// The leak check keeps --input values fixed, so a "3" or a word in the
 	// source is no leak; a string value long enough to mean something is a
 	// warning, since it may be a use the template should print.
@@ -457,22 +406,17 @@ func TestPlanInitInputs(t *testing.T) {
 	}}
 	plan, err = PlanInit(leaky, opts)
 	require.NoError(t, err)
-	if !slices.Equal(plan.Fixed, []string{"owner", "with_docker", "replicas"}) {
-		t.Errorf("fixed = %v", plan.Fixed)
-	}
-	if rep, err := CheckPlan(plan, leaky, nil, nil); err != nil || !rep.OK() {
-		t.Errorf("--input values in the source failed the checks: %+v, %v", rep.LeakCheck, err)
-	}
-	if want := `--input owner=platform-team: "platform-team", in some spelling, is left in 2 SRC file(s) (first README.md); if those are uses of owner, make it --replace platform-team=owner`; !slices.Equal(plan.Warnings, []string{want}) {
-		t.Errorf("warnings = %q, want only %q", plan.Warnings, want)
-	}
+	assert.Equal(t, []string{"owner", "with_docker", "replicas"}, plan.Fixed)
+	rep, err = CheckPlan(plan, leaky, nil, nil)
+	require.NoError(t, err, "--input values in the source")
+	assert.True(t, rep.OK(), "--input values in the source failed the checks: %+v", rep.LeakCheck)
+	assert.Equal(t, []string{`--input owner=platform-team: "platform-team", in some spelling, is left in 2 SRC file(s) (first README.md); if those are uses of owner, make it --replace platform-team=owner`}, plan.Warnings)
 	// An --input can't share a value, in any spelling, with a --replace.
 	for _, v := range []string{"guestbook", "Guestbook", "GUESTBOOK"} {
 		shared := opts
 		shared.Inputs = []Replacement{{Value: v, Input: "owner", Type: templates.TypeString}}
-		if _, err := PlanInit(src, shared); err == nil || !strings.Contains(err.Error(), "by hand") {
-			t.Errorf("an --input sharing name's value %q: %v", v, err)
-		}
+		_, err := PlanInit(src, shared)
+		require.ErrorContains(t, err, "by hand", "an --input sharing name's value %q", v)
 	}
 	for _, tc := range []struct {
 		inputs []Replacement
@@ -482,17 +426,17 @@ func TestPlanInitInputs(t *testing.T) {
 		{[]Replacement{{Value: "x", Input: "owner"}, {Value: "y", Input: "owner"}}, "declared twice"},
 		{[]Replacement{{Value: "true", Input: "flag", Type: templates.TypeBool}, {Value: "false", Input: "flag", Type: templates.TypeBool}}, "--input flag:bool=false: input flag is declared twice"},
 	} {
-		o := opts
-		o.Inputs = tc.inputs
-		if _, err := PlanInit(src, o); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%v: %v, want %q", tc.inputs, err, tc.want)
-		}
+		t.Run(tc.want, func(t *testing.T) {
+			o := opts
+			o.Inputs = tc.inputs
+			_, err := PlanInit(src, o)
+			require.ErrorContains(t, err, tc.want, "%v", tc.inputs)
+		})
 	}
 	o := opts
 	o.Replacements = append(slices.Clone(o.Replacements), Replacement{Value: "guestbook-team", Input: "owner", Type: templates.TypeString})
-	if _, err := PlanInit(src, o); err == nil || !strings.Contains(err.Error(), "declared twice") {
-		t.Errorf("an --input a --replace declares: %v", err)
-	}
+	_, err = PlanInit(src, o)
+	assert.ErrorContains(t, err, "declared twice", "an --input a --replace declares")
 }
 
 // A literal is copied as it is, values and all, in contents and paths, and
@@ -518,35 +462,23 @@ func TestPlanInitLiterals(t *testing.T) {
 	for _, f := range plan.Files {
 		files[f.Path] = string(f.Content)
 	}
-	if got, want := files["files/kargo/stage.yaml.tmpl"], "apiVersion: kargo.akuity.io/v1alpha1\nrepoURL: https://github.com/{{ .github_org }}/{{ .name }}\nimage: ghcr.io/{{ .github_org }}/guestbook\n"; got != want {
-		t.Errorf("stage.yaml:\n%s\nwant\n%s", got, want)
-	}
+	assert.Equal(t, "apiVersion: kargo.akuity.io/v1alpha1\nrepoURL: https://github.com/{{ .github_org }}/{{ .name }}\nimage: ghcr.io/{{ .github_org }}/guestbook\n", files["files/kargo/stage.yaml.tmpl"], "stage.yaml")
 	// A path keeps the literal too; a "{{" in a literal is still escaped.
-	if _, ok := files["files/kargo/kargo.akuity.io.md"]; !ok {
-		t.Errorf("the literal in a path was replaced: %v", slices.Collect(maps.Keys(files)))
-	}
-	if got, want := files["files/braces.txt.tmpl"], "x {{ \"{{\" }}akuity}} y, {{ .github_org }}\n"; got != want {
-		t.Errorf("braces.txt = %q, want %q", got, want)
-	}
-	if want := []LiteralUse{{Text: "kargo.akuity.io", Count: 2}, {Text: "{{akuity}}", Count: 1}}; !slices.Equal(plan.Literals, want) {
-		t.Errorf("literals = %+v, want %+v", plan.Literals, want)
-	}
-	if n := plan.Hits; len(n) != 3 {
-		t.Errorf("hits = %+v: akuity in stage.yaml (2) and braces.txt (1), kargo-simple once", n)
-	}
-	if rep, err := CheckPlan(plan, src, nil, nil); err != nil || !rep.OK() {
-		t.Errorf("checks: %+v, %v", rep, err)
-	}
-	if len(plan.Warnings) != 0 {
-		t.Errorf("warnings = %q", plan.Warnings)
-	}
+	assert.Contains(t, files, "files/kargo/kargo.akuity.io.md", "the literal in a path was replaced: %v", slices.Collect(maps.Keys(files)))
+	assert.Equal(t, "x {{ \"{{\" }}akuity}} y, {{ .github_org }}\n", files["files/braces.txt.tmpl"], "braces.txt")
+	assert.Equal(t, []LiteralUse{{Text: "kargo.akuity.io", Count: 2}, {Text: "{{akuity}}", Count: 1}}, plan.Literals)
+	assert.Len(t, plan.Hits, 3, "akuity in stage.yaml (2) and braces.txt (1), kargo-simple once")
+	rep, err := CheckPlan(plan, src, nil, nil)
+	require.NoError(t, err, "checks")
+	assert.True(t, rep.OK(), "checks: %+v", rep)
+	assert.Empty(t, plan.Warnings)
 	// A literal kept nowhere, or holding no value, is a warning.
 	opts.Literals = []string{"absent.akuity.io", "guestbook"}
 	plan, err = PlanInit(src, opts)
 	require.NoError(t, err)
-	if len(plan.Warnings) != 2 || !strings.Contains(plan.Warnings[0], "kept nowhere") || !strings.Contains(plan.Warnings[1], "protects nothing") {
-		t.Errorf("warnings = %q", plan.Warnings)
-	}
+	require.Len(t, plan.Warnings, 2)
+	assert.Contains(t, plan.Warnings[0], "kept nowhere")
+	assert.Contains(t, plan.Warnings[1], "protects nothing")
 	// A literal in a directory counts once, not per file under it, and in a
 	// binary file, which the leak check also reads; one given twice is
 	// listed once; an --input's value inside a literal is no reason to
@@ -561,34 +493,27 @@ func TestPlanInitLiterals(t *testing.T) {
 	opts.Inputs = []Replacement{{Value: "kargo.akuity", Input: "group", Type: templates.TypeString}}
 	plan, err = PlanInit(dirs, opts)
 	require.NoError(t, err)
-	if want := []LiteralUse{{Text: "kargo.akuity.io", Count: 3}, {Text: "{{kargo.akuity}}", Count: 1}}; !slices.Equal(plan.Literals, want) {
-		t.Errorf("literals = %+v, want %+v", plan.Literals, want)
-	}
-	if len(plan.Warnings) != 0 {
-		t.Errorf("warnings = %q", plan.Warnings)
-	}
+	assert.Equal(t, []LiteralUse{{Text: "kargo.akuity.io", Count: 3}, {Text: "{{kargo.akuity}}", Count: 1}}, plan.Literals)
+	assert.Empty(t, plan.Warnings)
 	// A literal holding only an --input's value protects it, from that
 	// warning, so it isn't one that protects nothing.
 	opts.Literals = []string{"owner: payments-team"}
 	opts.Inputs = []Replacement{{Value: "payments-team", Input: "owner", Type: templates.TypeString}}
 	plan, err = PlanInit(&Source{Files: map[string]File{"e.txt": {Content: []byte("owner: payments-team\n")}}}, opts)
-	if err != nil || slices.ContainsFunc(plan.Warnings, func(w string) bool { return strings.Contains(w, "--literal") || strings.Contains(w, "--input") }) {
-		t.Errorf("an --input's value in a literal: %q, %v", plan.Warnings, err)
-	}
+	require.NoError(t, err, "an --input's value in a literal")
+	assert.False(t, slices.ContainsFunc(plan.Warnings, func(w string) bool { return strings.Contains(w, "--literal") || strings.Contains(w, "--input") }), "an --input's value in a literal: %q", plan.Warnings)
 	// Only the literal is blanked: the same value after it, in a file
 	// rewritten for akuity, is still left in the template.
 	plan, err = PlanInit(&Source{Files: map[string]File{"f.txt": {Content: []byte("owner: payments-team, then payments-team at akuity\n")}}}, opts)
-	if err != nil || !slices.ContainsFunc(plan.Warnings, func(w string) bool {
+	require.NoError(t, err, "an --input's value beside a literal")
+	assert.True(t, slices.ContainsFunc(plan.Warnings, func(w string) bool {
 		return strings.Contains(w, "--input owner=payments-team") && strings.Contains(w, "first f.txt")
-	}) {
-		t.Errorf("an --input's value beside a literal: %q, %v", plan.Warnings, err)
-	}
+	}), "an --input's value beside a literal: %q", plan.Warnings)
 	opts.Inputs = nil
 	for _, bad := range []string{"", "a\nb", strings.Repeat("x", maxLiteral+1)} {
 		opts.Literals = []string{bad}
-		if _, err := PlanInit(src, opts); err == nil || !strings.Contains(err.Error(), "--literal") {
-			t.Errorf("literal %.20q: %v", bad, err)
-		}
+		_, err := PlanInit(src, opts)
+		assert.ErrorContains(t, err, "--literal", "literal %.20q", bad)
 	}
 }
 
@@ -608,11 +533,8 @@ func TestCountAgreesWithRewriteLiterals(t *testing.T) {
 		for _, n := range c.literals {
 			kept += n
 		}
-		if c.values["akuity"] != want.values || kept != want.kept {
-			t.Errorf("count(%q) = %v, want %d values, %d kept", text, c, want.values, want.kept)
-		}
-		if got := strings.Count(rewrite(text, reps, lits), "{{ .org }}"); got != want.values {
-			t.Errorf("rewrite(%q) replaced %d, want %d", text, got, want.values)
-		}
+		assert.Equal(t, want.values, c.values["akuity"], "count(%q) values", text)
+		assert.Equal(t, want.kept, kept, "count(%q) kept", text)
+		assert.Equal(t, want.values, strings.Count(rewrite(text, reps, lits), "{{ .org }}"), "rewrite(%q) replaced", text)
 	}
 }

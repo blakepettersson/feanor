@@ -1,12 +1,12 @@
 package packagelist_test
 
 import (
-	"errors"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/blakepettersson/feanor/internal/templates/packagelist"
@@ -57,18 +57,12 @@ func TestValidate(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			err := packagelist.Validate(tt.es)
 			if len(tt.want) == 0 {
-				if err != nil {
-					t.Fatalf("Validate = %v; want nil", err)
-				}
+				require.NoError(t, err)
 				return
 			}
-			if err == nil {
-				t.Fatalf("Validate = nil; want %q", tt.want)
-			}
+			require.Error(t, err, "want %q", tt.want)
 			for _, w := range tt.want {
-				if !strings.Contains(err.Error(), w) {
-					t.Errorf("Validate = %v; want it to mention %q", err, w)
-				}
+				assert.ErrorContains(t, err, w)
 			}
 		})
 	}
@@ -80,12 +74,8 @@ func TestValidateBoundsEntries(t *testing.T) {
 		name := "t" + strings.Repeat("a", i/26) + string(rune('a'+i%26))
 		es = append(es, packagelist.Entry{Template: name, Version: "1.0.0", Default: true, Ref: "ghcr.io/acme/" + name + ":1.0.0", Digest: storetest.Digest('1')})
 	}
-	if err := packagelist.Validate(es[:packagelist.MaxEntries]); err != nil {
-		t.Fatalf("%d entries: %v", packagelist.MaxEntries, err)
-	}
-	if err := packagelist.Validate(es); err == nil || !strings.Contains(err.Error(), "1001 entries; the limit is 1000") {
-		t.Errorf("%d entries: %v", len(es), err)
-	}
+	require.NoError(t, packagelist.Validate(es[:packagelist.MaxEntries]), "%d entries", packagelist.MaxEntries)
+	assert.ErrorContains(t, packagelist.Validate(es), "1001 entries; the limit is 1000", "%d entries", len(es))
 }
 
 func TestCheckWrite(t *testing.T) {
@@ -112,14 +102,10 @@ func TestCheckWrite(t *testing.T) {
 			tt.edit(&w)
 			err := packagelist.CheckWrite(w)
 			if tt.want == "" {
-				if err != nil {
-					t.Fatalf("CheckWrite = %v", err)
-				}
+				require.NoError(t, err, "CheckWrite")
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), tt.want) {
-				t.Errorf("CheckWrite = %v; want %q", err, tt.want)
-			}
+			assert.ErrorContains(t, err, tt.want, "CheckWrite")
 		})
 	}
 }
@@ -131,30 +117,22 @@ func TestNext(t *testing.T) {
 	}
 	r, err := packagelist.Next(2, w)
 	require.NoError(t, err)
-	if r.Number != 3 || r.BasedOn != 2 || r.Entries[0].Template != "api" {
-		t.Errorf("Next = %+v; want revision 3 based on 2, entries sorted", r)
-	}
-	if w.Entries[0].Template != "web" {
-		t.Error("Next sorted the caller's entries in place")
-	}
-	if _, err := packagelist.Next(3, w); !errors.Is(err, packagelist.ErrStale) {
-		t.Errorf("based on 2 after 3: %v; want ErrStale", err)
-	}
+	assert.Equal(t, int64(3), r.Number, "Next: want revision 3")
+	assert.Equal(t, int64(2), r.BasedOn, "Next: want based on 2")
+	assert.Equal(t, "api", r.Entries[0].Template, "Next: want entries sorted")
+	assert.Equal(t, "web", w.Entries[0].Template, "Next sorted the caller's entries in place")
+	_, err = packagelist.Next(3, w)
+	require.ErrorIs(t, err, packagelist.ErrStale, "based on 2 after 3")
 	rb := packagelist.Write{BasedOn: 2, Kind: packagelist.KindRollback, CreatedBy: "a", RolledBackTo: 3}
-	if _, err := packagelist.Next(2, rb); !errors.Is(err, packagelist.ErrNoRevision) {
-		t.Errorf("rollback to the future: %v; want ErrNoRevision", err)
-	}
+	_, err = packagelist.Next(2, rb)
+	assert.ErrorIs(t, err, packagelist.ErrNoRevision, "rollback to the future")
 }
 
 func TestImport(t *testing.T) {
 	got := packagelist.Import([]packagelist.Entry{e("web", "1.0.0", false), e("api", "2.0.0", false)})
 	want := []packagelist.Entry{e("api", "2.0.0", true), e("web", "1.0.0", true)}
-	if !slices.Equal(got, want) {
-		t.Errorf("Import = %+v; want %+v", got, want)
-	}
-	if err := packagelist.Validate(got); err != nil {
-		t.Errorf("Import's list is invalid: %v", err)
-	}
+	assert.Equal(t, want, got, "Import")
+	assert.NoError(t, packagelist.Validate(got), "Import's list is invalid")
 }
 
 func TestAdd(t *testing.T) {
@@ -190,15 +168,9 @@ func TestAdd(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ed := packagelist.Add(cur, tt.add)
 			got, warns := ed.Entries, ed.Warnings
-			if !slices.Equal(got, tt.want) {
-				t.Errorf("Add = %+v\nwant  %+v", got, tt.want)
-			}
-			if len(warns) != tt.wantWarns {
-				t.Errorf("warnings = %q; want %d", warns, tt.wantWarns)
-			}
-			if err := packagelist.Validate(got); err != nil {
-				t.Errorf("Add's list is invalid: %v", err)
-			}
+			assert.Equal(t, tt.want, got, "Add")
+			assert.Len(t, warns, tt.wantWarns, "warnings")
+			assert.NoError(t, packagelist.Validate(got), "Add's list is invalid")
 		})
 	}
 }
@@ -222,20 +194,15 @@ func TestRemove(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := packagelist.Remove(cur, tt.template, tt.version)
 			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Errorf("Remove err = %v; want %q", err, tt.wantErr)
-				}
+				require.ErrorContains(t, err, tt.wantErr, "Remove")
 				return
 			}
 			require.NoError(t, err)
-			if !slices.Equal(got, tt.want) {
-				t.Errorf("Remove = %+v; want %+v", got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "Remove")
 		})
 	}
-	if _, err := packagelist.Remove(cur, "cli", ""); !errors.Is(err, packagelist.ErrNotListed) {
-		t.Errorf("Remove unlisted: %v; want ErrNotListed", err)
-	}
+	_, err := packagelist.Remove(cur, "cli", "")
+	assert.ErrorIs(t, err, packagelist.ErrNotListed, "Remove unlisted")
 }
 
 func TestSetDefault(t *testing.T) {
@@ -243,38 +210,30 @@ func TestSetDefault(t *testing.T) {
 	ed, err := packagelist.SetDefault(cur, "web", "1.0.0")
 	require.NoError(t, err)
 	got, warns := ed.Entries, ed.Warnings
-	if want := []packagelist.Entry{e("web", "2.0.0", false), e("web", "1.0.0", true)}; !slices.Equal(got, want) {
-		t.Errorf("SetDefault = %+v; want %+v", got, want)
+	assert.Equal(t, []packagelist.Entry{e("web", "2.0.0", false), e("web", "1.0.0", true)}, got, "SetDefault")
+	if assert.Len(t, warns, 1, "warnings: want the older default noted") {
+		assert.Contains(t, warns[0], "older 1.0.0", "warnings: want the older default noted")
 	}
-	if len(warns) != 1 || !strings.Contains(warns[0], "older 1.0.0") {
-		t.Errorf("warnings = %q; want the older default noted", warns)
-	}
-	if ed, _ := packagelist.SetDefault(got, "web", "2.0.0"); len(ed.Warnings) != 0 {
-		t.Errorf("moving to a newer default warned: %q", ed.Warnings)
-	}
+	newer, _ := packagelist.SetDefault(got, "web", "2.0.0")
+	assert.Empty(t, newer.Warnings, "moving to a newer default warned")
 	// A version is found however it is spelt.
-	if ed, err := packagelist.SetDefault(cur, "web", "v1.0"); err != nil || !ed.Entries[1].Default {
-		t.Errorf("SetDefault(web@v1.0) = %+v, %v; want 1.0.0 the default", ed.Entries, err)
-	} else if len(ed.Warnings) != 1 || !strings.Contains(ed.Warnings[0], "older 1.0.0") {
-		t.Errorf("SetDefault(web@v1.0) warnings = %q; want the listed spelling, older 1.0.0", ed.Warnings)
+	respelt, err := packagelist.SetDefault(cur, "web", "v1.0")
+	require.NoError(t, err, "SetDefault(web@v1.0)")
+	if assert.True(t, respelt.Entries[1].Default, "SetDefault(web@v1.0) = %+v; want 1.0.0 the default", respelt.Entries) && assert.Len(t, respelt.Warnings, 1, "SetDefault(web@v1.0) warnings") {
+		assert.Contains(t, respelt.Warnings[0], "older 1.0.0", "SetDefault(web@v1.0) warnings: want the listed spelling")
 	}
 	for _, tc := range [][2]string{{"web", "3.0.0"}, {"cli", "1.0.0"}} {
-		if _, err := packagelist.SetDefault(cur, tc[0], tc[1]); !errors.Is(err, packagelist.ErrNotListed) {
-			t.Errorf("SetDefault(%s@%s) err = %v; want ErrNotListed", tc[0], tc[1], err)
-		}
+		_, err := packagelist.SetDefault(cur, tc[0], tc[1])
+		assert.ErrorIs(t, err, packagelist.ErrNotListed, "SetDefault(%s@%s)", tc[0], tc[1])
 	}
 }
 
 func TestRollback(t *testing.T) {
 	r := packagelist.Revision{Entries: []packagelist.Entry{e("web", "1.0.0", true), e("api", "1.0.0", true)}}
 	got := packagelist.Rollback(r)
-	if !slices.Equal(got, []packagelist.Entry{e("api", "1.0.0", true), e("web", "1.0.0", true)}) {
-		t.Errorf("Rollback = %+v", got)
-	}
+	assert.Equal(t, []packagelist.Entry{e("api", "1.0.0", true), e("web", "1.0.0", true)}, got, "Rollback")
 	got[0].Ref = "x"
-	if r.Entries[1].Ref == "x" {
-		t.Error("Rollback shares the restored revision's entries")
-	}
+	assert.NotEqual(t, "x", r.Entries[1].Ref, "Rollback shares the restored revision's entries")
 }
 
 // Writes find a listed version however it is spelt, so they can't list one
@@ -283,76 +242,61 @@ func TestVersionSpellings(t *testing.T) {
 	cur := []packagelist.Entry{e("web", "2.0.0", true), e("web", "1.0.0", false)}
 	respelt := packagelist.Entry{Template: "web", Version: "v1.0.0", Ref: "ghcr.io/acme/templates/web:v1.0.0", Digest: storetest.Digest('9')}
 	ed := packagelist.Add(cur, respelt)
-	if len(ed.Entries) != 2 || packagelist.Validate(ed.Entries) != nil {
-		t.Errorf("Add(web@v1.0.0) = %+v; want 1.0.0 replaced, a valid list", ed.Entries)
-	}
+	assert.Len(t, ed.Entries, 2, "Add(web@v1.0.0): want 1.0.0 replaced")
+	require.NoError(t, packagelist.Validate(ed.Entries), "Add(web@v1.0.0): want a valid list")
 	got, err := packagelist.Remove(cur, "web", "1.0")
-	if err != nil || len(got) != 1 || got[0].Version != "2.0.0" {
-		t.Errorf("Remove(web@1.0) = %+v, %v; want only 2.0.0 left", got, err)
+	if assert.NoError(t, err, "Remove(web@1.0)") && assert.Len(t, got, 1, "Remove(web@1.0): want only 2.0.0 left") {
+		assert.Equal(t, "2.0.0", got[0].Version, "Remove(web@1.0): want only 2.0.0 left")
 	}
 	same := respelt
 	same.Ref, same.Digest = e("web", "1.0.0", false).Ref, e("web", "1.0.0", false).Digest
-	if w := packagelist.Dropped(cur, []packagelist.Entry{e("web", "2.0.0", true), same}); len(w) != 0 {
-		t.Errorf("Dropped after only a respelling = %q", w)
-	}
+	assert.Empty(t, packagelist.Dropped(cur, []packagelist.Entry{e("web", "2.0.0", true), same}), "Dropped after only a respelling")
 	// Respelt on another build: the old build is no longer listed.
-	if w := packagelist.Dropped(cur, []packagelist.Entry{e("web", "2.0.0", true), respelt}); len(w) != 1 || !strings.Contains(w[0], "moves from build") {
-		t.Errorf("Dropped after a new build = %q; want the old build noted", w)
+	w := packagelist.Dropped(cur, []packagelist.Entry{e("web", "2.0.0", true), respelt})
+	if assert.Len(t, w, 1, "Dropped after a new build: want the old build noted") {
+		assert.Contains(t, w[0], "moves from build", "Dropped after a new build: want the old build noted")
 	}
-	if !packagelist.Equal(cur, []packagelist.Entry{e("web", "2.0.0", true), same}) {
-		t.Error("a list that only respells a version isn't Equal")
-	}
-	if d := packagelist.Diff(cur, []packagelist.Entry{e("web", "2.0.0", true), func() packagelist.Entry {
+	assert.True(t, packagelist.Equal(cur, []packagelist.Entry{e("web", "2.0.0", true), same}), "a list that only respells a version isn't Equal")
+	d := packagelist.Diff(cur, []packagelist.Entry{e("web", "2.0.0", true), func() packagelist.Entry {
 		x := respelt
 		x.Digest = e("web", "1.0.0", false).Digest
 		x.Ref = e("web", "1.0.0", false).Ref
 		return x
-	}()}); len(d) != 0 {
-		t.Errorf("Diff after only a respelling = %+v", d)
-	}
+	}()})
+	assert.Empty(t, d, "Diff after only a respelling")
 }
 
 func TestDropped(t *testing.T) {
 	cur := []packagelist.Entry{e("web", "2.0.0", true), e("web", "1.0.0", false), e("api", "1.0.0", true)}
 	next := []packagelist.Entry{e("web", "2.0.0", true), e("api", "1.1.0", true)}
 	warns := packagelist.Dropped(cur, next)
-	if len(warns) != 2 || !strings.Contains(warns[0], "web@1.0.0") || !strings.Contains(warns[1], "api@1.0.0") {
-		t.Errorf("Dropped = %q; want web@1.0.0 and api@1.0.0", warns)
+	if assert.Len(t, warns, 2, "Dropped: want web@1.0.0 and api@1.0.0") {
+		assert.Contains(t, warns[0], "web@1.0.0", "Dropped")
+		assert.Contains(t, warns[1], "api@1.0.0", "Dropped")
 	}
-	if w := packagelist.Dropped(cur, cur); len(w) != 0 {
-		t.Errorf("Dropped(same) = %q", w)
-	}
+	assert.Empty(t, packagelist.Dropped(cur, cur), "Dropped(same)")
 	// A tag pinned to the build it already served drops nothing.
 	pinned := slices.Clone(cur)
 	pinned[1].Ref += "@" + pinned[1].Digest
-	if w := packagelist.Dropped(cur, pinned); len(w) != 0 {
-		t.Errorf("Dropped(same build, pinned ref) = %q", w)
-	}
+	assert.Empty(t, packagelist.Dropped(cur, pinned), "Dropped(same build, pinned ref)")
 	// Only a remove revokes, so a template dropped whole is warned about too.
-	if w := packagelist.Dropped(cur, next[:1]); len(w) != 2 || !strings.Contains(w[1], "api@1.0.0") {
-		t.Errorf("Dropped(api gone) = %q; want web@1.0.0 and api@1.0.0", w)
+	w := packagelist.Dropped(cur, next[:1])
+	if assert.Len(t, w, 2, "Dropped(api gone): want web@1.0.0 and api@1.0.0") {
+		assert.Contains(t, w[1], "api@1.0.0", "Dropped(api gone)")
 	}
 }
 
 func TestEqual(t *testing.T) {
 	a := []packagelist.Entry{e("web", "1.0.0", true), e("api", "1.0.0", true)}
 	b := []packagelist.Entry{e("api", "1.0.0", true), e("web", "1.0.0", true)}
-	if !packagelist.Equal(a, b) {
-		t.Error("same entries in another order aren't Equal")
-	}
+	assert.True(t, packagelist.Equal(a, b), "same entries in another order aren't Equal")
 	b[0].Digest = storetest.Digest('z')
-	if packagelist.Equal(a, b) {
-		t.Error("another digest is Equal")
-	}
-	if a[0].Template != "web" {
-		t.Error("Equal sorted its argument in place")
-	}
+	assert.False(t, packagelist.Equal(a, b), "another digest is Equal")
+	assert.Equal(t, "web", a[0].Template, "Equal sorted its argument in place")
 	// A version listed twice, however spelt, is a different (invalid) list.
 	twice := e("web", "1.0.0", true)
 	twice.Version = "v1.0"
-	if packagelist.Equal(a, append(slices.Clone(a), twice)) {
-		t.Error("a list repeating a version is Equal to one listing it once")
-	}
+	assert.False(t, packagelist.Equal(a, append(slices.Clone(a), twice)), "a list repeating a version is Equal to one listing it once")
 }
 
 func TestDiff(t *testing.T) {
@@ -366,21 +310,18 @@ func TestDiff(t *testing.T) {
 		ops = append(ops, c.Template+"@"+c.Version+" "+c.Op)
 	}
 	want := []string{"api@1.0.0 changed", "new@1.0.0 added", "old@1.0.0 removed", "web@2.0.0 undefault", "web@1.0.0 default"}
-	if !slices.Equal(ops, want) {
-		t.Errorf("Diff = %q\nwant   %q", ops, want)
-	}
-	if d := packagelist.Diff(cur, cur); len(d) != 0 {
-		t.Errorf("Diff(same) = %+v", d)
-	}
+	assert.Equal(t, want, ops, "Diff")
+	assert.Empty(t, packagelist.Diff(cur, cur), "Diff(same)")
 	// The digests stand beside the refs whatever the change.
 	for _, c := range got {
-		if c.From != "" && c.FromDigest == "" || c.To != "" && c.ToDigest == "" {
-			t.Errorf("%s@%s %s: digests %q -> %q; want one beside each ref", c.Template, c.Version, c.Op, c.FromDigest, c.ToDigest)
+		if c.From != "" {
+			assert.NotEmpty(t, c.FromDigest, "%s@%s %s: want a digest beside each ref", c.Template, c.Version, c.Op)
+		}
+		if c.To != "" {
+			assert.NotEmpty(t, c.ToDigest, "%s@%s %s: want a digest beside each ref", c.Template, c.Version, c.Op)
 		}
 	}
-	if got[0].FromDigest == got[0].ToDigest {
-		t.Errorf("a moved build's digests are both %s", got[0].FromDigest)
-	}
+	assert.NotEqual(t, got[0].FromDigest, got[0].ToDigest, "a moved build's digests are both the same")
 }
 
 func TestCanAdd(t *testing.T) {
@@ -389,30 +330,16 @@ func TestCanAdd(t *testing.T) {
 		x := e("web", "1."+strconv.Itoa(i)+".0", i == 0)
 		cur = append(cur, x)
 	}
-	if err := packagelist.CanAdd(cur, "web", "2.0.0"); err == nil || !strings.Contains(err.Error(), "already lists 10 versions") {
-		t.Errorf("an 11th version: %v", err)
-	}
-	if err := packagelist.CanAdd(cur, "web", "v1.3"); err != nil {
-		t.Errorf("replacing a listed version: %v", err)
-	}
-	if err := packagelist.CanAdd(cur, "api", "1.0.0"); err != nil {
-		t.Errorf("another template: %v", err)
-	}
-	if err := packagelist.CanAdd(nil, "web", "latest"); err == nil {
-		t.Error("a version that isn't semver was accepted")
-	}
+	require.ErrorContains(t, packagelist.CanAdd(cur, "web", "2.0.0"), "already lists 10 versions", "an 11th version")
+	require.NoError(t, packagelist.CanAdd(cur, "web", "v1.3"), "replacing a listed version")
+	require.NoError(t, packagelist.CanAdd(cur, "api", "1.0.0"), "another template")
+	require.Error(t, packagelist.CanAdd(nil, "web", "latest"), "a version that isn't semver was accepted")
 	long := "1.0.0-" + strings.Repeat("a", packagelist.MaxVersionBytes)
-	if err := packagelist.CanAdd(nil, "web", long); err == nil || !strings.Contains(err.Error(), "bytes") {
-		t.Errorf("a version over the limit: %v", err)
-	}
+	require.ErrorContains(t, packagelist.CanAdd(nil, "web", long), "bytes", "a version over the limit")
 	full := make([]packagelist.Entry, packagelist.MaxEntries)
 	for i := range full {
 		full[i] = e("t"+strconv.Itoa(i), "1.0.0", true)
 	}
-	if err := packagelist.CanAdd(full, "web", "1.0.0"); err == nil || !strings.Contains(err.Error(), "entries") {
-		t.Errorf("an entry past MaxEntries: %v", err)
-	}
-	if err := packagelist.CanAdd(full, "t0", "1.0"); err != nil {
-		t.Errorf("replacing an entry in a full list: %v", err)
-	}
+	require.ErrorContains(t, packagelist.CanAdd(full, "web", "1.0.0"), "entries", "an entry past MaxEntries")
+	assert.NoError(t, packagelist.CanAdd(full, "t0", "1.0"), "replacing an entry in a full list")
 }

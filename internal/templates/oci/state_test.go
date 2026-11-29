@@ -2,12 +2,12 @@ package oci
 
 import (
 	"errors"
-	"slices"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/opencontainers/go-digest"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/blakepettersson/feanor/internal/templates"
 )
@@ -23,9 +23,7 @@ func tpl(name, version, contentDigest string) *templates.Template {
 func ref(t *testing.T, raw string) reference {
 	t.Helper()
 	r := parseRef(raw)
-	if r.parseErr != nil {
-		t.Fatal(r.parseErr)
-	}
+	require.NoError(t, r.parseErr)
 	r.def = true
 	return r
 }
@@ -39,15 +37,10 @@ func TestRevoked(t *testing.T) {
 	installed := map[string]bool{"go-service": true, "python-service": true, "removed": true, "typo": true}
 	gone, now := revoked(installed, refs)
 	// No longer configured, or named only by a ref that doesn't parse.
-	if want := []string{"removed", "typo"}; !slices.Equal(gone, want) {
-		t.Errorf("gone = %v, want %v", gone, want)
-	}
-	if len(now) != 2 || !now["go-service"] || !now["python-service"] {
-		t.Errorf("installed now = %v", now)
-	}
-	if gone, _ := revoked(now, refs); len(gone) != 0 {
-		t.Errorf("nothing changed, yet %v revoked", gone)
-	}
+	assert.Equal(t, []string{"removed", "typo"}, gone)
+	assert.Equal(t, map[string]bool{"go-service": true, "python-service": true}, now, "installed now")
+	gone, _ = revoked(now, refs)
+	assert.Empty(t, gone, "nothing changed, yet revoked")
 }
 
 func TestDue(t *testing.T) {
@@ -67,9 +60,7 @@ func TestDue(t *testing.T) {
 		{"from the disk cache, due", entry{tpl: built, stale: true, next: now}, true},
 		{"from the disk cache, retry not due", entry{tpl: built, stale: true, next: now.Add(time.Second)}, false},
 	} {
-		if got := due(tc.e, now); got != tc.want {
-			t.Errorf("%s: due = %v, want %v", tc.name, got, tc.want)
-		}
+		assert.Equal(t, tc.want, due(tc.e, now), "%s: due", tc.name)
 	}
 }
 
@@ -98,9 +89,8 @@ func TestAfterFetch(t *testing.T) {
 		{"stale without a build", entry{}, nil, staleError{boom}, false, false, entry{err: staleError{boom}, next: now.Add(errorRetry)}, noteUnavailable},
 	} {
 		got, note := afterFetch(tc.e, tc.tpl, tc.err, tc.pinned, tc.shuttingDown, now)
-		if got != tc.want || note != tc.note {
-			t.Errorf("%s: %+v, %v; want %+v, %v", tc.name, got, note, tc.want, tc.note)
-		}
+		assert.Equal(t, tc.want, got, "%s", tc.name)
+		assert.Equal(t, tc.note, note, "%s: note", tc.name)
 	}
 }
 
@@ -121,15 +111,10 @@ func TestNextWake(t *testing.T) {
 	}
 	// A bad ref has no entry. The earliest is neither first nor last, so only
 	// a minimum finds it.
-	if got := nextWake([]reference{cached, failed, loaded, bad, pin}, current); !got.Equal(now.Add(30 * time.Second)) {
-		t.Errorf("next = %v, want the failed tag's retry", got)
-	}
-	if got := nextWake([]reference{loaded, cached}, current); !got.Equal(now.Add(2 * time.Minute)) {
-		t.Errorf("next = %v, want the cached build's retry", got)
-	}
-	if got := nextWake([]reference{loaded}, current); !got.IsZero() {
-		t.Errorf("only a loaded build: next = %v, want none", got)
-	}
+	assert.WithinDuration(t, now.Add(30*time.Second), nextWake([]reference{cached, failed, loaded, bad, pin}, current), 0, "want the failed tag's retry")
+	assert.WithinDuration(t, now.Add(2*time.Minute), nextWake([]reference{loaded, cached}, current), 0, "want the cached build's retry")
+	got := nextWake([]reference{loaded}, current)
+	assert.True(t, got.IsZero(), "only a loaded build: next = %v, want none", got)
 }
 
 func TestView(t *testing.T) {
@@ -146,47 +131,41 @@ func TestView(t *testing.T) {
 	current := map[string]*entry{pyTag.key(): {tpl: py}, pyPin.key(): {tpl: py}}
 	previous := map[string]*templates.Template{"go-service": v1}
 	p := view([]reference{pyTag, promoted, pyPin, bad}, current, previous)
-	if want := []*templates.Template{v1, py}; !slices.Equal(p.view, want) {
-		t.Errorf("view = %v, want the previous go-service and python-service once", p.view)
+	assert.Equal(t, []*templates.Template{v1, py}, p.view, "want the previous go-service and python-service once")
+	if assert.Len(t, p.errs, 1) {
+		assert.EqualError(t, p.errs[0], "bad ref")
 	}
-	if len(p.errs) != 1 || p.errs[0].Error() != "bad ref" {
-		t.Errorf("errs = %v", p.errs)
-	}
-	if previous["go-service"] != v1 || len(previous) != 1 {
-		t.Errorf("view changed its input: %v", previous)
-	}
+	assert.Same(t, v1, previous["go-service"], "view changed its input")
+	assert.Len(t, previous, 1, "view changed its input")
 
 	// The new ref loads: it is served, and becomes the template's build.
 	current[promoted.key()] = &entry{tpl: v2}
 	p = view([]reference{promoted}, current, p.previous)
-	if !slices.Equal(p.view, []*templates.Template{v2}) || p.previous["go-service"] != v2 {
-		t.Errorf("after loading: view %v, previous %v", p.view, p.previous)
-	}
+	assert.Equal(t, []*templates.Template{v2}, p.view, "after loading")
+	assert.Same(t, v2, p.previous["go-service"], "after loading")
 
 	// A failed promotion is reported, and forgets the previous build, so
 	// moving the ref again can't bring it back.
 	failed := ref(t, "r.example/go-service:3.0.0")
 	current[failed.key()] = &entry{err: errors.New("no such tag")}
 	p = view([]reference{failed}, current, p.previous)
-	if len(p.view) != 0 || len(p.errs) != 1 || p.errs[0].Error() != "no such tag" {
-		t.Errorf("failed promotion: view %v, errs %v", p.view, p.errs)
+	assert.Empty(t, p.view, "failed promotion")
+	if assert.Len(t, p.errs, 1, "failed promotion") {
+		assert.EqualError(t, p.errs[0], "no such tag", "failed promotion")
 	}
-	if _, ok := p.previous["go-service"]; ok {
-		t.Errorf("a failed promotion kept the previous build: %v", p.previous)
-	}
+	assert.NotContains(t, p.previous, "go-service", "a failed promotion kept the previous build")
 
 	// A template with no previous build and an unloaded ref says it is
 	// still loading.
 	p = view([]reference{ref(t, "r.example/go-service:1.0.0")}, map[string]*entry{}, nil)
-	if len(p.view) != 0 || len(p.errs) != 1 || !strings.Contains(p.errs[0].Error(), "still loading") {
-		t.Errorf("first load: view %v, errs %v", p.view, p.errs)
+	assert.Empty(t, p.view, "first load")
+	if assert.Len(t, p.errs, 1, "first load") {
+		assert.ErrorContains(t, p.errs[0], "still loading", "first load")
 	}
 
 	// No previous builds at all: the first publish still records what it serves.
 	p = view([]reference{pyTag}, current, nil)
-	if p.previous["python-service"] != py {
-		t.Errorf("from nil previous: %v", p.previous)
-	}
+	assert.Same(t, py, p.previous["python-service"], "from nil previous")
 }
 
 // A template listing several versions: only the default keeps a previous
@@ -197,25 +176,24 @@ func TestViewVersions(t *testing.T) {
 	old.def = false
 	current := map[string]*entry{old.key(): {tpl: v1}, cur.key(): {tpl: v2}}
 	p := view([]reference{old, cur}, current, nil)
-	if !slices.Equal(p.view, []*templates.Template{v2, v1}) || p.defaults["svc"] != v2 {
-		t.Errorf("view %v, defaults %v; want both versions, 2.0.0 the default", p.view, p.defaults)
-	}
+	assert.Equal(t, []*templates.Template{v2, v1}, p.view, "want both versions")
+	assert.Same(t, v2, p.defaults["svc"], "want 2.0.0 the default")
 	// A new non-default version that hasn't loaded is reported loading, and
 	// doesn't take the default's previous build.
 	extra := ref(t, "r.example/svc:3.0.0")
 	extra.def = false
 	p = view([]reference{old, cur, extra}, current, p.previous)
-	if len(p.view) != 2 || len(p.errs) != 1 || !strings.Contains(p.errs[0].Error(), "3.0.0: still loading") || p.defaults["svc"] != v2 {
-		t.Errorf("unloaded extra version: view %v, errs %v, defaults %v", p.view, p.errs, p.defaults)
+	assert.Len(t, p.view, 2, "unloaded extra version")
+	if assert.Len(t, p.errs, 1, "unloaded extra version") {
+		assert.ErrorContains(t, p.errs[0], "3.0.0: still loading", "unloaded extra version")
 	}
+	assert.Same(t, v2, p.defaults["svc"], "unloaded extra version")
 	// The default moves to a version not loaded yet: the previous default
 	// is still what a bare name gets.
 	next := ref(t, "r.example/svc:4.0.0")
 	cur.def = false
 	p = view([]reference{old, cur, next}, current, p.previous)
-	if p.defaults["svc"] != v2 {
-		t.Errorf("default moving to an unloaded version: defaults %v; want the previous 2.0.0", p.defaults)
-	}
+	assert.Same(t, v2, p.defaults["svc"], "default moving to an unloaded version: want the previous 2.0.0")
 }
 
 func TestEvictions(t *testing.T) {
@@ -231,16 +209,10 @@ func TestEvictions(t *testing.T) {
 	// The entry holds the build as served from another repository, a copy.
 	current := map[string]*entry{"k": {tpl: fromRepository(cur, "registry.test/mirror/a")}, "failed": {}}
 	// Least recently used first, skipping the build a reference points at.
-	if got := evictions(builds, current, 2); !slices.Equal(got, []digest.Digest{"sha256:old", "sha256:middle"}) {
-		t.Errorf("evictions = %v", got)
-	}
-	if got := evictions(builds, current, 4); got != nil {
-		t.Errorf("within the limit: %v", got)
-	}
+	assert.Equal(t, []digest.Digest{"sha256:old", "sha256:middle"}, evictions(builds, current, 2))
+	assert.Nil(t, evictions(builds, current, 4), "within the limit")
 	// Builds in use are never dropped, even over the limit.
-	if got := evictions(map[digest.Digest]*build{"sha256:cur": builds["sha256:cur"]}, current, 0); got != nil {
-		t.Errorf("only an in-use build: %v", got)
-	}
+	assert.Nil(t, evictions(map[digest.Digest]*build{"sha256:cur": builds["sha256:cur"]}, current, 0), "only an in-use build")
 }
 
 func TestFollowedTag(t *testing.T) {
@@ -264,12 +236,11 @@ func TestFollowedTag(t *testing.T) {
 		{"dev", "1.2.0", false},
 	} {
 		err := followedTag(c.tag, c.version, "pin it")
-		if (err == nil) != c.ok {
-			t.Errorf("followedTag(%q, %q) = %v, want ok %v", c.tag, c.version, err, c.ok)
-		}
-		// Every refusal carries the caller's advice on pinning.
-		if err != nil && !strings.Contains(err.Error(), "pin it") {
-			t.Errorf("followedTag(%q, %q) = %v; want the pin advice in it", c.tag, c.version, err)
+		if c.ok {
+			assert.NoError(t, err, "followedTag(%q, %q)", c.tag, c.version)
+		} else {
+			// Every refusal carries the caller's advice on pinning.
+			assert.ErrorContains(t, err, "pin it", "followedTag(%q, %q)", c.tag, c.version)
 		}
 	}
 }

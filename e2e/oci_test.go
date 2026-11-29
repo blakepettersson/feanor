@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+
 	"github.com/stretchr/testify/require"
 
 	"github.com/jackc/pgx/v5"
@@ -32,15 +34,13 @@ func TestOCITemplatePackageFlow(t *testing.T) {
 	push := exec.CommandContext(ctx, feanorBin, "templates", "push",
 		filepath.Join(repoRoot, "templates", "go-service"), host+"/feanor/go-service:0.1")
 	out, err := push.CombinedOutput()
-	if err != nil {
-		t.Fatalf("templates push: %v\n%s", err, out)
-	}
+	require.NoError(t, err, "templates push:\n%s", out)
 	// "pushed go-service@0.4.0  sha256:<content>\n<repo>:0.1@sha256:<manifest>"
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	fields := strings.Fields(lines[0])
-	if len(lines) != 2 || len(fields) != 3 || !strings.HasPrefix(lines[1], host+"/feanor/go-service:0.1@sha256:") {
-		t.Fatalf("templates push output:\n%s", out)
-	}
+	require.Len(t, lines, 2, "templates push output:\n%s", out)
+	require.Len(t, fields, 3, "templates push output:\n%s", out)
+	require.True(t, strings.HasPrefix(lines[1], host+"/feanor/go-service:0.1@sha256:"), "templates push output:\n%s", out)
 	contentDigest, pinned := fields[2], lines[1]
 
 	dbURL, outDir := newDB(t), t.TempDir()
@@ -51,9 +51,9 @@ func TestOCITemplatePackageFlow(t *testing.T) {
 		}](t, cs, "list_templates", nil).Templates
 		// The content digest is the same as from the directory, so previews
 		// and answers.json don't depend on where the template came from.
-		if len(ts) != 1 || ts[0].Name != "go-service" || ts[0].Digest != contentDigest {
-			t.Fatalf("%s: list_templates = %+v, want go-service at %s", ref, ts, contentDigest)
-		}
+		require.Len(t, ts, 1, "%s: list_templates", ref)
+		require.Equal(t, "go-service", ts[0].Name, "%s: list_templates", ref)
+		require.Equal(t, contentDigest, ts[0].Digest, "%s: list_templates", ref)
 	}
 
 	cs := startStdioWith(t, dbURL, outDir, "--template-ref", pinned, "--allow-unsigned")
@@ -62,12 +62,9 @@ func TestOCITemplatePackageFlow(t *testing.T) {
 	created := call[struct {
 		Project projectOut `json:"project"`
 	}](t, cs, "create_project", map[string]any{"preview_id": pv.PreviewID}).Project
-	if created.Name != "from-oci" || created.TemplateDigest != contentDigest {
-		t.Errorf("create_project: %+v", created)
-	}
-	if _, err := os.Stat(filepath.Join(outDir, "from-oci", ".feanor", "answers.json")); err != nil {
-		t.Errorf("answers.json: %v", err)
-	}
+	assert.Equal(t, "from-oci", created.Name, "create_project")
+	assert.Equal(t, contentDigest, created.TemplateDigest, "create_project")
+	assert.FileExists(t, filepath.Join(outDir, "from-oci", ".feanor", "answers.json"))
 
 	// The audit record names the exact package, which the content digest
 	// alone can't: unsigned here, so no signer.
@@ -76,13 +73,11 @@ func TestOCITemplatePackageFlow(t *testing.T) {
 	defer func() { _ = conn.Close(ctx) }()
 	var repository, manifestDigest string
 	var signer *string
-	if err := conn.QueryRow(ctx, `SELECT details->>'package_repository', details->>'manifest_digest', details->>'signer'
-		FROM audit_log WHERE action = 'project.create'`).Scan(&repository, &manifestDigest, &signer); err != nil {
-		t.Fatal(err)
-	}
-	if repository != host+"/feanor/go-service" || !strings.HasSuffix(pinned, "@"+manifestDigest) || signer != nil {
-		t.Errorf("audit: repository %q, manifest digest %q, signer %v; pushed %s", repository, manifestDigest, signer, pinned)
-	}
+	require.NoError(t, conn.QueryRow(ctx, `SELECT details->>'package_repository', details->>'manifest_digest', details->>'signer'
+		FROM audit_log WHERE action = 'project.create'`).Scan(&repository, &manifestDigest, &signer))
+	assert.Equal(t, host+"/feanor/go-service", repository, "audit's repository")
+	assert.True(t, strings.HasSuffix(pinned, "@"+manifestDigest), "audit's manifest digest %q; pushed %s", manifestDigest, pinned)
+	assert.Nil(t, signer, "audit's signer")
 
 	// The disk cache: a server caches what it loads, and one started while
 	// the registry is unreachable serves the tag from there.
@@ -92,16 +87,16 @@ func TestOCITemplatePackageFlow(t *testing.T) {
 	call[struct {
 		Templates []templateOut `json:"templates"`
 	}](t, warm, "list_templates", nil)
-	if entries, err := filepath.Glob(filepath.Join(cacheDir, "feanor", "builds", "sha256-*", "entry.json")); err != nil || len(entries) != 1 {
-		t.Fatalf("cache entries %v, %v; want the one package", entries, err)
-	}
+	entries, err := filepath.Glob(filepath.Join(cacheDir, "feanor", "builds", "sha256-*", "entry.json"))
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "cache entries: want the one package")
 	require.NoError(t, reg.Stop(ctx, nil))
 	cold := startStdioWith(t, dbURL, outDir, "--template-ref", tagged, "--allow-unsigned", "--cache-dir", cacheDir)
 	ts := call[struct {
 		Templates []templateOut `json:"templates"`
 	}](t, cold, "list_templates", nil).Templates
-	if len(ts) != 1 || ts[0].Digest != contentDigest {
-		t.Errorf("with the registry down: list_templates = %+v; want go-service at %s from the cache", ts, contentDigest)
+	if assert.Len(t, ts, 1, "with the registry down: list_templates, want go-service from the cache") {
+		assert.Equal(t, contentDigest, ts[0].Digest, "with the registry down: list_templates, want go-service from the cache")
 	}
 }
 
@@ -130,38 +125,32 @@ func TestPushWritesPackagesAndKeepsVersions(t *testing.T) {
 	other := "ghcr.io/acme/feanor-templates/python-service:0.4.0"
 	require.NoError(t, os.WriteFile(pkg, []byte("# prod\npackages:\n  - ref: "+other+"\n"), 0o644))
 	out, err := push(tpl, "--packages", pkg)
-	if err != nil {
-		t.Fatalf("push: %v\n%s", err, out)
-	}
+	require.NoError(t, err, "push:\n%s", out)
 	pinned := strings.Split(strings.TrimSpace(out), "\n")[1]
 	want := "# prod\npackages:\n  - ref: " + other + "\n  - ref: " + pinned + "\n"
-	if b, err := os.ReadFile(pkg); err != nil || string(b) != want {
-		t.Errorf("packages file = %q, %v; want %q", b, err, want)
-	}
+	b, err := os.ReadFile(pkg)
+	require.NoError(t, err)
+	assert.Equal(t, want, string(b), "packages file")
 
 	// The same template again is fine; other content under its version isn't.
-	if out, err := push(tpl); err != nil || !strings.Contains(out, pinned) {
-		t.Errorf("same content again: %v\n%s", err, out)
-	}
+	out, err = push(tpl)
+	require.NoError(t, err, "same content again:\n%s", out)
+	assert.Contains(t, out, pinned, "same content again")
 	readme := filepath.Join(tpl, "files", "README.md.tmpl")
 	require.NoError(t, os.WriteFile(readme, []byte("# changed\n"), 0o644))
-	if out, err := push(tpl); err == nil || !strings.Contains(out, "a released version is never replaced") {
-		t.Errorf("other content, same version: %v\n%s", err, out)
-	}
-	if out, err := push(tpl, "--force", "--packages", pkg, "--tag-only"); err != nil {
-		t.Errorf("--force: %v\n%s", err, out)
-	}
+	out, err = push(tpl)
+	require.Error(t, err, "other content, same version:\n%s", out)
+	assert.Contains(t, out, "a released version is never replaced", "other content, same version")
+	out, err = push(tpl, "--force", "--packages", pkg, "--tag-only")
+	require.NoError(t, err, "--force:\n%s", out)
 	manifest, err := os.ReadFile(filepath.Join(tpl, "feanor.yaml"))
 	require.NoError(t, err)
 	version := regexp.MustCompile(`(?m)^version:\s*(\S+)`).FindSubmatch(manifest)
-	if version == nil {
-		t.Fatalf("no version in\n%s", manifest)
-	}
+	require.NotNil(t, version, "no version in\n%s", manifest)
 	// The template's entry is replaced, not added again.
 	want = "# prod\npackages:\n  - ref: " + other + "\n  - ref: " + repo + ":" + string(version[1]) + "\n"
-	if b, _ := os.ReadFile(pkg); string(b) != want {
-		t.Errorf("--tag-only: packages file = %q, want %q", b, want)
-	}
+	b, _ = os.ReadFile(pkg)
+	assert.Equal(t, want, string(b), "--tag-only: packages file")
 }
 
 // With a trust policy, an unsigned package is refused, and its reason
@@ -176,10 +165,9 @@ func TestTrustPolicyRefusesUnsignedPackage(t *testing.T) {
 	require.NoError(t, err)
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	ref := host + "/feanor/go-service:0.1"
-	if out, err := exec.CommandContext(ctx, feanorBin, "templates", "push",
-		filepath.Join(repoRoot, "templates", "go-service"), ref).CombinedOutput(); err != nil {
-		t.Fatalf("templates push: %v\n%s", err, out)
-	}
+	out, err := exec.CommandContext(ctx, feanorBin, "templates", "push",
+		filepath.Join(repoRoot, "templates", "go-service"), ref).CombinedOutput()
+	require.NoError(t, err, "templates push:\n%s", out)
 
 	// A copy of sigstore-go's public-good trusted root, so the test needs
 	// no network for TUF.
@@ -188,16 +176,13 @@ func TestTrustPolicyRefusesUnsignedPackage(t *testing.T) {
 	require.NoError(t, os.WriteFile(policy, []byte("signers:\n  - issuer: https://token.actions.githubusercontent.com\n    subjectRegExp: ^https://github\\.com/acme/\ntrustedRoot: "+trustedRoot+"\n"), 0o600))
 	cs := startStdioWith(t, newDB(t), t.TempDir(), "--template-ref", ref, "--trust-policy", policy)
 	msg := toolError(t, cs, "list_templates", nil)
-	if !strings.Contains(msg, "unsigned: no Sigstore bundle") {
-		t.Errorf("list_templates with an unsigned package: %q", msg)
-	}
+	assert.Contains(t, msg, "unsigned: no Sigstore bundle", "list_templates with an unsigned package")
 }
 
 // Without --trust-policy or --allow-unsigned, serve refuses to start rather
 // than choose for the operator whether packages are verified.
 func TestTemplateRefRequiresAMode(t *testing.T) {
 	out, err := exec.CommandContext(t.Context(), feanorBin, "serve", "--template-ref", "localhost:1/feanor/go-service:0.1").CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "need one of --trust-policy") {
-		t.Errorf("serve with neither --trust-policy nor --allow-unsigned: %v\n%s", err, out)
-	}
+	require.Error(t, err, "serve with neither --trust-policy nor --allow-unsigned:\n%s", out)
+	assert.Contains(t, string(out), "need one of --trust-policy", "serve with neither --trust-policy nor --allow-unsigned")
 }

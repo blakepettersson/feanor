@@ -86,9 +86,8 @@ func newDB(t *testing.T) string {
 	conn, err := pgx.Connect(ctx, adminURL)
 	require.NoError(t, err)
 	defer func() { _ = conn.Close(ctx) }()
-	if _, err := conn.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		t.Fatal(err)
-	}
+	_, err = conn.Exec(ctx, "CREATE DATABASE "+name)
+	require.NoError(t, err)
 	u, err := url.Parse(adminURL)
 	require.NoError(t, err)
 	u.Path = "/" + name

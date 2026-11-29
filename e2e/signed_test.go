@@ -3,10 +3,11 @@ package e2e
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
 
 	"github.com/stretchr/testify/require"
 
@@ -51,15 +52,11 @@ func TestSignedPackage(t *testing.T) {
 	defer func() { _ = conn.Close(t.Context()) }()
 	var recorded string
 	require.NoError(t, conn.QueryRow(t.Context(), `SELECT details->>'signer' FROM audit_log WHERE action = 'project.create'`).Scan(&recorded))
-	if !regexp.MustCompile(signer).MatchString(recorded) {
-		t.Errorf("audit signer %q doesn't match the trusted subject %s", recorded, signer)
-	}
+	assert.Regexp(t, signer, recorded, "audit signer doesn't match the trusted subject")
 
 	// Trusting someone else: the same package is refused.
 	other := startStdioWith(t, newDB(t), t.TempDir(), "--template-ref", ref, "--trust-policy", policy(`^https://github\.com/someone-else/`))
-	if msg := settledTemplates(t, other); !strings.Contains(msg, "no signature from a trusted signer") {
-		t.Errorf("package signed by an untrusted identity: %q", msg)
-	}
+	assert.Contains(t, settledTemplates(t, other), "no signature from a trusted signer", "package signed by an untrusted identity")
 }
 
 // settledTemplates returns list_templates' answer once the package has been

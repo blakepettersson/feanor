@@ -1,11 +1,11 @@
 package templates
 
 import (
-	"bytes"
 	"encoding/json"
 	"os"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -17,9 +17,7 @@ func TestSchemaFileIsCurrent(t *testing.T) {
 	require.NoError(t, err)
 	got, err := os.ReadFile("../../templates/feanor.schema.json")
 	require.NoError(t, err)
-	if !bytes.Equal(got, want) {
-		t.Error("templates/feanor.schema.json is out of date: run make schema")
-	}
+	assert.Equal(t, string(want), string(got), "templates/feanor.schema.json is out of date: run make schema")
 }
 
 // The schema and the loader must agree on every manifest here. Rules only the
@@ -86,8 +84,10 @@ func TestSchemaAgreesWithLoader(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, loadErr := ParseManifest([]byte(tc.manifest))
-			if (loadErr == nil) != tc.valid {
-				t.Fatalf("loader: err = %v, want valid=%v (fix the test case)", loadErr, tc.valid)
+			if tc.valid {
+				require.NoError(t, loadErr, "loader (fix the test case)")
+			} else {
+				require.Error(t, loadErr, "loader (fix the test case)")
 			}
 			var doc any
 			require.NoError(t, yaml.Unmarshal([]byte(tc.manifest), &doc))
@@ -96,8 +96,10 @@ func TestSchemaAgreesWithLoader(t *testing.T) {
 			var instance any
 			require.NoError(t, json.Unmarshal(b, &instance))
 			schemaErr := resolved.Validate(instance)
-			if (schemaErr == nil) != tc.valid {
-				t.Errorf("schema: err = %v, want valid=%v (the loader agrees with valid=%v)", schemaErr, tc.valid, tc.valid)
+			if tc.valid {
+				assert.NoError(t, schemaErr, "schema (the loader agrees it is valid)")
+			} else {
+				assert.Error(t, schemaErr, "schema (the loader agrees it is invalid)")
 			}
 		})
 	}

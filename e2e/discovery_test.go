@@ -3,7 +3,6 @@ package e2e
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -17,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
 
 	"github.com/stretchr/testify/require"
 
@@ -160,29 +161,28 @@ func TestDiscoverGitHub(t *testing.T) {
 	defer srv.Close()
 
 	out, err := discover(t, dbURL, srv.URL)
-	if err != nil {
-		t.Fatalf("first scan: %v\n%s", err, out)
-	}
-	if !strings.Contains(out, "github/acme: 4 listed, 4 read, 0 skipped, 0 linked, 0 gone, cost 3, complete") ||
-		!strings.Contains(out, "github/acme-labs: 2 listed, 2 read, 1 skipped, 0 linked, 0 gone, cost 1, complete") {
-		t.Errorf("first scan output:\n%s", out)
-	}
+	require.NoError(t, err, "first scan:\n%s", out)
+	assert.Contains(t, out, "github/acme: 4 listed, 4 read, 0 skipped, 0 linked, 0 gone, cost 3, complete", "first scan output")
+	assert.Contains(t, out, "github/acme-labs: 2 listed, 2 read, 1 skipped, 0 linked, 0 gone, cost 1, complete", "first scan output")
 	got := byName(t, s)
-	if p := got["billing"]; p.ID != "prj_mine" || p.Source != catalog.SourceFeanor || p.ExternalID != strings.TrimPrefix(srv.URL, "http://")+":R_1" ||
-		p.Namespace != "acme" || p.Description != "billing service" || p.Owner != "ledger-team" || p.TemplateVersion != "1.1.0" || p.TemplateDigest != "sha256:y" {
-		t.Errorf("Feanor's billing after discovery = %+v", p)
-	}
-	if p := got["api"]; p.Namespace != "acme" || p.Source != catalog.SourceDiscovered || p.Language != "Go" {
-		t.Errorf("api = %+v", p)
-	}
-	if _, ok := got["billing-fork"]; ok || len(got) != 5 {
-		t.Errorf("projects = %v", slices.Sorted(maps.Keys(got)))
-	}
+	billing := got["billing"]
+	assert.Equal(t, "prj_mine", billing.ID, "Feanor's billing after discovery")
+	assert.Equal(t, catalog.SourceFeanor, billing.Source, "Feanor's billing after discovery")
+	assert.Equal(t, strings.TrimPrefix(srv.URL, "http://")+":R_1", billing.ExternalID, "Feanor's billing after discovery")
+	assert.Equal(t, "acme", billing.Namespace, "Feanor's billing after discovery")
+	assert.Equal(t, "billing service", billing.Description, "Feanor's billing after discovery")
+	assert.Equal(t, "ledger-team", billing.Owner, "Feanor's billing after discovery")
+	assert.Equal(t, "1.1.0", billing.TemplateVersion, "Feanor's billing after discovery")
+	assert.Equal(t, "sha256:y", billing.TemplateDigest, "Feanor's billing after discovery")
+	api := got["api"]
+	assert.Equal(t, "acme", api.Namespace, "api")
+	assert.Equal(t, catalog.SourceDiscovered, api.Source, "api")
+	assert.Equal(t, "Go", api.Language, "api")
+	assert.NotContains(t, got, "billing-fork", "projects")
+	assert.Len(t, got, 5, "projects = %v", slices.Sorted(maps.Keys(got)))
 	cs, _ := s.Claims(ctx, "prj_mine")
-	if summary(cs) != "archived/github.repo description/github.repo head/github.repo language/github.repo name/github.repo name/feanor "+
-		"owner/github.codeowners owner/feanor owners_by_path/github.codeowners repo_url/github.repo repo_url/feanor template/github.answers template/feanor" {
-		t.Errorf("billing's claims = %s", summary(cs))
-	}
+	assert.Equal(t, "archived/github.repo description/github.repo head/github.repo language/github.repo name/github.repo name/feanor "+
+		"owner/github.codeowners owner/feanor owners_by_path/github.codeowners repo_url/github.repo repo_url/feanor template/github.answers template/feanor", summary(cs), "billing's claims")
 
 	// Renamed, archived and deleted on GitHub.
 	apiID := got["api"].ID
@@ -198,47 +198,37 @@ func TestDiscoverGitHub(t *testing.T) {
 		r["name"], r["url"] = "billing", "https://github.com/acme-labs/billing"
 		return true
 	})
-	if out, err := discover(t, dbURL, srv.URL); err != nil {
-		t.Fatalf("second scan: %v\n%s", err, out)
-	}
+	out, err = discover(t, dbURL, srv.URL)
+	require.NoError(t, err, "second scan:\n%s", out)
 	got = byName(t, s)
-	if p := got["api-gateway"]; p.ID != apiID || p.RepoURL != "https://github.com/acme/api-gateway" {
-		t.Errorf("renamed api = %+v", p)
-	}
+	assert.Equal(t, apiID, got["api-gateway"].ID, "renamed api")
+	assert.Equal(t, "https://github.com/acme/api-gateway", got["api-gateway"].RepoURL, "renamed api")
 	// The rename freed "api", so acme-labs' is recorded now.
-	if p := got["api"]; p.Namespace != "acme-labs" {
-		t.Errorf("api after the rename = %+v", p)
-	}
-	if got["old-svc"].State != catalog.StateArchived || got["secret"].State != "" {
-		t.Errorf("old-svc %q, secret %q", got["old-svc"].State, got["secret"].State)
-	}
+	assert.Equal(t, "acme-labs", got["api"].Namespace, "api after the rename = %+v", got["api"])
+	assert.Equal(t, catalog.StateArchived, got["old-svc"].State, "old-svc")
+	assert.Empty(t, got["secret"].State, "secret")
 
 	// A scan that ends early marks nothing, and says so.
 	f.failOrg, f.failPage = "acme", 2
 	out, err = discover(t, dbURL, srv.URL)
-	if err == nil || !strings.Contains(out, "github/acme: 2 listed, 0 read, 0 skipped, 0 linked, 0 gone, cost 1, incomplete") {
-		t.Errorf("partial scan: %v\n%s", err, out)
-	}
-	if byName(t, s)["secret"].State != "" {
-		t.Error("secret marked gone on an incomplete scan")
-	}
+	require.Error(t, err, "partial scan:\n%s", out)
+	assert.Contains(t, out, "github/acme: 2 listed, 0 read, 0 skipped, 0 linked, 0 gone, cost 1, incomplete", "partial scan")
+	assert.Empty(t, byName(t, s)["secret"].State, "secret marked gone on an incomplete scan")
 
 	f.failOrg = ""
-	if out, err := discover(t, dbURL, srv.URL); err != nil || !strings.Contains(out, "github/acme: 3 listed, 0 read, 0 skipped, 0 linked, 1 gone") {
-		t.Errorf("fourth scan: %v\n%s", err, out)
+	out, err = discover(t, dbURL, srv.URL)
+	require.NoError(t, err, "fourth scan:\n%s", out)
+	assert.Contains(t, out, "github/acme: 3 listed, 0 read, 0 skipped, 0 linked, 1 gone", "fourth scan")
+	assert.Equal(t, catalog.StateGone, byName(t, s)["secret"].State, "secret after two complete scans without it")
+	list, _ := s.ListProjects(ctx, catalog.Filter{Name: "secret"})
+	assert.Empty(t, list, "a gone project is listed by default")
+	list, _ = s.ListProjects(ctx, catalog.Filter{Name: "billing"})
+	if assert.Len(t, list, 1, "billing") {
+		assert.Empty(t, list[0].State, "billing")
 	}
-	if p := byName(t, s)["secret"]; p.State != catalog.StateGone {
-		t.Errorf("secret after two complete scans without it = %+v", p)
-	}
-	if list, _ := s.ListProjects(ctx, catalog.Filter{Name: "secret"}); len(list) != 0 {
-		t.Errorf("a gone project is listed by default: %+v", list)
-	}
-	if list, _ := s.ListProjects(ctx, catalog.Filter{Name: "billing"}); len(list) != 1 || list[0].State != "" {
-		t.Errorf("billing = %+v", list)
-	}
-	if p := byName(t, s)["tools"]; p.State != "" || p.Namespace != "acme-labs" {
-		t.Errorf("tools, renamed to a taken name = %+v", p)
-	}
+	tools := byName(t, s)["tools"]
+	assert.Empty(t, tools.State, "tools, renamed to a taken name")
+	assert.Equal(t, "acme-labs", tools.Namespace, "tools, renamed to a taken name")
 }
 
 // A scan that records a repository between Feanor creating it and
@@ -250,24 +240,23 @@ func TestPostgresAbsorbsOwnRepository(t *testing.T) {
 	require.NoError(t, err)
 	url, _ := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrRepoURL, "https://github.com/acme/payments")
 	desc, _ := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrDescription, "Payments")
-	if _, err := s.Observe(ctx, []catalog.Observation{{ExternalID: "github.com:R_1", Namespace: "acme", Sources: []string{catalog.FromGitHubRepo}, Claims: []catalog.Claim{desc, name, url}}}, time.Now()); err != nil {
-		t.Fatal(err)
-	}
+	_, err = s.Observe(ctx, []catalog.Observation{{ExternalID: "github.com:R_1", Namespace: "acme", Sources: []string{catalog.FromGitHubRepo}, Claims: []catalog.Claim{desc, name, url}}}, time.Now())
+	require.NoError(t, err)
 	created := project("prj_mine", "payments", "team-pay", "go-service", "1.0.0", 0)
 	created.RepoURL = "https://github.com/acme/payments"
 	require.NoError(t, s.PutProject(ctx, created), "registering the repository discovery saw first")
 	all, _ := s.ListProjects(ctx, catalog.Filter{IncludeGone: true})
-	if len(all) != 1 || all[0].ID != "prj_mine" || all[0].ExternalID != "github.com:R_1" || all[0].Namespace != "acme" || all[0].Description != "Payments" {
-		t.Errorf("projects = %+v", all)
+	if assert.Len(t, all, 1, "projects") {
+		assert.Equal(t, "prj_mine", all[0].ID, "projects")
+		assert.Equal(t, "github.com:R_1", all[0].ExternalID, "projects")
+		assert.Equal(t, "acme", all[0].Namespace, "projects")
+		assert.Equal(t, "Payments", all[0].Description, "projects")
 	}
-	if cs, _ := s.Claims(ctx, "prj_mine"); summary(cs) != "description/github.repo name/github.repo name/feanor owner/feanor repo_url/github.repo repo_url/feanor template/feanor" {
-		t.Errorf("claims = %s", summary(cs))
-	}
+	cs, _ := s.Claims(ctx, "prj_mine")
+	assert.Equal(t, "description/github.repo name/github.repo name/feanor owner/feanor repo_url/github.repo repo_url/feanor template/feanor", summary(cs), "claims")
 	other := project("prj_other", "payments", "x", "go-service", "1.0.0", 0)
 	other.RepoURL = "https://github.com/acme-labs/payments"
-	if err := s.PutProject(ctx, other); !errors.Is(err, catalog.ErrConflict) {
-		t.Errorf("a different repository's name: %v", err)
-	}
+	require.ErrorIs(t, s.PutProject(ctx, other), catalog.ErrConflict, "a different repository's name")
 }
 
 // A draft expires by the page's time throughout Observe: one expired by
@@ -278,22 +267,21 @@ func TestPostgresObserveExpiresDraftsByPageTime(t *testing.T) {
 	dbURL := newDB(t)
 	s := openStore(t, dbURL)
 	expires := time.Now().Add(time.Hour)
-	if err := s.PutProject(ctx, catalog.Project{
+	require.NoError(t, s.PutProject(ctx, catalog.Project{
 		ID: "prj_draft", Name: "ledger", Owner: "payments", Source: catalog.SourceFeanor,
 		State: catalog.StateClient, DraftExpiresAt: &expires,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}))
 	name, _ := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrName, "ledger")
 	url, _ := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrRepoURL, "https://github.com/acme/ledger")
 	res, err := s.Observe(ctx, []catalog.Observation{{ExternalID: "github.com:R_1", Namespace: "acme", Sources: []string{catalog.FromGitHubRepo}, Claims: []catalog.Claim{name, url}}},
 		expires.Add(time.Minute))
-	if err != nil || len(res.Skipped) != 0 {
-		t.Fatalf("observing past the draft's expiry: %+v, %v", res, err)
-	}
+	require.NoError(t, err, "observing past the draft's expiry")
+	require.Empty(t, res.Skipped, "observing past the draft's expiry")
 	ps, err := s.ListProjects(ctx, catalog.Filter{Name: "ledger"})
-	if err != nil || len(ps) != 1 || ps[0].ID == "prj_draft" || ps[0].ExternalID != "github.com:R_1" {
-		t.Errorf("projects = %+v, %v", ps, err)
+	require.NoError(t, err)
+	if assert.Len(t, ps, 1, "projects") {
+		assert.NotEqual(t, "prj_draft", ps[0].ID, "projects")
+		assert.Equal(t, "github.com:R_1", ps[0].ExternalID, "projects")
 	}
 }
 
@@ -308,16 +296,15 @@ func TestPostgresObservesClaimlessRow(t *testing.T) {
 		VALUES ('prj_old', 'ledger', 'payments', 'https://github.com/acme/ledger', 'go-service', '1.0.0', 'sha256:a', '{}', 'feanor', 'x', now())`)
 	name, _ := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrName, "ledger")
 	url, _ := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrRepoURL, "https://github.com/acme/ledger")
-	if _, err := s.Observe(ctx, []catalog.Observation{{ExternalID: "github.com:R_9", Namespace: "acme", Sources: []string{catalog.FromGitHubRepo}, Claims: []catalog.Claim{name, url}}}, time.Now()); err != nil {
-		t.Fatal(err)
-	}
+	_, err := s.Observe(ctx, []catalog.Observation{{ExternalID: "github.com:R_9", Namespace: "acme", Sources: []string{catalog.FromGitHubRepo}, Claims: []catalog.Claim{name, url}}}, time.Now())
+	require.NoError(t, err)
 	p, err := s.GetProject(ctx, "prj_old")
-	if err != nil || p.Owner != "payments" || p.TemplateName != "go-service" || p.ExternalID != "github.com:R_9" {
-		t.Errorf("project = %+v, %v", p, err)
-	}
-	if cs, _ := s.Claims(ctx, "prj_old"); summary(cs) != "name/github.repo name/feanor owner/feanor repo_url/github.repo repo_url/feanor template/feanor" {
-		t.Errorf("claims = %s", summary(cs))
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "payments", p.Owner, "project")
+	assert.Equal(t, "go-service", p.TemplateName, "project")
+	assert.Equal(t, "github.com:R_9", p.ExternalID, "project")
+	cs, _ := s.Claims(ctx, "prj_old")
+	assert.Equal(t, "name/github.repo name/feanor owner/feanor repo_url/github.repo repo_url/feanor template/feanor", summary(cs), "claims")
 }
 
 // A repository pushed from a client provider's draft claims it, through its
@@ -338,20 +325,22 @@ func TestDiscoverClaimsDraft(t *testing.T) {
 	}
 	srv := httptest.NewServer(f)
 	defer srv.Close()
-	if out, err := discover(t, dbURL, srv.URL); err != nil || !strings.Contains(out, "github/acme: 1 listed, 1 read, 0 skipped, 1 linked, 0 gone") {
-		t.Fatalf("scan: %v\n%s", err, out)
-	}
+	out, err := discover(t, dbURL, srv.URL)
+	require.NoError(t, err, "scan:\n%s", out)
+	require.Contains(t, out, "github/acme: 1 listed, 1 read, 0 skipped, 1 linked, 0 gone", "scan")
 	p, err := s.GetProject(ctx, "prj_draft")
-	if err != nil || p.State != "" || p.DraftExpiresAt != nil || p.RepoURL != "https://github.com/acme/ledger" || p.Namespace != "acme" || p.Owner != "payments" {
-		t.Errorf("claimed draft = %+v, %v", p, err)
-	}
+	require.NoError(t, err, "claimed draft")
+	assert.Empty(t, p.State, "claimed draft")
+	assert.Nil(t, p.DraftExpiresAt, "claimed draft")
+	assert.Equal(t, "https://github.com/acme/ledger", p.RepoURL, "claimed draft")
+	assert.Equal(t, "acme", p.Namespace, "claimed draft")
+	assert.Equal(t, "payments", p.Owner, "claimed draft")
 	conn, err := pgx.Connect(ctx, dbURL)
 	require.NoError(t, err)
 	defer func() { _ = conn.Close(ctx) }()
 	var n int
-	if err := conn.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action = 'project.linked' AND subject = 'prj_draft' AND principal = 'discovery'`).Scan(&n); err != nil || n != 1 {
-		t.Errorf("project.linked audit rows = %d, %v", n, err)
-	}
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action = 'project.linked' AND subject = 'prj_draft' AND principal = 'discovery'`).Scan(&n))
+	assert.Equal(t, 1, n, "project.linked audit rows")
 }
 
 // Without a database, serve scans into its in-memory catalog, and the tools
@@ -385,16 +374,22 @@ func TestServeDiscoversInMemory(t *testing.T) {
 	}
 
 	found := call[projects](t, cs, "list_projects", map[string]any{"query": "KAFKA ledger-team", "language": "go"}).Projects
-	if len(found) != 1 || found[0].Name != "ledger" || found[0].Owner != "ledger-team" || found[0].Namespace != "acme" ||
-		!strings.HasSuffix(found[0].ExternalID, ":R_1") || found[0].Description != "ledger service" || found[0].Language != "Go" || strings.Join(found[0].Topics, ",") != "kafka" {
-		t.Errorf("query = %+v", found)
+	if assert.Len(t, found, 1, "query = %+v", found) {
+		f := found[0]
+		assert.Equal(t, "ledger", f.Name, "query")
+		assert.Equal(t, "ledger-team", f.Owner, "query")
+		assert.Equal(t, "acme", f.Namespace, "query")
+		assert.True(t, strings.HasSuffix(f.ExternalID, ":R_1"), "query: external ID %q", f.ExternalID)
+		assert.Equal(t, "ledger service", f.Description, "query")
+		assert.Equal(t, "Go", f.Language, "query")
+		assert.Equal(t, "kafka", strings.Join(f.Topics, ","), "query")
 	}
-	if res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_projects", Arguments: map[string]any{"query": strings.Repeat("w ", 9)}}); err != nil || !res.IsError {
-		t.Errorf("a nine-word query: %+v, %v", res, err)
-	}
-	if res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_context_for", Arguments: map[string]any{"ref": "ledger", "path": strings.Repeat("a", 1025)}}); err != nil || !res.IsError {
-		t.Errorf("a path over 1 KiB: %+v, %v", res, err)
-	}
+	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_projects", Arguments: map[string]any{"query": strings.Repeat("w ", 9)}})
+	require.NoError(t, err, "a nine-word query")
+	assert.True(t, res.IsError, "a nine-word query: %+v", res)
+	res, err = cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_context_for", Arguments: map[string]any{"ref": "ledger", "path": strings.Repeat("a", 1025)}})
+	require.NoError(t, err, "a path over 1 KiB")
+	assert.True(t, res.IsError, "a path over 1 KiB: %+v", res)
 
 	ctxOut := call[struct {
 		Found      bool `json:"found"`
@@ -405,8 +400,12 @@ func TestServeDiscoversInMemory(t *testing.T) {
 			Source string   `json:"source"`
 		} `json:"path_owners"`
 	}](t, cs, "get_context_for", map[string]any{"ref": "https://github.com/acme/ledger.git", "path": "billing/api.go"})
-	if po := ctxOut.PathOwners; !ctxOut.Found || po == nil || po.Path != "billing/api.go" || strings.Join(po.Owners, ",") != "payments,@alice" || po.Rule != "/billing/" || po.Source != "github.codeowners" {
-		t.Errorf("get_context_for with a path = %+v", ctxOut)
+	assert.True(t, ctxOut.Found, "get_context_for with a path")
+	if po := ctxOut.PathOwners; assert.NotNil(t, po, "get_context_for with a path: path_owners") {
+		assert.Equal(t, "billing/api.go", po.Path, "get_context_for with a path")
+		assert.Equal(t, "payments,@alice", strings.Join(po.Owners, ","), "get_context_for with a path")
+		assert.Equal(t, "/billing/", po.Rule, "get_context_for with a path")
+		assert.Equal(t, "github.codeowners", po.Source, "get_context_for with a path")
 	}
 
 	got := call[struct {
@@ -428,9 +427,9 @@ func TestServeDiscoversInMemory(t *testing.T) {
 	want := "archived/github.repo=false,0,true description/github.repo=ledger service,0,true head/github.repo=head-R_1,0,true language/github.repo=Go,0,true " +
 		"name/github.repo=ledger,0,true owner/github.codeowners=ledger-team,0,true owners_by_path/github.codeowners=<nil>,2,true " +
 		"repo_url/github.repo=https://github.com/acme/ledger,0,true topics/github.repo=[kafka],0,true"
-	if strings.Join(claims, " ") != want || got.Conflicts == nil || len(got.Conflicts) != 0 {
-		t.Errorf("get_project claims:\n got %s\nwant %s\nconflicts %v", strings.Join(claims, " "), want, got.Conflicts)
-	}
+	assert.Equal(t, want, strings.Join(claims, " "), "get_project claims")
+	assert.NotNil(t, got.Conflicts, "get_project conflicts")
+	assert.Empty(t, got.Conflicts, "get_project conflicts")
 }
 
 // One replica scans at a time: the lease is a Postgres advisory lock,
@@ -440,17 +439,15 @@ func TestPostgresScanLease(t *testing.T) {
 	dbURL := newDB(t)
 	a, b := openStore(t, dbURL), openStore(t, dbURL)
 	release, err := a.TryScanLease(ctx)
-	if err != nil || release == nil {
-		t.Fatalf("first lease: %v", err)
-	}
-	if again, err := b.TryScanLease(ctx); err != nil || again != nil {
-		t.Fatalf("second replica got the lease while it was held: %v", err)
-	}
+	require.NoError(t, err, "first lease")
+	require.NotNil(t, release, "first lease")
+	held, err := b.TryScanLease(ctx)
+	require.NoError(t, err, "second replica, while the lease was held")
+	require.Nil(t, held, "second replica got the lease while it was held")
 	release()
 	again, err := b.TryScanLease(ctx)
-	if err != nil || again == nil {
-		t.Fatalf("no lease after release: %v", err)
-	}
+	require.NoError(t, err, "lease after release")
+	require.NotNil(t, again, "no lease after release")
 	again()
 }
 
@@ -464,22 +461,22 @@ func TestPostgresLastScans(t *testing.T) {
 		LastScans(context.Context, string, string) (catalog.ScanTimes, error)
 	}{"postgres": openStore(t, newDB(t)), "memory": catalog.NewMemoryStore()}
 	for name, s := range stores {
-		if last, err := s.LastScans(ctx, "github", "acme"); err != nil || !last.Attempted.IsZero() || !last.Completed.IsZero() {
-			t.Errorf("%s: before any scan: %+v, %v", name, last, err)
-		}
+		last, err := s.LastScans(ctx, "github", "acme")
+		require.NoError(t, err, "%s: before any scan", name)
+		assert.True(t, last.Attempted.IsZero(), "%s: before any scan: %+v", name, last)
+		assert.True(t, last.Completed.IsZero(), "%s: before any scan: %+v", name, last)
 		for _, sc := range []catalog.Scan{
 			{Connector: "github", Namespace: "acme", StartedAt: t0, FinishedAt: t0.Add(time.Minute), Complete: true},
 			{Connector: "github", Namespace: "acme", StartedAt: t0.Add(2 * time.Minute), FinishedAt: t0.Add(3 * time.Minute)},
 			{Connector: "github", Namespace: "other", StartedAt: t0.Add(4 * time.Minute), FinishedAt: t0.Add(5 * time.Minute), Complete: true},
 		} {
-			if _, err := s.FinishScan(ctx, sc); err != nil {
-				t.Fatalf("%s: %v", name, err)
-			}
+			_, err := s.FinishScan(ctx, sc)
+			require.NoError(t, err, name)
 		}
-		last, err := s.LastScans(ctx, "github", "acme")
-		if err != nil || !last.Completed.Equal(t0) || !last.Attempted.Equal(t0.Add(2*time.Minute)) {
-			t.Errorf("%s: LastScans = %+v, %v; want completed %v, attempted %v", name, last, err, t0, t0.Add(2*time.Minute))
-		}
+		last, err = s.LastScans(ctx, "github", "acme")
+		require.NoError(t, err, "%s: LastScans", name)
+		assert.WithinDuration(t, t0, last.Completed, 0, "%s: LastScans completed", name)
+		assert.WithinDuration(t, t0.Add(2*time.Minute), last.Attempted, 0, "%s: LastScans attempted", name)
 	}
 }
 
@@ -501,10 +498,9 @@ func TestObserveOverExpiredDraft(t *testing.T) {
 	page := []catalog.Observation{{ExternalID: "github.com:R_1", Namespace: "acme", Sources: []string{catalog.FromGitHubRepo}, Claims: claims}}
 	res, err := s.Observe(ctx, page, time.Now())
 	skipped := res.Skipped
-	if err != nil || len(skipped) != 0 {
-		t.Fatalf("Observe = %+v, %v", skipped, err)
-	}
-	if p := byName(t, s)["ledger"]; p.ExternalID != "github.com:R_1" || p.ID == "prj_draft" {
-		t.Errorf("ledger = %+v", p)
-	}
+	require.NoError(t, err, "Observe")
+	require.Empty(t, skipped, "Observe")
+	p := byName(t, s)["ledger"]
+	assert.Equal(t, "github.com:R_1", p.ExternalID, "ledger")
+	assert.NotEqual(t, "prj_draft", p.ID, "ledger")
 }

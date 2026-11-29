@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/opencontainers/go-digest"
@@ -55,39 +56,39 @@ func TestPackagesImport(t *testing.T) {
 	file := packagesFile(t, "packages:\n  - ref: "+pkgRepo+"web:1.0.0\n  - ref: "+pkgRepo+"api:2.0.0\n")
 	require.NoError(t, p.importFile(ctx, file, false))
 	r := latest(t, store)
-	if r.Number != 1 || r.Kind != packagelist.KindImport || r.CreatedBy != "alice" || r.Reason != "testing" || len(r.Entries) != 2 || !r.Entries[0].Default {
-		t.Fatalf("revision = %+v", r)
-	}
-	if got := out.String(); !strings.Contains(got, "revision 1 (import)") || !strings.Contains(got, "+ web@1.0.0") {
-		t.Errorf("output = %q", got)
-	}
+	require.Equal(t, int64(1), r.Number)
+	require.Equal(t, packagelist.KindImport, r.Kind)
+	require.Equal(t, "alice", r.CreatedBy)
+	require.Equal(t, "testing", r.Reason)
+	require.Len(t, r.Entries, 2)
+	require.True(t, r.Entries[0].Default, "the first entry is the default")
+	assert.Contains(t, out.String(), "revision 1 (import)")
+	assert.Contains(t, out.String(), "+ web@1.0.0")
 
 	// The same file again writes nothing.
 	out.Reset()
 	require.NoError(t, p.importFile(ctx, file, false))
-	if latest(t, store).Number != 1 || !strings.Contains(out.String(), "unchanged") {
-		t.Errorf("a second identical import: revision %d, output %q", latest(t, store).Number, out.String())
-	}
+	assert.Equal(t, int64(1), latest(t, store).Number, "a second identical import")
+	assert.Contains(t, out.String(), "unchanged", "a second identical import")
 	// --if-empty doesn't write over an existing list.
 	other := packagesFile(t, "packages:\n  - ref: "+pkgRepo+"web:2.0.0\n")
 	out.Reset()
 	require.NoError(t, p.importFile(ctx, other, true))
-	if latest(t, store).Number != 1 || !strings.Contains(out.String(), "already has a package list") {
-		t.Errorf("--if-empty over a list: revision %d, output %q", latest(t, store).Number, out.String())
-	}
+	assert.Equal(t, int64(1), latest(t, store).Number, "--if-empty over a list")
+	assert.Contains(t, out.String(), "already has a package list", "--if-empty over a list")
 	// Without it, the list is replaced, and what it drops is warned about.
 	require.NoError(t, p.importFile(ctx, other, false))
-	if r := latest(t, store); r.Number != 2 || len(r.Entries) != 1 || r.Entries[0].Version != "2.0.0" {
-		t.Errorf("after replacing: %+v", r)
+	r = latest(t, store)
+	assert.Equal(t, int64(2), r.Number, "after replacing")
+	if assert.Len(t, r.Entries, 1, "after replacing") {
+		assert.Equal(t, "2.0.0", r.Entries[0].Version, "after replacing")
 	}
-	if got := errOut.String(); !strings.Contains(got, "web@1.0.0 is no longer listed") || !strings.Contains(got, "api@2.0.0 is no longer listed") {
-		t.Errorf("warnings = %q", got)
-	}
+	assert.Contains(t, errOut.String(), "web@1.0.0 is no longer listed")
+	assert.Contains(t, errOut.String(), "api@2.0.0 is no longer listed")
 	// A ref the registry doesn't have refuses the file whole.
 	bad := packagesFile(t, "packages:\n  - ref: "+pkgRepo+"web:missing\n")
-	if err := p.importFile(ctx, bad, false); err == nil || latest(t, store).Number != 2 {
-		t.Errorf("import with a missing package: %v, revision %d", err, latest(t, store).Number)
-	}
+	require.Error(t, p.importFile(ctx, bad, false), "import with a missing package")
+	assert.Equal(t, int64(2), latest(t, store).Number, "import with a missing package")
 }
 
 func TestPackagesAddRemoveDefault(t *testing.T) {
@@ -97,28 +98,23 @@ func TestPackagesAddRemoveDefault(t *testing.T) {
 	for _, v := range []string{"1.0.0", "2.0.0"} {
 		require.NoError(t, p.add(ctx, pkgRepo+"web:"+v))
 	}
-	if r := latest(t, store); len(r.Entries) != 2 || r.Entries[0].Version != "2.0.0" || !r.Entries[0].Default || r.Entries[1].Default {
-		t.Fatalf("after two adds: %+v", r.Entries)
-	}
+	r := latest(t, store)
+	require.Len(t, r.Entries, 2, "after two adds")
+	require.Equal(t, "2.0.0", r.Entries[0].Version, "after two adds")
+	require.True(t, r.Entries[0].Default, "after two adds: the newest is the default")
+	require.False(t, r.Entries[1].Default, "after two adds: only one default")
 	// The default can't be removed while another version is listed.
-	if err := p.remove(ctx, "web@2.0.0"); err == nil || !strings.Contains(err.Error(), "is web's default") {
-		t.Errorf("removing the default: %v", err)
-	}
+	require.ErrorContains(t, p.remove(ctx, "web@2.0.0"), "is web's default", "removing the default")
 	require.NoError(t, p.setDefault(ctx, "web", "1.0.0"))
-	if !strings.Contains(errOut.String(), "older 1.0.0") {
-		t.Errorf("an older default wasn't warned about: %q", errOut.String())
-	}
+	assert.Contains(t, errOut.String(), "older 1.0.0", "an older default wasn't warned about")
 	out.Reset()
 	require.NoError(t, p.remove(ctx, "web@2.0.0"))
-	if r := latest(t, store); r.Kind != packagelist.KindRemove || len(r.Entries) != 1 || !strings.Contains(out.String(), "- web@2.0.0") {
-		t.Errorf("after remove: %+v, output %q", r, out.String())
-	}
-	if err := p.remove(ctx, "api"); !errors.Is(err, packagelist.ErrNotListed) {
-		t.Errorf("removing an unlisted template: %v", err)
-	}
-	if err := p.add(ctx, pkgRepo+"web:missing"); err == nil {
-		t.Error("adding a ref the registry doesn't have succeeded")
-	}
+	r = latest(t, store)
+	assert.Equal(t, packagelist.KindRemove, r.Kind, "after remove")
+	assert.Len(t, r.Entries, 1, "after remove")
+	assert.Contains(t, out.String(), "- web@2.0.0", "after remove")
+	require.ErrorIs(t, p.remove(ctx, "api"), packagelist.ErrNotListed, "removing an unlisted template")
+	assert.Error(t, p.add(ctx, pkgRepo+"web:missing"), "adding a ref the registry doesn't have succeeded")
 }
 
 func TestPackagesRollbackHistoryListExport(t *testing.T) {
@@ -130,39 +126,32 @@ func TestPackagesRollbackHistoryListExport(t *testing.T) {
 	require.NoError(t, p.remove(ctx, "web"))
 	require.NoError(t, p.rollback(ctx, 2))
 	r := latest(t, store)
-	if r.Kind != packagelist.KindRollback || r.RolledBackTo != 2 || len(r.Entries) != 2 {
-		t.Fatalf("after rollback: %+v", r)
-	}
-	if !strings.Contains(errOut.String(), "restores web@1.0.0") {
-		t.Errorf("restoring a removed version wasn't warned about: %q", errOut.String())
-	}
-	if err := p.rollback(ctx, 9); !errors.Is(err, packagelist.ErrNoRevision) {
-		t.Errorf("rollback to a missing revision: %v", err)
-	}
+	require.Equal(t, packagelist.KindRollback, r.Kind, "after rollback")
+	require.Equal(t, int64(2), r.RolledBackTo, "after rollback")
+	require.Len(t, r.Entries, 2, "after rollback")
+	assert.Contains(t, errOut.String(), "restores web@1.0.0", "restoring a removed version wasn't warned about")
+	require.ErrorIs(t, p.rollback(ctx, 9), packagelist.ErrNoRevision, "rollback to a missing revision")
 
 	out.Reset()
 	require.NoError(t, p.history(ctx, 10))
 	h := out.String()
 	for _, want := range []string{"4  ", "rollback to 2", "3  ", "remove", "- web@1.0.0", "1  ", `"testing"`, "+ web@1.0.0"} {
-		if !strings.Contains(h, want) {
-			t.Errorf("history doesn't mention %q:\n%s", want, h)
-		}
+		assert.Contains(t, h, want, "history")
 	}
-	if strings.Index(h, "rollback to 2") > strings.Index(h, "remove") {
-		t.Errorf("history isn't newest first:\n%s", h)
-	}
+	assert.LessOrEqual(t, strings.Index(h, "rollback to 2"), strings.Index(h, "remove"), "history isn't newest first:\n%s", h)
 
 	out.Reset()
 	require.NoError(t, p.list(ctx, 3))
-	if l := out.String(); !strings.Contains(l, "revision 3") || !strings.Contains(l, "api") || strings.Contains(l, "web") {
-		t.Errorf("list --revision 3:\n%s", l)
-	}
+	l := out.String()
+	assert.Contains(t, l, "revision 3", "list --revision 3")
+	assert.Contains(t, l, "api", "list --revision 3")
+	assert.NotContains(t, l, "web", "list --revision 3")
 
 	out.Reset()
 	require.NoError(t, p.export(ctx, 0))
 	refs, err := oci.ParsePackages(out.Bytes())
-	if err != nil || len(refs) != 2 {
-		t.Errorf("export = %q (%v, %v); want a packages file of both defaults", out.String(), refs, err)
+	if assert.NoError(t, err, "export = %q", out.String()) {
+		assert.Len(t, refs, 2, "export: want a packages file of both defaults")
 	}
 }
 
@@ -189,9 +178,10 @@ func TestPackagesWriteRetriesAStaleBase(t *testing.T) {
 	store := &racingStore{Store: &packagelist.MemoryStore{}}
 	p, _, _ := newPackageCLI(store)
 	require.NoError(t, p.add(t.Context(), pkgRepo+"web:1.0.0"))
-	if r := latest(t, store); r.Number != 2 || len(r.Entries) != 2 || r.CreatedBy != "alice" {
-		t.Errorf("after a race: %+v; want revision 2 with both writes' entries", r)
-	}
+	r := latest(t, store)
+	assert.Equal(t, int64(2), r.Number, "after a race")
+	assert.Len(t, r.Entries, 2, "after a race: want both writes' entries")
+	assert.Equal(t, "alice", r.CreatedBy, "after a race")
 }
 
 // "web@" (an empty version variable) is refused, not taken as the whole
@@ -204,13 +194,11 @@ func TestPackagesRemoveRefusesAnEmptyVersion(t *testing.T) {
 		require.NoError(t, p.add(ctx, pkgRepo+"web:"+v))
 	}
 	for _, arg := range []string{"web@", "@1.0.0", ""} {
-		if err := p.remove(ctx, arg); err == nil || !strings.Contains(err.Error(), "NAME@VERSION") {
-			t.Errorf("remove %q: %v; want it refused", arg, err)
-		}
+		require.ErrorContains(t, p.remove(ctx, arg), "NAME@VERSION", "remove %q: want it refused", arg)
 	}
-	if r := latest(t, store); r.Number != 2 || len(r.Entries) != 2 {
-		t.Errorf("after refused removes: %+v", r)
-	}
+	r := latest(t, store)
+	assert.Equal(t, int64(2), r.Number, "after refused removes")
+	assert.Len(t, r.Entries, 2, "after refused removes")
 }
 
 // --if-empty over an existing list doesn't read the registry, so a seeding
@@ -226,9 +214,8 @@ func TestPackagesImportIfEmptySkipsTheRegistry(t *testing.T) {
 	}
 	file := packagesFile(t, "packages:\n  - ref: "+pkgRepo+"web:2.0.0\n")
 	require.NoError(t, p.importFile(ctx, file, true))
-	if latest(t, store).Number != 1 || !strings.Contains(out.String(), "already has a package list (revision 1)") {
-		t.Errorf("revision %d, output %q", latest(t, store).Number, out.String())
-	}
+	assert.Equal(t, int64(1), latest(t, store).Number)
+	assert.Contains(t, out.String(), "already has a package list (revision 1)")
 	// Without a list, it reads the registry and refuses the file on failure.
 	empty, _, _ := newPackageCLI(&packagelist.MemoryStore{})
 	called := false
@@ -236,9 +223,8 @@ func TestPackagesImportIfEmptySkipsTheRegistry(t *testing.T) {
 		called = true
 		return oci.Inspected{}, errors.New("unreachable")
 	}
-	if err := empty.importFile(ctx, file, true); err == nil || !called {
-		t.Errorf("--if-empty on an empty database: %v, registry read %v", err, called)
-	}
+	require.Error(t, empty.importFile(ctx, file, true), "--if-empty on an empty database")
+	assert.True(t, called, "--if-empty on an empty database: the registry wasn't read")
 }
 
 // --if-empty with a file listing nothing writes no revision, so a seed
@@ -248,52 +234,52 @@ func TestPackagesImportIfEmptyEmptyFile(t *testing.T) {
 	store := &packagelist.MemoryStore{}
 	p, out, _ := newPackageCLI(store)
 	require.NoError(t, p.importFile(ctx, packagesFile(t, "packages: []\n"), true))
-	if n, err := store.LatestNumber(ctx); err != nil || n != 0 || !strings.Contains(out.String(), "lists no packages") {
-		t.Fatalf("revision %d (%v), output %q", n, err, out.String())
-	}
+	n, err := store.LatestNumber(ctx)
+	require.NoError(t, err)
+	require.Zero(t, n, "revision")
+	require.Contains(t, out.String(), "lists no packages")
 	// So the filled-in file seeds it afterwards.
 	require.NoError(t, p.importFile(ctx, packagesFile(t, "packages:\n  - ref: "+pkgRepo+"web:1.0.0\n"), true))
-	if r := latest(t, store); r.Number != 1 || len(r.Entries) != 1 {
-		t.Errorf("after the filled-in file: %+v", r)
-	}
+	r := latest(t, store)
+	assert.Equal(t, int64(1), r.Number, "after the filled-in file")
+	assert.Len(t, r.Entries, 1, "after the filled-in file")
 	// Without --if-empty, an empty file is a list like any other: it clears.
 	require.NoError(t, p.importFile(ctx, packagesFile(t, "packages: []\n"), false))
-	if r := latest(t, store); r.Number != 2 || len(r.Entries) != 0 {
-		t.Errorf("importing an empty file: %+v", r)
-	}
+	r = latest(t, store)
+	assert.Equal(t, int64(2), r.Number, "importing an empty file")
+	assert.Empty(t, r.Entries, "importing an empty file")
 	// Once there is a list, --if-empty says so, whatever the file lists.
 	out.Reset()
 	require.NoError(t, p.importFile(ctx, packagesFile(t, "packages: []\n"), true))
-	if !strings.Contains(out.String(), "already has a package list (revision 2)") {
-		t.Errorf("--if-empty of an empty file into a listed database: %q", out.String())
-	}
+	assert.Contains(t, out.String(), "already has a package list (revision 2)", "--if-empty of an empty file into a listed database")
 }
 
 func TestRecordedAs(t *testing.T) {
 	cases := []struct {
+		name             string
 		as, user, reason string
 		want             string
 		wantErr          string
 	}{
-		{as: "bob", user: "alice", want: "bob"},
-		{user: "alice", want: "alice"},
-		{as: "  ", user: "", wantErr: "--as"},
-		{user: "", wantErr: "--as"},
-		{as: strings.Repeat("x", packagelist.MaxCreatedBy+1), wantErr: "--as is"},
-		{as: "bob", reason: strings.Repeat("r", packagelist.MaxReason+1), wantErr: "--reason is"},
+		{name: "as given", as: "bob", user: "alice", want: "bob"},
+		{name: "USER", user: "alice", want: "alice"},
+		{name: "blank as, no USER", as: "  ", user: "", wantErr: "--as"},
+		{name: "no USER", user: "", wantErr: "--as"},
+		{name: "as too long", as: strings.Repeat("x", packagelist.MaxCreatedBy+1), wantErr: "--as is"},
+		{name: "reason too long", as: "bob", reason: strings.Repeat("r", packagelist.MaxReason+1), wantErr: "--reason is"},
 	}
 	for _, c := range cases {
-		t.Setenv("USER", c.user)
-		got, err := recordedAs(c.as, c.reason)
-		if c.wantErr != "" {
-			if err == nil || !strings.Contains(err.Error(), c.wantErr) {
-				t.Errorf("recordedAs(%q) with USER=%q: %q, %v; want an error naming %s", c.as, c.user, got, err, c.wantErr)
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("USER", c.user)
+			got, err := recordedAs(c.as, c.reason)
+			if c.wantErr != "" {
+				require.ErrorContains(t, err, c.wantErr, "recordedAs(%q) with USER=%q", c.as, c.user)
+				return
 			}
-			continue
-		}
-		if err != nil || got != c.want {
-			t.Errorf("recordedAs(%q) with USER=%q: %q, %v; want %q", c.as, c.user, got, err, c.want)
-		}
+			if assert.NoError(t, err, "recordedAs(%q) with USER=%q", c.as, c.user) {
+				assert.Equal(t, c.want, got, "recordedAs(%q) with USER=%q", c.as, c.user)
+			}
+		})
 	}
 }
 
@@ -304,9 +290,7 @@ func TestPackagesHistoryLimitIsChecked(t *testing.T) {
 		cmd.SetArgs([]string{"packages", "history", "--limit", limit})
 		cmd.SetOut(&bytes.Buffer{})
 		cmd.SetErr(&bytes.Buffer{})
-		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "want 1 to 100") {
-			t.Errorf("--limit %s: %v", limit, err)
-		}
+		assert.ErrorContains(t, cmd.Execute(), "want 1 to 100", "--limit %s", limit)
 	}
 }
 
@@ -318,31 +302,24 @@ func TestPackagesRollbackWarnings(t *testing.T) {
 	for _, ref := range []string{"web:1.0.0", "api:1.0.0"} {
 		require.NoError(t, p.add(ctx, pkgRepo+ref))
 	}
-	if err := p.remove(ctx, "web"); err != nil { // revision 3: revokes web
-		t.Fatal(err)
-	}
+	require.NoError(t, p.remove(ctx, "web")) // revision 3: revokes web
 	only := packagesFile(t, "packages:\n  - ref: "+pkgRepo+"other:1.0.0\n")
-	if err := p.importFile(ctx, only, false); err != nil { // revision 4: drops api, revokes nothing
-		t.Fatal(err)
-	}
+	require.NoError(t, p.importFile(ctx, only, false)) // revision 4: drops api, revokes nothing
 	errOut.Reset()
 	require.NoError(t, p.rollback(ctx, 2))
 	got := errOut.String()
-	if !strings.Contains(got, "restores web@1.0.0, which a remove took out") {
-		t.Errorf("the removed version's warning: %q", got)
-	}
-	if strings.Contains(got, "api@1.0.0, which a remove") || !strings.Contains(got, "restores api@1.0.0, which revision 4 doesn't list") {
-		t.Errorf("the imported-away version's warning: %q", got)
-	}
+	assert.Contains(t, got, "restores web@1.0.0, which a remove took out", "the removed version's warning")
+	assert.NotContains(t, got, "api@1.0.0, which a remove", "the imported-away version's warning")
+	assert.Contains(t, got, "restores api@1.0.0, which revision 4 doesn't list", "the imported-away version's warning")
 }
 
 func TestRecordedAsBlank(t *testing.T) {
 	t.Setenv("USER", "alice")
-	if _, err := recordedAs("  ", ""); err == nil || !strings.Contains(err.Error(), "--as is blank") {
-		t.Errorf("blank --as: %v", err)
-	}
-	if who, err := recordedAs("", ""); err != nil || who != "alice" {
-		t.Errorf("no --as: %q, %v; want $USER", who, err)
+	_, err := recordedAs("  ", "")
+	require.ErrorContains(t, err, "--as is blank", "blank --as")
+	who, err := recordedAs("", "")
+	if assert.NoError(t, err, "no --as") {
+		assert.Equal(t, "alice", who, "no --as: want $USER")
 	}
 }
 
@@ -354,9 +331,7 @@ func TestPackagesReadsRefuseWriteFlags(t *testing.T) {
 		root.SetArgs(args)
 		root.SetOut(io.Discard)
 		root.SetErr(io.Discard)
-		if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "apply only to commands that write") {
-			t.Errorf("%v: %v", args, err)
-		}
+		assert.ErrorContains(t, root.Execute(), "apply only to commands that write", "%v", args)
 	}
 }
 
@@ -364,9 +339,8 @@ func TestPackagesReadsRefuseWriteFlags(t *testing.T) {
 func TestPrintDiffShowsMovedBuilds(t *testing.T) {
 	var out bytes.Buffer
 	printDiff(&out, []packagelist.Change{{Template: "web", Version: "1.0", Op: "changed", From: "r/web:1.0", To: "r/web:1.0", FromDigest: "sha256:aa", ToDigest: "sha256:bb"}})
-	if got := out.String(); !strings.Contains(got, "sha256:aa") || !strings.Contains(got, "sha256:bb") {
-		t.Errorf("printDiff = %q; want both digests", got)
-	}
+	assert.Contains(t, out.String(), "sha256:aa", "printDiff: want both digests")
+	assert.Contains(t, out.String(), "sha256:bb", "printDiff: want both digests")
 }
 
 // The ref --publish records is known, and checked, before pushing.
@@ -379,9 +353,7 @@ func TestPinnedRefLen(t *testing.T) {
 		{"localhost:5000/t/web", "1.2.0", len("localhost:5000/t/web:1.2.0") + pin},
 		{"localhost:5000/t/web:dev", "1.2.0", len("localhost:5000/t/web:dev") + pin},
 	} {
-		if got := pinnedRefLen(c.raw, c.version); got != c.want {
-			t.Errorf("pinnedRefLen(%q, %q) = %d; want %d", c.raw, c.version, got, c.want)
-		}
+		assert.Equal(t, c.want, pinnedRefLen(c.raw, c.version), "pinnedRefLen(%q, %q)", c.raw, c.version)
 	}
 }
 
@@ -395,32 +367,18 @@ func TestPackagesRollbackWarnsOfRevivedBuild(t *testing.T) {
 		return packagelist.Entry{Template: "web", Version: "1.0.0", Ref: pkgRepo + "web:1.0.0@" + d, Digest: d}
 	}
 	a, b := digest.FromString("a").String(), digest.FromString("b").String()
-	if err := p.publish(ctx, build(a)); err != nil { // revision 1
-		t.Fatal(err)
-	}
-	if err := p.remove(ctx, "web"); err != nil { // revision 2: revokes build a
-		t.Fatal(err)
-	}
-	if err := p.publish(ctx, build(b)); err != nil { // revision 3: another build
-		t.Fatal(err)
-	}
+	require.NoError(t, p.publish(ctx, build(a))) // revision 1
+	require.NoError(t, p.remove(ctx, "web"))     // revision 2: revokes build a
+	require.NoError(t, p.publish(ctx, build(b))) // revision 3: another build
 	errOut.Reset()
-	if err := p.rollback(ctx, 1); err != nil { // revision 4: back on build a
-		t.Fatal(err)
-	}
-	if got := errOut.String(); !strings.Contains(got, "restores web@1.0.0's build "+a+", which a remove took out") {
-		t.Errorf("the revived build's warning: %q", got)
-	}
+	require.NoError(t, p.rollback(ctx, 1)) // revision 4: back on build a
+	assert.Contains(t, errOut.String(), "restores web@1.0.0's build "+a+", which a remove took out", "the revived build's warning")
 	errOut.Reset()
-	if err := p.rollback(ctx, 3); err != nil { // back on build b, which no remove took out
-		t.Fatal(err)
-	}
-	if r := latest(t, store); r.Number != 5 || r.Entries[0].Digest != b {
-		t.Fatalf("rollback to build b wasn't written: %+v", r)
-	}
-	if got := errOut.String(); strings.Contains(got, "restores") {
-		t.Errorf("moving to a build no remove revoked warned: %q", got)
-	}
+	require.NoError(t, p.rollback(ctx, 3)) // back on build b, which no remove took out
+	r := latest(t, store)
+	require.Equal(t, int64(5), r.Number, "rollback to build b wasn't written")
+	require.Equal(t, b, r.Entries[0].Digest, "rollback to build b wasn't written")
+	assert.NotContains(t, errOut.String(), "restores", "moving to a build no remove revoked warned")
 }
 
 // Past MaxSince revisions the history read is cut short, and a remove may be
@@ -430,13 +388,9 @@ func TestPackagesRollbackPastMaxSince(t *testing.T) {
 	ctx := t.Context()
 	store := &packagelist.MemoryStore{}
 	p, _, errOut := newPackageCLI(store)
-	if err := p.add(ctx, pkgRepo+"web:1.0.0"); err != nil { // revision 1
-		t.Fatal(err)
-	}
+	require.NoError(t, p.add(ctx, pkgRepo+"web:1.0.0")) // revision 1
 	webDigest := latest(t, store).Entries[0].Digest
-	if err := p.add(ctx, pkgRepo+"docs:1.0.0"); err != nil { // revision 2
-		t.Fatal(err)
-	}
+	require.NoError(t, p.add(ctx, pkgRepo+"docs:1.0.0")) // revision 2
 	for _, name := range []string{"docs", "web"} {
 		require.NoError(t, p.remove(ctx, name))
 	}
@@ -454,10 +408,7 @@ func TestPackagesRollbackPastMaxSince(t *testing.T) {
 	errOut.Reset()
 	require.NoError(t, p.rollback(ctx, 2))
 	got := errOut.String()
-	if !strings.Contains(got, "restores docs@1.0.0, which revision") || !strings.Contains(got, "if a remove took it out") {
-		t.Errorf("the cut-short warning for a version listed again: %q", got)
-	}
-	if !strings.Contains(got, "restores web@1.0.0's build "+webDigest+"; if a remove took it out") {
-		t.Errorf("the cut-short warning for a version on another build: %q", got)
-	}
+	assert.Contains(t, got, "restores docs@1.0.0, which revision", "the cut-short warning for a version listed again")
+	assert.Contains(t, got, "if a remove took it out", "the cut-short warning for a version listed again")
+	assert.Contains(t, got, "restores web@1.0.0's build "+webDigest+"; if a remove took it out", "the cut-short warning for a version on another build")
 }

@@ -1,12 +1,11 @@
 package templatise
 
 import (
-	"slices"
 	"strconv"
-	"strings"
 	"testing"
 	"testing/fstest"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/blakepettersson/feanor/internal/templates"
@@ -27,16 +26,14 @@ func TestSamples(t *testing.T) {
 		{Input: "replicas", Original: "3", Sample: "4"},
 		{Input: "port", Original: "8080", Sample: "8081"},
 	}
-	if !slices.Equal(sv.Values, want) {
-		t.Errorf("values = %+v, want %+v", sv.Values, want)
-	}
+	assert.Equal(t, want, sv.Values)
 
 	// A made-up int steps past values it would contain: 8081 holds
 	// replicas' 1, and 8082 doesn't.
 	sv, err = Samples(m, map[string]any{"name": "billing-api", "replicas": "1", "port": "8080"}, nil, nil)
-	if err != nil || sv.Values[2].Sample != "8082" || sv.Values[1].Sample != "2" {
-		t.Errorf("stepping past a clash: %+v, %v", sv.Values, err)
-	}
+	require.NoError(t, err, "stepping past a clash")
+	assert.Equal(t, "8082", sv.Values[2].Sample, "stepping past a clash")
+	assert.Equal(t, "2", sv.Values[1].Sample, "stepping past a clash")
 
 	// With a value per digit, every made-up int clashes: it gives up and
 	// asks for --sample rather than search forever.
@@ -47,15 +44,13 @@ func TestSamples(t *testing.T) {
 		digits.Inputs = append(digits.Inputs, templates.Input{Name: name, Type: templates.TypeString})
 		given[name] = strconv.Itoa(d)
 	}
-	if _, err := Samples(digits, given, nil, nil); err == nil || !strings.Contains(err.Error(), "pass --sample port=VALUE") {
-		t.Errorf("no int fits: %v", err)
-	}
+	_, err = Samples(digits, given, nil, nil)
+	require.ErrorContains(t, err, "pass --sample port=VALUE", "no int fits")
 
 	// An int sample is compared as the template prints it.
 	sv, err = Samples(m, map[string]any{"name": "billing-api", "port": "8080"}, map[string]string{"port": "09090"}, nil)
-	if err != nil || sv.Values[1].Sample != "9090" {
-		t.Errorf("--sample port=09090: %+v, %v", sv.Values, err)
-	}
+	require.NoError(t, err, "--sample port=09090")
+	assert.Equal(t, "9090", sv.Values[1].Sample, "--sample port=09090")
 
 	for _, tc := range []struct {
 		given     map[string]any
@@ -67,9 +62,8 @@ func TestSamples(t *testing.T) {
 		// A made-up string can still hold a value; then the user picks one.
 		{map[string]any{"name": "zq", "replicas": "2"}, nil, "pass --sample name=VALUE"},
 	} {
-		if _, err := Samples(m, tc.given, tc.overrides, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%v %v: error %v, want %q", tc.given, tc.overrides, err, tc.want)
-		}
+		_, err := Samples(m, tc.given, tc.overrides, nil)
+		assert.ErrorContains(t, err, tc.want, "%v %v", tc.given, tc.overrides)
 	}
 }
 
@@ -95,21 +89,18 @@ func TestCheck(t *testing.T) {
 	}
 	rep, err := check(tpl, Options{Given: map[string]any{"name": "billing-api"}})
 	require.NoError(t, err)
-	if !rep.RoundTrip.OK() || !rep.Git || len(rep.Skipped) != 1 {
-		t.Errorf("round trip = %+v, git %v, skipped %v", rep.RoundTrip, rep.Git, rep.Skipped)
-	}
+	assert.True(t, rep.RoundTrip.OK(), "round trip = %+v", rep.RoundTrip)
+	assert.True(t, rep.Git, "git")
+	assert.Len(t, rep.Skipped, 1)
 	wantLeak := []Leak{{Path: "README.md", Input: "name", Value: "BillingApi", Form: FormCamel, Line: 2}}
-	if !slices.Equal(rep.LeakCheck.Leaks, wantLeak) || rep.OK() {
-		t.Errorf("leaks = %+v, OK %v; want %+v", rep.LeakCheck.Leaks, rep.OK(), wantLeak)
-	}
-	if want := []Value{{Input: "name", Original: "billing-api", Sample: "zq-name-id"}}; !slices.Equal(rep.Values, want) {
-		t.Errorf("values = %+v", rep.Values)
-	}
+	assert.Equal(t, wantLeak, rep.LeakCheck.Leaks)
+	assert.False(t, rep.OK(), "a leak fails the check")
+	assert.Equal(t, []Value{{Input: "name", Original: "billing-api", Sample: "zq-name-id"}}, rep.Values)
 
 	rep, err = check(tpl, Options{Given: map[string]any{"name": "billing-api"}, Keeps: []Keep{{Value: "BillingApi", Path: "*.md"}}})
-	if err != nil || !rep.OK() || rep.LeakCheck.Kept != 1 {
-		t.Errorf("with --keep: %+v, %v", rep, err)
-	}
+	require.NoError(t, err, "with --keep")
+	assert.True(t, rep.OK(), "with --keep: %+v", rep)
+	assert.Equal(t, 1, rep.LeakCheck.Kept, "with --keep")
 
 	// A sample the template's pattern rejects says to pass --sample.
 	strict, err := templates.Load(fstest.MapFS{
@@ -117,11 +108,10 @@ func TestCheck(t *testing.T) {
 		"files/README.md": {Data: []byte("x")},
 	})
 	require.NoError(t, err)
-	if _, err := Prepare(strict, Options{Given: map[string]any{"name": "billing"}}); err == nil || !strings.Contains(err.Error(), "pass --sample") {
-		t.Errorf("pattern rejects the sample: %v", err)
-	}
+	_, err = Prepare(strict, Options{Given: map[string]any{"name": "billing"}})
+	require.ErrorContains(t, err, "pass --sample", "pattern rejects the sample")
 	// The source's own values are checked first, as rendering checks them.
-	if _, err := Prepare(strict, Options{Given: map[string]any{"name": "Billing"}}); err == nil || strings.Contains(err.Error(), "sample") {
-		t.Errorf("an invalid own value: %v", err)
-	}
+	_, err = Prepare(strict, Options{Given: map[string]any{"name": "Billing"}})
+	require.Error(t, err, "an invalid own value")
+	assert.NotContains(t, err.Error(), "sample", "an invalid own value")
 }

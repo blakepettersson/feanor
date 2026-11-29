@@ -1,9 +1,10 @@
 package e2e
 
 import (
-	"errors"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 
 	"github.com/stretchr/testify/require"
 
@@ -39,14 +40,13 @@ func TestPostgresPackageListAppendOnly(t *testing.T) {
 
 	var principal, subject, kind string
 	var revision int64
-	if err := conn.QueryRow(ctx, `
+	require.NoError(t, conn.QueryRow(ctx, `
 		SELECT principal, subject, details->>'kind', (details->>'revision')::bigint
-		FROM audit_log WHERE action = 'packages.changed'`).Scan(&principal, &subject, &kind, &revision); err != nil {
-		t.Fatal(err)
-	}
-	if principal != "alice" || subject != "revision 1" || kind != "import" || revision != r.Number {
-		t.Errorf("audit event: %s %q %s %d", principal, subject, kind, revision)
-	}
+		FROM audit_log WHERE action = 'packages.changed'`).Scan(&principal, &subject, &kind, &revision))
+	assert.Equal(t, "alice", principal, "audit event's principal")
+	assert.Equal(t, "revision 1", subject, "audit event's subject")
+	assert.Equal(t, "import", kind, "audit event's kind")
+	assert.Equal(t, r.Number, revision, "audit event's revision")
 
 	for _, q := range []string{
 		`UPDATE package_revisions SET reason = 'rewritten'`,
@@ -58,18 +58,19 @@ func TestPostgresPackageListAppendOnly(t *testing.T) {
 	} {
 		_, err := conn.Exec(ctx, q)
 		op, _, _ := strings.Cut(q, " ")
-		if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != "42501" || !strings.Contains(pgErr.Message, "append-only: "+op+" refused") {
-			t.Errorf("%s: %v", q, err)
-		}
+		var pgErr *pgconn.PgError
+		require.ErrorAs(t, err, &pgErr, q)
+		assert.Equal(t, "42501", pgErr.Code, q)
+		assert.Contains(t, pgErr.Message, "append-only: "+op+" refused", q)
 	}
 	got, err := pl.Latest(ctx)
-	if err != nil || got.Reason != "seed" || len(got.Entries) != 1 || got.Entries[0].Ref != "ghcr.io/acme/templates/web:1.0.0" {
-		t.Errorf("after refused changes: %+v, %v", got, err)
-	}
+	require.NoError(t, err, "after refused changes")
+	assert.Equal(t, "seed", got.Reason, "after refused changes")
+	require.Len(t, got.Entries, 1, "after refused changes")
+	assert.Equal(t, "ghcr.io/acme/templates/web:1.0.0", got.Entries[0].Ref, "after refused changes")
 
 	// The schema holds the chain on its own, whatever a writer skips: a
 	// revision numbered other than one past its base is refused.
-	if _, err := conn.Exec(ctx, `INSERT INTO package_revisions (revision, created_by, kind, based_on) VALUES (5, 'mallory', 'add', 1)`); err == nil {
-		t.Error("a revision skipping numbers was accepted")
-	}
+	_, err = conn.Exec(ctx, `INSERT INTO package_revisions (revision, created_by, kind, based_on) VALUES (5, 'mallory', 'add', 1)`)
+	require.Error(t, err, "a revision skipping numbers was accepted")
 }

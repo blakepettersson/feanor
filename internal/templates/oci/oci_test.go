@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +19,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/opencontainers/go-digest"
@@ -141,13 +141,10 @@ func TestPushThenLoadKeepsContentDigest(t *testing.T) {
 	got, err := src.Get(t.Context(), "svc")
 	require.NoError(t, err)
 	// Unsigned mode: where it came from, but no signer.
-	if want := (templates.Origin{Repository: repo, ManifestDigest: desc.Digest.String()}); got.Origin != want {
-		t.Errorf("Origin = %+v, want %+v", got.Origin, want)
-	}
+	assert.Equal(t, templates.Origin{Repository: repo, ManifestDigest: desc.Digest.String()}, got.Origin)
 	// Same digest means same paths, contents and executable bits.
-	if got.Digest != want.Digest || got.Ref() != "svc@1.0.0" {
-		t.Errorf("got %s %s, want %s %s", got.Ref(), got.Digest, want.Ref(), want.Digest)
-	}
+	assert.Equal(t, want.Digest, got.Digest)
+	assert.Equal(t, "svc@1.0.0", got.Ref())
 }
 
 // Pushing the same template again gives the same manifest digest, so a tag
@@ -160,15 +157,11 @@ func TestPushIsReproducible(t *testing.T) {
 	require.NoError(t, err)
 	var m ocispec.Manifest
 	require.NoError(t, json.Unmarshal(b, &m))
-	if got := m.Annotations[ocispec.AnnotationCreated]; got != created {
-		t.Errorf("created = %q, want the fixed %q", got, created)
-	}
-	if again := reg.push(t, repo, templateFS("1.0.0", "# {{ .name }}\n"), "1.0.0"); again.Digest != first.Digest {
-		t.Errorf("second push = %s, want %s", again.Digest, first.Digest)
-	}
-	if changed := reg.push(t, repo, templateFS("1.0.0", "# {{ .name }}!\n"), "1.0.0"); changed.Digest == first.Digest {
-		t.Error("a changed template pushed with the same digest")
-	}
+	assert.Equal(t, created, m.Annotations[ocispec.AnnotationCreated], "created: want the fixed time")
+	again := reg.push(t, repo, templateFS("1.0.0", "# {{ .name }}\n"), "1.0.0")
+	assert.Equal(t, first.Digest, again.Digest, "second push")
+	changed := reg.push(t, repo, templateFS("1.0.0", "# {{ .name }}!\n"), "1.0.0")
+	assert.NotEqual(t, first.Digest, changed.Digest, "a changed template pushed with the same digest")
 }
 
 // The oras CLI packs a directory with oras-go's file store; a package pushed
@@ -195,16 +188,13 @@ func TestLoadsWhatOrasPushProduces(t *testing.T) {
 	reg := &registryFake{}
 	target, _ := reg.open(repo)
 	require.NoError(t, fstore.Tag(ctx, man, "1.0.0"))
-	if _, err := oras.Copy(ctx, fstore, "1.0.0", target, "1.0.0", oras.DefaultCopyOptions); err != nil {
-		t.Fatal(err)
-	}
+	_, err = oras.Copy(ctx, fstore, "1.0.0", target, "1.0.0", oras.DefaultCopyOptions)
+	require.NoError(t, err)
 
 	src := mustNew(t, Options{Refs: []string{repo + ":1.0.0"}, Open: reg.open})
 	got, err := src.Get(ctx, "svc@1.0.0")
 	require.NoError(t, err)
-	if got.Digest != want.Digest {
-		t.Errorf("digest %s, want %s (as loaded from the directory)", got.Digest, want.Digest)
-	}
+	assert.Equal(t, want.Digest, got.Digest, "digest: want it as loaded from the directory")
 }
 
 func cmpMode(m os.FileMode) os.FileMode {
@@ -229,30 +219,25 @@ func TestTagIsResolvedOnce(t *testing.T) {
 	clk.advance(24 * time.Hour)
 	// The same list again, as a packages file re-read unchanged.
 	require.NoError(t, src.SetRefs([]string{repo + ":1.0"}))
-	if got, err := src.Get(ctx, "svc"); err != nil || got != old {
-		t.Fatalf("a day after the tag moved: got %v, %v; want the build first resolved", got, err)
-	}
-	if reg.opens != before {
-		t.Errorf("a loaded tag went back to the registry %d times", reg.opens-before)
-	}
+	got, err := src.Get(ctx, "svc")
+	require.NoError(t, err, "a day after the tag moved")
+	require.Same(t, old, got, "a day after the tag moved: want the build first resolved")
+	assert.Equal(t, before, reg.opens, "a loaded tag went back to the registry")
 
 	// Listed anew, pinned to the moved build.
 	require.NoError(t, src.SetRefs([]string{repo + ":1.0@" + moved.Digest.String()}))
 	cur, err := src.Get(ctx, "svc")
-	if err != nil || cur.Manifest.Version != "1.0.1" {
-		t.Fatalf("listed anew: got %v, %v; want 1.0.1", cur, err)
-	}
+	require.NoError(t, err, "listed anew")
+	require.Equal(t, "1.0.1", cur.Manifest.Version, "listed anew")
 	// Get serves only what references point at now, by digest too, so
 	// repeated previews can't keep a moved-off build alive.
-	if got, err := src.Get(ctx, "svc@"+old.Digest); !errors.Is(err, templates.ErrTemplateNotFound) {
-		t.Errorf("by old digest after the move: got %v, %v; want not found", got, err)
-	}
-	if _, err := src.Get(ctx, "svc@1.0.0"); !errors.Is(err, templates.ErrTemplateNotFound) {
-		t.Errorf("by old version: want not found, got %v", err)
-	}
+	got, err = src.Get(ctx, "svc@"+old.Digest)
+	require.ErrorIs(t, err, templates.ErrTemplateNotFound, "by old digest after the move: got %v", got)
+	_, err = src.Get(ctx, "svc@1.0.0")
+	require.ErrorIs(t, err, templates.ErrTemplateNotFound, "by old version")
 	list, err := src.List(ctx)
-	if err != nil || len(list) != 1 || list[0] != cur {
-		t.Errorf("List = %v, %v; want only the current build", list, err)
+	if assert.NoError(t, err) && assert.Len(t, list, 1, "want only the current build") {
+		assert.Same(t, cur, list[0], "want only the current build")
 	}
 }
 
@@ -260,19 +245,16 @@ func TestPinnedRefNeverReresolves(t *testing.T) {
 	reg, clk := &registryFake{}, newClock()
 	desc := reg.push(t, repo, templateFS("1.0.0", "old\n"), "1.0")
 	src := mustNew(t, Options{Refs: []string{repo + ":1.0@" + desc.Digest.String()}, Open: reg.open, Now: clk.now})
-	if _, err := src.Get(t.Context(), "svc"); err != nil {
-		t.Fatal(err)
-	}
+	_, err := src.Get(t.Context(), "svc")
+	require.NoError(t, err)
 	reg.push(t, repo, templateFS("2.0.0", "new\n"), "1.0")
 	before := reg.opens
 	clk.advance(24 * time.Hour)
 	got, err := src.Get(t.Context(), "svc")
-	if err != nil || got.Manifest.Version != "1.0.0" {
-		t.Errorf("got %v, %v; want the pinned 1.0.0", got, err)
+	if assert.NoError(t, err) {
+		assert.Equal(t, "1.0.0", got.Manifest.Version, "want the pinned 1.0.0")
 	}
-	if reg.opens != before {
-		t.Errorf("a cached pinned build went back to the registry %d times", reg.opens-before)
-	}
+	assert.Equal(t, before, reg.opens, "a cached pinned build went back to the registry")
 }
 
 // A loaded build keeps serving while the registry is down, and a package
@@ -282,18 +264,17 @@ func TestServesLoadedBuildsWhileRegistryIsDown(t *testing.T) {
 	reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0.0")
 	reg.push(t, "registry.test/acme/other", otherFS(), "2.0.0")
 	src := mustNew(t, Options{Refs: []string{repo + ":1.0.0"}, Open: reg.open, Now: clk.now})
-	if _, err := src.Get(t.Context(), "svc"); err != nil {
-		t.Fatal(err)
-	}
+	_, err := src.Get(t.Context(), "svc")
+	require.NoError(t, err)
 	reg.down = true
 	require.NoError(t, src.SetRefs([]string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}))
 	clk.advance(time.Hour)
-	if got, err := src.Get(t.Context(), "svc"); err != nil || got.Ref() != "svc@1.0.0" {
-		t.Errorf("got %v, %v; want the loaded build", got, err)
+	got, err := src.Get(t.Context(), "svc")
+	if assert.NoError(t, err) {
+		assert.Equal(t, "svc@1.0.0", got.Ref(), "want the loaded build")
 	}
-	if _, err := src.Get(t.Context(), "other"); err == nil {
-		t.Error("a package listed while the registry is down was served")
-	}
+	_, err = src.Get(t.Context(), "other")
+	assert.Error(t, err, "a package listed while the registry is down was served")
 }
 
 func TestBrokenRefIsSkippedAndExplained(t *testing.T) {
@@ -306,14 +287,13 @@ func TestBrokenRefIsSkippedAndExplained(t *testing.T) {
 		"registry.test/acme/impostor:1",
 	}, Open: reg.open})
 	list, err := src.List(t.Context())
-	if err != nil || len(list) != 1 || list[0].Ref() != "svc@1.0.0" {
-		t.Fatalf("List = %v, %v; want only svc@1.0.0", list, err)
-	}
+	require.NoError(t, err)
+	require.Len(t, list, 1, "want only svc@1.0.0")
+	require.Equal(t, "svc@1.0.0", list[0].Ref(), "want only svc@1.0.0")
 	_, err = src.Get(t.Context(), "missing")
+	require.ErrorIs(t, err, templates.ErrTemplateNotFound)
 	for _, want := range []string{"registry.test/acme/missing:1", "not found", `declares template "svc"`, `named "impostor"`} {
-		if !errors.Is(err, templates.ErrTemplateNotFound) || !strings.Contains(err.Error(), want) {
-			t.Errorf("Get error %v does not mention %q", err, want)
-		}
+		assert.ErrorContains(t, err, want)
 	}
 }
 
@@ -342,9 +322,8 @@ func TestRejectsWhatIsNotATemplatePackage(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, target.Tag(ctx, man, "1"))
 			src := mustNew(t, Options{Refs: []string{repo + ":1"}, Open: reg.open})
-			if _, err := src.List(ctx); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("want error mentioning %q, got %v", tc.want, err)
-			}
+			_, err = src.List(ctx)
+			assert.ErrorContains(t, err, tc.want)
 		})
 	}
 }
@@ -403,25 +382,20 @@ func TestUnpackRejects(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := unpack(bytes.NewReader(layerOf(t, tc.write)), "svc")
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("want error mentioning %q, got %v", tc.want, err)
-			}
+			assert.ErrorContains(t, err, tc.want)
 		})
 	}
 }
 
 func TestNewRequiresAllowUnsigned(t *testing.T) {
-	if _, err := New(Options{Refs: []string{repo + ":1"}, Open: (&registryFake{}).open}); err == nil || !strings.Contains(err.Error(), "unsigned") {
-		t.Errorf("want an error about unsigned packages, got %v", err)
-	}
+	_, err := New(Options{Refs: []string{repo + ":1"}, Open: (&registryFake{}).open})
+	assert.ErrorContains(t, err, "unsigned", "want an error about unsigned packages")
 }
 
 func TestNewRejectsRefsWithoutTagOrDigest(t *testing.T) {
 	_, err := New(Options{Refs: []string{repo, "not a ref"}, AllowUnsigned: true, Open: (&registryFake{}).open})
 	for _, want := range []string{"add a tag or digest", `"not a ref"`} {
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("want error mentioning %q, got %v", want, err)
-		}
+		assert.ErrorContains(t, err, want)
 	}
 }
 
@@ -435,22 +409,19 @@ func TestEvictionKeepsCurrentBuilds(t *testing.T) {
 		require.NoError(t, src.SetRefs([]string{repo + ":1@" + desc.Digest.String()}))
 		clk.advance(time.Second)
 		var err error
-		if last, err = src.Get(t.Context(), "svc"); err != nil {
-			t.Fatal(err)
-		}
+		last, err = src.Get(t.Context(), "svc")
+		require.NoError(t, err)
 		if first == nil {
 			first = last
 		}
 	}
-	if n := len(src.builds); n != maxCachedBuilds {
-		t.Errorf("cache holds %d builds, want %d", n, maxCachedBuilds)
+	assert.Len(t, src.builds, maxCachedBuilds, "cache holds builds")
+	got, err := src.Get(t.Context(), "svc@"+last.Digest)
+	if assert.NoError(t, err, "current build evicted") {
+		assert.Same(t, last, got, "current build evicted")
 	}
-	if got, err := src.Get(t.Context(), "svc@"+last.Digest); err != nil || got != last {
-		t.Errorf("current build evicted: %v, %v", got, err)
-	}
-	if _, err := src.Get(t.Context(), "svc@"+first.Digest); !errors.Is(err, templates.ErrTemplateNotFound) {
-		t.Errorf("least recently used build should be evicted, got %v", err)
-	}
+	_, err = src.Get(t.Context(), "svc@"+first.Digest)
+	assert.ErrorIs(t, err, templates.ErrTemplateNotFound, "least recently used build should be evicted")
 }
 
 func TestIsLoopback(t *testing.T) {
@@ -458,9 +429,7 @@ func TestIsLoopback(t *testing.T) {
 		"localhost:5000": true, "127.0.0.1:5000": true, "[::1]:5000": true, "127.0.0.1": true,
 		"ghcr.io": false, "10.0.0.1:5000": false, "localhost.example.com": false,
 	} {
-		if got := isLoopback(host); got != want {
-			t.Errorf("isLoopback(%q) = %v, want %v", host, got, want)
-		}
+		assert.Equal(t, want, isLoopback(host), "isLoopback(%q)", host)
 	}
 }
 
@@ -472,13 +441,12 @@ func TestCachedBuildStillChecksRepositoryName(t *testing.T) {
 	from, _ := reg.open(repo)
 	impostor := "registry.test/acme/impostor"
 	to, _ := reg.open(impostor)
-	if _, err := oras.Copy(t.Context(), from, desc.Digest.String(), to, "1", oras.DefaultCopyOptions); err != nil {
-		t.Fatal(err)
-	}
+	_, err := oras.Copy(t.Context(), from, desc.Digest.String(), to, "1", oras.DefaultCopyOptions)
+	require.NoError(t, err)
 	src := mustNew(t, Options{Refs: []string{repo + ":1.0.0", impostor + ":1"}, Open: reg.open})
 	list, err := src.List(t.Context())
-	if err != nil || len(list) != 1 {
-		t.Errorf("List = %v, %v; want only svc from %s", list, err, repo)
+	if assert.NoError(t, err) {
+		assert.Len(t, list, 1, "want only svc from %s", repo)
 	}
 }
 
@@ -491,9 +459,8 @@ func TestReadsDoNotNeedTheCallersContext(t *testing.T) {
 	src.refresh(t.Context())
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := src.Source.Get(ctx, "svc"); err != nil {
-		t.Errorf("Get with a cancelled context: %v", err)
-	}
+	_, err := src.Source.Get(ctx, "svc")
+	assert.NoError(t, err, "Get with a cancelled context")
 }
 
 // Before the first refresh, a read waits; with a context that ends, it says
@@ -504,12 +471,9 @@ func TestReadsWaitForTheFirstRefresh(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
 		start := time.Now()
-		if _, err := src.Source.List(ctx); err == nil || !strings.Contains(err.Error(), "still loading") {
-			t.Errorf("List before the first refresh: %v", err)
-		}
-		if waited := time.Since(start); waited != 50*time.Millisecond {
-			t.Errorf("waited %v; want the context's 50ms", waited)
-		}
+		_, err := src.Source.List(ctx)
+		require.ErrorContains(t, err, "still loading", "List before the first refresh")
+		assert.Equal(t, 50*time.Millisecond, time.Since(start), "waited: want the context's 50ms")
 	})
 }
 
@@ -526,9 +490,8 @@ func TestRunStopsWithItsContext(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan struct{})
 		go func() { defer close(done); src.Run(ctx) }()
-		if _, err := src.Source.Get(t.Context(), "svc"); err != nil {
-			t.Fatal(err)
-		}
+		_, err := src.Source.Get(t.Context(), "svc")
+		require.NoError(t, err)
 		cancel()
 		synctest.Wait()
 		select {
@@ -566,13 +529,9 @@ func TestSetRefsAddsAndRemoves(t *testing.T) {
 			return strings.Join(out, ",")
 		}
 		require.NoError(t, s.SetRefs([]string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}))
-		if got := names(); got != "other@2.0.0,svc@1.0.0" {
-			t.Errorf("after adding: %s", got)
-		}
+		assert.Equal(t, "other@2.0.0,svc@1.0.0", names(), "after adding")
 		require.NoError(t, s.SetRefs([]string{"registry.test/acme/other:2.0.0"}))
-		if got := names(); got != "other@2.0.0" {
-			t.Errorf("after removing: %s", got)
-		}
+		assert.Equal(t, "other@2.0.0", names(), "after removing")
 	})
 }
 
@@ -586,13 +545,9 @@ func otherFS() fstest.MapFS {
 func TestSetRefsKeepsBadRefsAsErrors(t *testing.T) {
 	s, err := New(Options{AllowUnsigned: true, Open: (&registryFake{}).open})
 	require.NoError(t, err)
-	if err := s.SetRefs([]string{"registry.test/acme/svc"}); err == nil {
-		t.Error("SetRefs accepted a reference without a tag or digest")
-	}
+	require.Error(t, s.SetRefs([]string{"registry.test/acme/svc"}), "SetRefs accepted a reference without a tag or digest")
 	_, err = testSource{s}.Get(t.Context(), "svc")
-	if err == nil || !strings.Contains(err.Error(), "add a tag or digest") {
-		t.Errorf("Get: %v", err)
-	}
+	assert.ErrorContains(t, err, "add a tag or digest", "Get")
 }
 
 type ctxTarget struct{ oras.Target }
@@ -615,29 +570,23 @@ func TestGetByDigestUsesCacheWithoutRegistry(t *testing.T) {
 	reg.down = true
 	clk.advance(time.Hour)
 	before := reg.opens
-	if got, err := src.Source.Get(t.Context(), "svc@"+cur.Digest); err != nil || got != cur {
-		t.Errorf("by digest: %v, %v", got, err)
+	got, err := src.Source.Get(t.Context(), "svc@"+cur.Digest)
+	if assert.NoError(t, err, "by digest") {
+		assert.Same(t, cur, got, "by digest")
 	}
-	if reg.opens != before {
-		t.Errorf("a cached digest went to the registry %d times", reg.opens-before)
-	}
-	if _, err := src.Get(t.Context(), "svc@sha256:"+strings.Repeat("0", 64)); !errors.Is(err, templates.ErrTemplateNotFound) {
-		t.Errorf("unknown digest: want not found, got %v", err)
-	}
+	assert.Equal(t, before, reg.opens, "a cached digest went to the registry")
+	_, err = src.Get(t.Context(), "svc@sha256:"+strings.Repeat("0", 64))
+	assert.ErrorIs(t, err, templates.ErrTemplateNotFound, "unknown digest")
 }
 
 func TestPushRefRejectsBuildMetadataAsTag(t *testing.T) {
 	reg := &registryFake{}
 	tpl := mustLoad(t, templateFS("1.0.0+build.7", "x\n"))
-	if _, err := PushRef(t.Context(), tpl, repo, reg.open, PushOptions{}); err == nil || !strings.Contains(err.Error(), "build metadata") {
-		t.Errorf("err = %v, want a build metadata error", err)
-	}
-	if reg.opens != 0 {
-		t.Errorf("opened the registry %d times before refusing", reg.opens)
-	}
-	if _, err := PushRef(t.Context(), tpl, repo+":1.0.0_build.7", reg.open, PushOptions{}); err != nil {
-		t.Errorf("with an explicit tag: %v", err)
-	}
+	_, err := PushRef(t.Context(), tpl, repo, reg.open, PushOptions{})
+	require.ErrorContains(t, err, "build metadata")
+	assert.Zero(t, reg.opens, "opened the registry before refusing")
+	_, err = PushRef(t.Context(), tpl, repo+":1.0.0_build.7", reg.open, PushOptions{})
+	assert.NoError(t, err, "with an explicit tag")
 }
 
 // A tag and its pinned digest, one ref given twice, or another manifest
@@ -646,14 +595,12 @@ func TestRefsToTheSameBuildListOnce(t *testing.T) {
 	reg := &registryFake{}
 	desc := reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0.0")
 	repacked := repack(t, reg, desc)
-	if repacked.Digest == desc.Digest {
-		t.Fatal("the repacked manifest has the original digest")
-	}
+	require.NotEqual(t, desc.Digest, repacked.Digest, "the repacked manifest has the original digest")
 	refs := []string{repo + ":1.0.0", repo + "@" + desc.Digest.String(), repo + ":1.0.0", repo + "@" + repacked.Digest.String()}
 	src := mustNew(t, Options{Refs: refs, Open: reg.open})
 	list, err := src.List(t.Context())
-	if err != nil || len(list) != 1 {
-		t.Errorf("List = %v, %v; want one template", list, err)
+	if assert.NoError(t, err) {
+		assert.Len(t, list, 1, "want one template")
 	}
 }
 
@@ -720,9 +667,7 @@ func TestReadsDoNotWaitOnARefresh(t *testing.T) {
 	for range 3 {
 		select {
 		case err := <-got:
-			if err != nil {
-				t.Error(err)
-			}
+			require.NoError(t, err)
 		case <-time.After(5 * time.Second):
 			t.Fatal("a read waited on the registry call of a refresh")
 		}
@@ -741,16 +686,14 @@ func TestRemovedRefIsNotServedByDigest(t *testing.T) {
 	require.NoError(t, s.SetRefs([]string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}))
 	svc, err := src.Get(t.Context(), "svc")
 	require.NoError(t, err)
-	if got, err := src.Get(t.Context(), "svc@"+svc.Digest); err != nil || got != svc {
-		t.Fatalf("by digest while configured: %v, %v", got, err)
-	}
+	got, err := src.Get(t.Context(), "svc@"+svc.Digest)
+	require.NoError(t, err, "by digest while configured")
+	require.Same(t, svc, got, "by digest while configured")
 	require.NoError(t, s.SetRefs([]string{"registry.test/acme/other:2.0.0"}))
-	if got, err := src.Get(t.Context(), "svc@"+svc.Digest); err == nil {
-		t.Errorf("by digest after removal: got %s, want an error", got.Ref())
-	}
-	if _, err := src.Get(t.Context(), "other"); err != nil {
-		t.Errorf("the remaining package: %v", err)
-	}
+	_, err = src.Get(t.Context(), "svc@"+svc.Digest)
+	require.Error(t, err, "by digest after removal")
+	_, err = src.Get(t.Context(), "other")
+	assert.NoError(t, err, "the remaining package")
 }
 
 // A registry that hangs during the first refresh doesn't hold back the
@@ -776,12 +719,11 @@ func TestSlowFirstRefreshServesWhatLoaded(t *testing.T) {
 	go func() { defer close(done); s.Run(ctx) }()
 
 	list, err := s.List(t.Context())
-	if err != nil || len(list) != 1 || list[0].Ref() != "svc@1.0.0" {
-		t.Fatalf("List during a slow first refresh = %v, %v; want svc@1.0.0", list, err)
-	}
-	if _, err := s.Get(t.Context(), "other"); err == nil || !strings.Contains(err.Error(), "still loading") {
-		t.Errorf("Get of the slow package: %v", err)
-	}
+	require.NoError(t, err, "List during a slow first refresh")
+	require.Len(t, list, 1, "List during a slow first refresh")
+	require.Equal(t, "svc@1.0.0", list[0].Ref(), "List during a slow first refresh")
+	_, err = s.Get(t.Context(), "other")
+	assert.ErrorContains(t, err, "still loading", "Get of the slow package")
 }
 
 // A source given its refs after New has none until the first SetRefs.
@@ -805,9 +747,8 @@ func TestRefreshBeforeRefsKnownIsNotReady(t *testing.T) {
 	defer func() { cancel(); close(release); <-done }()
 	go func() { defer close(done); s.Run(ctx) }()
 
-	if list, err := s.List(t.Context()); err == nil || !strings.Contains(err.Error(), "still loading") {
-		t.Errorf("List while the first fetch hangs = %v, %v; want a still-loading error", list, err)
-	}
+	list, err := s.List(t.Context())
+	assert.ErrorContains(t, err, "still loading", "List while the first fetch hangs = %v", list)
 }
 
 // Promoting a package by copying it to another repository keeps the same
@@ -819,9 +760,8 @@ func TestMovedRepositoryStillServesByDigest(t *testing.T) {
 	const moved = "registry.test/promoted/svc"
 	from, _ := reg.open(repo)
 	to, _ := reg.open(moved)
-	if _, err := oras.Copy(t.Context(), from, "1.0.0", to, "1.0.0", oras.DefaultCopyOptions); err != nil {
-		t.Fatal(err)
-	}
+	_, err := oras.Copy(t.Context(), from, "1.0.0", to, "1.0.0", oras.DefaultCopyOptions)
+	require.NoError(t, err)
 	s, err := New(Options{AllowUnsigned: true, Open: reg.open, Refs: []string{repo + ":1.0.0"}})
 	require.NoError(t, err)
 	src := testSource{s}
@@ -830,9 +770,7 @@ func TestMovedRepositoryStillServesByDigest(t *testing.T) {
 	require.NoError(t, s.SetRefs([]string{moved + ":1.0.0"}))
 	got, err := src.Get(t.Context(), "svc@"+svc.Digest)
 	require.NoError(t, err, "by digest after the move")
-	if got.Origin.ManifestDigest != desc.Digest.String() {
-		t.Errorf("manifest digest %s, want %s", got.Origin.ManifestDigest, desc.Digest)
-	}
+	assert.Equal(t, desc.Digest.String(), got.Origin.ManifestDigest, "manifest digest")
 }
 
 // Removing a package revokes its builds; listing the template again,
@@ -854,11 +792,11 @@ func TestRelistedTemplateDoesNotRestoreRevokedBuilds(t *testing.T) {
 	require.NoError(t, err)
 	set() // the package is removed
 	set("registry.test/fixed/svc:1.0.1")
-	if got, err := src.Source.Get(t.Context(), "svc@"+bad.Digest); !errors.Is(err, templates.ErrTemplateNotFound) {
-		t.Errorf("revoked build by digest after listing the template again: %v, %v", got, err)
-	}
-	if got, err := src.Source.Get(t.Context(), "svc"); err != nil || got.Manifest.Version != "1.0.1" {
-		t.Errorf("the listed-again template: %v, %v", got, err)
+	got, err := src.Source.Get(t.Context(), "svc@"+bad.Digest)
+	require.ErrorIs(t, err, templates.ErrTemplateNotFound, "revoked build by digest after listing the template again: got %v", got)
+	got, err = src.Source.Get(t.Context(), "svc")
+	if assert.NoError(t, err, "the listed-again template") {
+		assert.Equal(t, "1.0.1", got.Manifest.Version, "the listed-again template")
 	}
 }
 
@@ -882,20 +820,18 @@ func TestRefChangeKeepsServingDuringFetch(t *testing.T) {
 		return reg.open(repository)
 	}
 	var err error
-	if s, err = New(Options{AllowUnsigned: true, Open: open}); err != nil {
-		t.Fatal(err)
-	}
+	s, err = New(Options{AllowUnsigned: true, Open: open})
+	require.NoError(t, err)
 	require.NoError(t, s.SetRefs([]string{repo + ":1.0.0"}))
 	s.refresh(t.Context())
 	require.NoError(t, s.SetRefs([]string{repo + ":1.1.0"}))
 	fetching.Store(true)
 	s.refresh(t.Context())
 	fetching.Store(false)
-	if !slices.Equal(during, []string{"1.0.0"}) {
-		t.Errorf("Get during the new tag's fetch = %v, want [1.0.0]", during)
-	}
-	if got, err := s.Get(t.Context(), "svc"); err != nil || got.Manifest.Version != "1.1.0" {
-		t.Errorf("after the fetch: %v, %v", got, err)
+	assert.Equal(t, []string{"1.0.0"}, during, "Get during the new tag's fetch")
+	got, err := s.Get(t.Context(), "svc")
+	if assert.NoError(t, err, "after the fetch") {
+		assert.Equal(t, "1.1.0", got.Manifest.Version, "after the fetch")
 	}
 }
 
@@ -929,11 +865,10 @@ func TestRefChangeAmongOthersKeepsServing(t *testing.T) {
 	// SetRefs publishes the new list before the refresh fetches svc's ref.
 	_ = s.SetRefs([]string{other, "registry.test/moved/svc:1.0.1"})
 	s.refresh(t.Context())
-	if !slices.Equal(during, []string{"1.0.0"}) {
-		t.Errorf("svc while its new ref was fetched = %v, want [1.0.0]", during)
-	}
-	if got, err := s.Get(t.Context(), "svc"); err != nil || got.Manifest.Version != "1.0.1" {
-		t.Errorf("after the fetch: %v, %v", got, err)
+	assert.Equal(t, []string{"1.0.0"}, during, "svc while its new ref was fetched")
+	got, err := s.Get(t.Context(), "svc")
+	if assert.NoError(t, err, "after the fetch") {
+		assert.Equal(t, "1.0.1", got.Manifest.Version, "after the fetch")
 	}
 }
 
@@ -957,9 +892,8 @@ func TestFailedPromotionDropsTheFallback(t *testing.T) {
 		return reg.open(repository)
 	}
 	var err error
-	if s, err = New(Options{AllowUnsigned: true, Open: open, Now: clk.now}); err != nil {
-		t.Fatal(err)
-	}
+	s, err = New(Options{AllowUnsigned: true, Open: open, Now: clk.now})
+	require.NoError(t, err)
 	other := "registry.test/acme/other:2.0.0"
 	set := func(ref string) {
 		t.Helper()
@@ -969,13 +903,10 @@ func TestFailedPromotionDropsTheFallback(t *testing.T) {
 	}
 	set(repo + ":1.0.0")
 	set(repo + ":9.9.9") // no such tag: the promotion fails
-	if _, err := s.Get(t.Context(), "svc"); err == nil {
-		t.Error("a failed promotion still serves the old build")
-	}
+	_, err = s.Get(t.Context(), "svc")
+	require.Error(t, err, "a failed promotion still serves the old build")
 	set("registry.test/next/svc:1.2.0")
-	if !slices.Equal(during, []string{"error"}) {
-		t.Errorf("svc while the next ref was fetched = %v, want [error]: no fallback to 1.0.0", during)
-	}
+	assert.Equal(t, []string{"error"}, during, "svc while the next ref was fetched: no fallback to 1.0.0")
 }
 
 // A released version names one build: pushing it again with other content
@@ -988,48 +919,47 @@ func TestPushRefKeepsVersionTags(t *testing.T) {
 	}
 	first, err := push(templateFS("1.0.0", "# one\n"), repo, false)
 	require.NoError(t, err)
-	if first.Ref != repo+":1.0.0@"+first.Digest || first.Repository != repo || first.Tag != "1.0.0" {
-		t.Errorf("pushed = %+v", first)
-	}
+	assert.Equal(t, repo+":1.0.0@"+first.Digest, first.Ref, "pushed")
+	assert.Equal(t, repo, first.Repository, "pushed")
+	assert.Equal(t, "1.0.0", first.Tag, "pushed")
 	// The same template again: reproducible, so the same digest, accepted.
-	if again, err := push(templateFS("1.0.0", "# one\n"), repo, false); err != nil || again.Digest != first.Digest {
-		t.Errorf("same content again: %+v, %v", again, err)
+	again, err := push(templateFS("1.0.0", "# one\n"), repo, false)
+	if assert.NoError(t, err, "same content again") {
+		assert.Equal(t, first.Digest, again.Digest, "same content again")
 	}
 	// Other content under the released version is refused, and the tag
 	// still names the first build.
 	_, err = push(templateFS("1.0.0", "# two\n"), repo, false)
-	if err == nil || !strings.Contains(err.Error(), "a released version is never replaced") || !strings.Contains(err.Error(), first.Digest) {
-		t.Errorf("other content, same version: %v", err)
-	}
+	require.ErrorContains(t, err, "a released version is never replaced", "other content, same version")
+	require.ErrorContains(t, err, first.Digest, "other content, same version")
 	target, _ := reg.open(repo)
-	if desc, err := target.Resolve(t.Context(), "1.0.0"); err != nil || desc.Digest.String() != first.Digest {
-		t.Errorf("the refused push moved the tag: %v, %v", desc.Digest, err)
+	desc, err := target.Resolve(t.Context(), "1.0.0")
+	if assert.NoError(t, err, "the refused push moved the tag") {
+		assert.Equal(t, first.Digest, desc.Digest.String(), "the refused push moved the tag")
 	}
 	// A newer version pushed to the released version's tag is refused too.
-	if _, err := push(templateFS("1.0.1", "# three\n"), repo+":1.0.0", false); err == nil || !strings.Contains(err.Error(), "another build of version 1.0.0") || !strings.Contains(err.Error(), "push version 1.0.1 to its own tag") {
-		t.Errorf("1.0.1 over 1.0.0: %v", err)
-	}
+	_, err = push(templateFS("1.0.1", "# three\n"), repo+":1.0.0", false)
+	require.ErrorContains(t, err, "another build of version 1.0.0", "1.0.1 over 1.0.0")
+	require.ErrorContains(t, err, "push version 1.0.1 to its own tag", "1.0.1 over 1.0.0")
 	// --force moves it.
 	forced, err := push(templateFS("1.0.0", "# two\n"), repo, true)
-	if err != nil || forced.Digest == first.Digest {
-		t.Errorf("--force: %+v, %v", forced, err)
+	if assert.NoError(t, err, "--force") {
+		assert.NotEqual(t, first.Digest, forced.Digest, "--force")
 	}
 	// A tag that isn't the version (dev) moves freely.
 	for _, readme := range []string{"# a\n", "# b\n"} {
-		if _, err := push(templateFS("1.0.0", readme), repo+":dev", false); err != nil {
-			t.Errorf("dev tag: %v", err)
-		}
+		_, err := push(templateFS("1.0.0", readme), repo+":dev", false)
+		require.NoError(t, err, "dev tag")
 	}
 	// A registry that can't say what the tag names stops the push, rather
 	// than risk moving a released version.
 	broken := func(string) (oras.Target, error) { return resolveFails{memory.New()}, nil }
-	if _, err := PushRef(t.Context(), mustLoad(t, templateFS("1.0.1", "# c\n")), repo, broken, PushOptions{}); err == nil || !strings.Contains(err.Error(), "look up") || !strings.Contains(err.Error(), "--force") {
-		t.Errorf("a failed lookup: %v", err)
-	}
+	_, err = PushRef(t.Context(), mustLoad(t, templateFS("1.0.1", "# c\n")), repo, broken, PushOptions{})
+	require.ErrorContains(t, err, "look up", "a failed lookup")
+	require.ErrorContains(t, err, "--force", "a failed lookup")
 	// --force doesn't look, so such a registry can't block it.
-	if _, err := PushRef(t.Context(), mustLoad(t, templateFS("1.0.1", "# c\n")), repo, broken, PushOptions{Force: true}); err != nil {
-		t.Errorf("--force with a failed lookup: %v", err)
-	}
+	_, err = PushRef(t.Context(), mustLoad(t, templateFS("1.0.1", "# c\n")), repo, broken, PushOptions{Force: true})
+	assert.NoError(t, err, "--force with a failed lookup")
 }
 
 // resolveFails is a registry that answers every tag lookup with an error
@@ -1043,9 +973,8 @@ func (resolveFails) Resolve(context.Context, string) (ocispec.Descriptor, error)
 // A manifest over the cap is refused before it is fetched.
 func TestManifestVersionCapsSize(t *testing.T) {
 	desc := ocispec.Descriptor{MediaType: ocispec.MediaTypeImageManifest, Digest: digest.FromString("big"), Size: maxManifestBytes + 1}
-	if _, err := manifestVersion(t.Context(), memory.New(), desc); err == nil || !strings.Contains(err.Error(), "over the") {
-		t.Errorf("err = %v, want the size cap", err)
-	}
+	_, err := manifestVersion(t.Context(), memory.New(), desc)
+	assert.ErrorContains(t, err, "over the", "want the size cap")
 }
 
 func TestCheckTagMove(t *testing.T) {
@@ -1070,8 +999,10 @@ func TestCheckTagMove(t *testing.T) {
 		{"1.0.0_build.8", "1.0.0+build.7", at(a, "1.0.0+build.7"), false},
 	} {
 		err := checkTagMove(repo, tc.tag, tc.version, tc.current, b)
-		if (err != nil) != tc.refused {
-			t.Errorf("%+v: %v", tc, err)
+		if tc.refused {
+			assert.Error(t, err, "%+v", tc)
+		} else {
+			assert.NoError(t, err, "%+v", tc)
 		}
 	}
 }
@@ -1097,8 +1028,9 @@ func TestPushRefPushesUnderTheTag(t *testing.T) {
 	open := func(string) (oras.Target, error) { return laggingRegistry{store}, nil }
 	pushed, err := PushRef(t.Context(), mustLoad(t, templateFS("1.0.0", "# one\n")), repo, open, PushOptions{})
 	require.NoError(t, err, "push to a registry that lags")
-	if desc, err := store.Resolve(t.Context(), "1.0.0"); err != nil || desc.Digest.String() != pushed.Digest {
-		t.Errorf("tag 1.0.0 = %v, %v; pushed %s", desc.Digest, err, pushed.Digest)
+	desc, err := store.Resolve(t.Context(), "1.0.0")
+	if assert.NoError(t, err, "tag 1.0.0") {
+		assert.Equal(t, pushed.Digest, desc.Digest.String(), "tag 1.0.0")
 	}
 }
 
@@ -1111,30 +1043,26 @@ func TestCopiedBuildNamesItsRepository(t *testing.T) {
 	const mirror = "registry.test/mirror/svc"
 	from, _ := reg.open(repo)
 	to, _ := reg.open(mirror)
-	if _, err := oras.Copy(t.Context(), from, "1.0", to, "1.0", oras.DefaultCopyOptions); err != nil {
-		t.Fatal(err)
-	}
+	_, err := oras.Copy(t.Context(), from, "1.0", to, "1.0", oras.DefaultCopyOptions)
+	require.NoError(t, err)
 	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open})
 	ctx := t.Context()
 	first, err := src.Get(ctx, "svc")
-	if err != nil || first.Origin.Repository != repo {
-		t.Fatalf("Get = %+v, %v", first, err)
-	}
+	require.NoError(t, err)
+	require.Equal(t, repo, first.Origin.Repository)
 	require.NoError(t, src.SetRefs([]string{mirror + ":1.0"}))
 	got, err := src.Get(ctx, "svc")
-	if err != nil || got.Origin.Repository != mirror || got.Origin.ManifestDigest != desc.Digest.String() || first.Origin.Repository != repo {
-		t.Fatalf("Get from the copy = %+v, %v; want the build named for %s", got, err, mirror)
-	}
-	if _, err := src.GetBuild(ctx, got.Origin); err != nil {
-		t.Errorf("GetBuild of the origin Get gave: %v", err)
-	}
+	require.NoError(t, err, "Get from the copy")
+	require.Equal(t, mirror, got.Origin.Repository, "Get from the copy: want the build named for the mirror")
+	require.Equal(t, desc.Digest.String(), got.Origin.ManifestDigest, "Get from the copy")
+	require.Equal(t, repo, first.Origin.Repository, "Get from the copy changed the first build")
+	_, err = src.GetBuild(ctx, got.Origin)
+	require.NoError(t, err, "GetBuild of the origin Get gave")
 	// The entry holds a copy of the cached build; it still pins it.
 	src.mu.Lock()
 	drop := evictions(src.builds, src.current, 0)
 	src.mu.Unlock()
-	if len(drop) != 0 {
-		t.Errorf("evictions = %v; the build a reference serves was dropped", drop)
-	}
+	assert.Empty(t, drop, "evictions: the build a reference serves was dropped")
 }
 
 // layerless is a repository whose layer blobs were deleted (garbage
@@ -1159,14 +1087,11 @@ func TestGetBuildOfLostBlobs(t *testing.T) {
 		return layerless{target}, err
 	}
 	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open})
-	if _, err := src.List(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	_, err := src.List(t.Context())
+	require.NoError(t, err)
 	src.open = open
-	_, err := src.GetBuild(t.Context(), templates.Origin{Repository: repo, ManifestDigest: lost.Digest.String()})
-	if !errors.Is(err, templates.ErrTemplateNotFound) {
-		t.Errorf("GetBuild with its layer gone: %v; want not found", err)
-	}
+	_, err = src.GetBuild(t.Context(), templates.Origin{Repository: repo, ManifestDigest: lost.Digest.String()})
+	assert.ErrorIs(t, err, templates.ErrTemplateNotFound, "GetBuild with its layer gone")
 }
 
 // GetBuild fetches the exact build a stored preview names: from the cache
@@ -1181,29 +1106,26 @@ func TestGetBuild(t *testing.T) {
 	require.NoError(t, err)
 	moved := reg.push(t, repo, templateFS("1.0.1", "new\n"), "1.0")
 	require.NoError(t, src.SetRefs([]string{repo + ":1.0@" + moved.Digest.String()}))
-	if cur, err := src.Get(ctx, "svc"); err != nil || cur.Manifest.Version != "1.0.1" {
-		t.Fatalf("after the move: %v, %v", cur, err)
-	}
+	cur, err := src.Get(ctx, "svc")
+	require.NoError(t, err, "after the move")
+	require.Equal(t, "1.0.1", cur.Manifest.Version, "after the move")
 	opens := reg.opens
-	if got, err := src.GetBuild(ctx, old.Origin); err != nil || got != old {
-		t.Errorf("GetBuild(old) = %v, %v; want the cached old build", got, err)
+	cached, err := src.GetBuild(ctx, old.Origin)
+	if assert.NoError(t, err, "GetBuild(old)") {
+		assert.Same(t, old, cached, "GetBuild(old): want the cached old build")
 	}
-	if reg.opens != opens {
-		t.Error("GetBuild of a cached build called the registry")
-	}
+	assert.Equal(t, opens, reg.opens, "GetBuild of a cached build called the registry")
 
 	// Another replica, which only ever saw the new build, fetches the old one.
 	other := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now})
-	if _, err := other.List(ctx); err != nil {
-		t.Fatal(err)
-	}
+	_, err = other.List(ctx)
+	require.NoError(t, err)
 	got, err := other.GetBuild(ctx, old.Origin)
-	if err != nil || got.Digest != old.Digest || got.Origin.ManifestDigest != old.Origin.ManifestDigest {
-		t.Fatalf("GetBuild on another replica = %v, %v; want build %s", got, err, old.Digest)
-	}
-	if again, _ := other.GetBuild(ctx, old.Origin); again != got {
-		t.Error("a fetched build wasn't cached")
-	}
+	require.NoError(t, err, "GetBuild on another replica")
+	require.Equal(t, old.Digest, got.Digest, "GetBuild on another replica")
+	require.Equal(t, old.Origin.ManifestDigest, got.Origin.ManifestDigest, "GetBuild on another replica")
+	again, _ := other.GetBuild(ctx, old.Origin)
+	assert.Same(t, got, again, "a fetched build wasn't cached")
 
 	// The same manifest copied into another configured repository is the
 	// cached build, named for the repository the preview recorded.
@@ -1211,37 +1133,35 @@ func TestGetBuild(t *testing.T) {
 	copied.Repository = "registry.test/mirror/svc"
 	require.NoError(t, src.SetRefs([]string{repo + ":1.0", copied.Repository + ":1.0"}))
 	_, _ = src.List(ctx)
-	if got, err := src.GetBuild(ctx, copied); err != nil || got.Digest != old.Digest || got.Origin.Repository != copied.Repository || old.Origin.Repository != repo {
-		t.Errorf("GetBuild from the mirror = %+v, %v; want the cached build named for the mirror", got, err)
+	mirrored, err := src.GetBuild(ctx, copied)
+	if assert.NoError(t, err, "GetBuild from the mirror") {
+		assert.Equal(t, old.Digest, mirrored.Digest, "GetBuild from the mirror: want the cached build")
+		assert.Equal(t, copied.Repository, mirrored.Origin.Repository, "GetBuild from the mirror: want it named for the mirror")
 	}
+	assert.Equal(t, repo, old.Origin.Repository, "GetBuild from the mirror changed the cached build")
 	require.NoError(t, src.SetRefs([]string{repo + ":1.0"}))
 	_, _ = src.List(ctx)
 	// A build of a template that isn't served, never.
 	foreign := templates.Origin{Repository: "registry.test/acme/other", ManifestDigest: old.Origin.ManifestDigest}
-	if _, err := other.GetBuild(ctx, foreign); !errors.Is(err, templates.ErrTemplateNotFound) {
-		t.Errorf("GetBuild of an unserved template: %v; want not found", err)
-	}
-	if _, err := other.GetBuild(ctx, templates.Origin{Repository: repo, ManifestDigest: "md5:x"}); !errors.Is(err, templates.ErrTemplateNotFound) {
-		t.Errorf("GetBuild of a malformed digest: %v; want not found", err)
-	}
+	_, err = other.GetBuild(ctx, foreign)
+	require.ErrorIs(t, err, templates.ErrTemplateNotFound, "GetBuild of an unserved template")
+	_, err = other.GetBuild(ctx, templates.Origin{Repository: repo, ManifestDigest: "md5:x"})
+	require.ErrorIs(t, err, templates.ErrTemplateNotFound, "GetBuild of a malformed digest")
 	// A build deleted from the registry is not found, so the caller previews
 	// again rather than retrying.
-	if _, err := other.GetBuild(ctx, templates.Origin{Repository: repo, ManifestDigest: digest.FromString("deleted").String()}); !errors.Is(err, templates.ErrTemplateNotFound) {
-		t.Errorf("GetBuild of a build the registry doesn't have: %v; want not found", err)
-	}
+	_, err = other.GetBuild(ctx, templates.Origin{Repository: repo, ManifestDigest: digest.FromString("deleted").String()})
+	require.ErrorIs(t, err, templates.ErrTemplateNotFound, "GetBuild of a build the registry doesn't have")
 	// Moving the template to another repository revokes builds from the
 	// old one, cached or not.
 	require.NoError(t, src.SetRefs([]string{"registry.test/elsewhere/svc:1.0"}))
 	_, _ = src.List(ctx)
-	if _, err := src.GetBuild(ctx, old.Origin); !errors.Is(err, templates.ErrTemplateNotFound) {
-		t.Errorf("GetBuild after the template moved repository: %v; want not found", err)
-	}
+	_, err = src.GetBuild(ctx, old.Origin)
+	require.ErrorIs(t, err, templates.ErrTemplateNotFound, "GetBuild after the template moved repository")
 	// Removing the package revokes it at once.
 	require.NoError(t, src.SetRefs([]string{"registry.test/acme/other:2.0.0"}))
 	_, _ = src.List(ctx)
-	if _, err := src.GetBuild(ctx, old.Origin); !errors.Is(err, templates.ErrTemplateNotFound) {
-		t.Errorf("GetBuild after the package was removed: %v; want not found", err)
-	}
+	_, err = src.GetBuild(ctx, old.Origin)
+	assert.ErrorIs(t, err, templates.ErrTemplateNotFound, "GetBuild after the package was removed")
 }
 
 // With several versions listed, a bare name gets the listed default, not the
@@ -1254,20 +1174,22 @@ func TestSetPackagesDefaults(t *testing.T) {
 	require.NoError(t, src.SetPackages([]Package{{Ref: repo + ":1.0.0", Default: true}, {Ref: repo + ":2.0.0"}}))
 	ctx := t.Context()
 	got, err := src.Get(ctx, "svc")
-	if err != nil || got.Manifest.Version != "1.0.0" || !src.IsDefault(got) {
-		t.Fatalf("Get(svc) = %v, %v; want the default 1.0.0", got, err)
-	}
+	require.NoError(t, err, "Get(svc)")
+	require.Equal(t, "1.0.0", got.Manifest.Version, "Get(svc): want the default")
+	require.True(t, src.IsDefault(got), "Get(svc): want the default")
 	newer, err := src.Get(ctx, "svc@2.0.0")
-	if err != nil || src.IsDefault(newer) {
-		t.Errorf("Get(svc@2.0.0) = %v, %v; want 2.0.0, not the default", newer, err)
+	if assert.NoError(t, err, "Get(svc@2.0.0)") {
+		assert.False(t, src.IsDefault(newer), "Get(svc@2.0.0): want 2.0.0, not the default")
 	}
-	if list, err := src.List(ctx); err != nil || len(list) != 2 {
-		t.Errorf("List = %v, %v; want both versions", list, err)
+	list, err := src.List(ctx)
+	if assert.NoError(t, err) {
+		assert.Len(t, list, 2, "want both versions")
 	}
 	// The default moves.
 	require.NoError(t, src.SetPackages([]Package{{Ref: repo + ":1.0.0"}, {Ref: repo + ":2.0.0", Default: true}}))
-	if got, err := src.Get(ctx, "svc"); err != nil || got.Manifest.Version != "2.0.0" {
-		t.Errorf("after the default moved: %v, %v; want 2.0.0", got, err)
+	got, err = src.Get(ctx, "svc")
+	if assert.NoError(t, err, "after the default moved") {
+		assert.Equal(t, "2.0.0", got.Manifest.Version, "after the default moved")
 	}
 }
 
@@ -1277,14 +1199,12 @@ func TestSetPackagesPublishesAtOnce(t *testing.T) {
 	reg, clk := &registryFake{}, newClock()
 	reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
 	src := mustNew(t, Options{Refs: []string{repo + ":1.0.0", "registry.test/acme/other:1.0.0"}, Open: reg.open, Now: clk.now})
-	if _, err := src.List(t.Context()); err != nil { // the first refresh
-		t.Fatal(err)
-	}
+	_, err := src.List(t.Context()) // the first refresh
+	require.NoError(t, err)
 	require.NoError(t, src.SetRefs([]string{"registry.test/acme/other:1.0.0"}))
 	// The embedded Source's List: no refresh in between.
-	if got, err := src.Source.Get(t.Context(), "svc"); err == nil {
-		t.Errorf("Get(svc) right after its package was removed = %v; want not found", got)
-	}
+	got, err := src.Source.Get(t.Context(), "svc")
+	assert.Error(t, err, "Get(svc) right after its package was removed = %v; want not found", got)
 }
 
 // --template-ref repeated with two versions of one template: a bare name
@@ -1295,12 +1215,12 @@ func TestSetRefsSeveralVersionsGetsLatest(t *testing.T) {
 	reg.push(t, repo, templateFS("2.0.0", "two\n"), "2.0.0")
 	src := mustNew(t, Options{Refs: []string{repo + ":2.0.0", repo + ":1.0.0"}, Open: reg.open, Now: clk.now})
 	got, err := src.Get(t.Context(), "svc")
-	if err != nil || got.Manifest.Version != "2.0.0" || !src.IsDefault(got) {
-		t.Fatalf("Get(svc) = %v, %v; want the latest, 2.0.0, as the default", got, err)
-	}
+	require.NoError(t, err, "Get(svc)")
+	require.Equal(t, "2.0.0", got.Manifest.Version, "Get(svc): want the latest as the default")
+	require.True(t, src.IsDefault(got), "Get(svc): want the latest as the default")
 	older, err := src.Get(t.Context(), "svc@1.0.0")
-	if err != nil || src.IsDefault(older) {
-		t.Errorf("Get(svc@1.0.0) = %v, %v; want 1.0.0, not the default", older, err)
+	if assert.NoError(t, err, "Get(svc@1.0.0)") {
+		assert.False(t, src.IsDefault(older), "Get(svc@1.0.0): want 1.0.0, not the default")
 	}
 }
 
@@ -1310,12 +1230,9 @@ func TestPublishedRevision(t *testing.T) {
 	reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
 	src := mustNew(t, Options{Open: reg.open, Now: clk.now})
 	require.NoError(t, src.SetPackagesAt(5, []Package{{Ref: repo + ":1.0.0", Default: true}}))
-	if _, err := src.List(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if got := src.PublishedRevision(); got != 5 {
-		t.Errorf("PublishedRevision = %d; want 5", got)
-	}
+	_, err := src.List(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, int64(5), src.PublishedRevision(), "PublishedRevision")
 }
 
 // A default that failed to load says so and what to do, never to wait.
@@ -1325,11 +1242,13 @@ func TestFailedDefaultSaysToNameAnotherVersion(t *testing.T) {
 	src := mustNew(t, Options{Open: reg.open, Now: clk.now})
 	require.NoError(t, src.SetPackages([]Package{{Ref: repo + ":1.0.0"}, {Ref: repo + ":9.9.9", Default: true}}))
 	_, err := src.Get(t.Context(), "svc")
-	if !errors.Is(err, templates.ErrTemplateNotFound) || !strings.Contains(err.Error(), "default version failed to load; name another version") || strings.Contains(err.Error(), "still loading") {
-		t.Errorf("Get(svc) with a failed default: %v", err)
+	require.ErrorIs(t, err, templates.ErrTemplateNotFound, "Get(svc) with a failed default")
+	if assert.ErrorContains(t, err, "default version failed to load; name another version", "Get(svc) with a failed default") {
+		assert.NotContains(t, err.Error(), "still loading", "Get(svc) with a failed default")
 	}
-	if got, err := src.Get(t.Context(), "svc@1.0.0"); err != nil || got.Manifest.Version != "1.0.0" {
-		t.Errorf("Get(svc@1.0.0) = %v, %v", got, err)
+	got, err := src.Get(t.Context(), "svc@1.0.0")
+	if assert.NoError(t, err, "Get(svc@1.0.0)") {
+		assert.Equal(t, "1.0.0", got.Manifest.Version, "Get(svc@1.0.0)")
 	}
 }
 
@@ -1340,8 +1259,8 @@ func TestFailedOnlyDefaultHasNoVersionHint(t *testing.T) {
 	src := mustNew(t, Options{Open: reg.open, Now: clk.now})
 	require.NoError(t, src.SetPackages([]Package{{Ref: repo + ":9.9.9", Default: true}}))
 	_, err := src.Get(t.Context(), "svc")
-	if err == nil || !strings.Contains(err.Error(), "default version failed to load") || strings.Contains(err.Error(), "name another version") {
-		t.Errorf("Get(svc) with its only version failing: %v", err)
+	if assert.ErrorContains(t, err, "default version failed to load", "Get(svc) with its only version failing") {
+		assert.NotContains(t, err.Error(), "name another version", "Get(svc) with its only version failing")
 	}
 }
 
@@ -1353,16 +1272,14 @@ func TestMovedDefaultIsLoadingUntilPublished(t *testing.T) {
 	reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
 	src := mustNew(t, Options{Open: reg.open, Now: clk.now})
 	require.NoError(t, src.SetRefs([]string{repo + ":9.9.9"}))
-	if _, err := src.Get(t.Context(), "svc"); err == nil || !strings.Contains(err.Error(), "default version failed to load") {
-		t.Fatalf("Get(svc) with its default failing: %v", err)
-	}
+	_, err := src.Get(t.Context(), "svc")
+	require.ErrorContains(t, err, "default version failed to load", "Get(svc) with its default failing")
 	src.refreshMu.Lock() // a refresh running, so the new list waits for it
-	err := src.SetRefs([]string{repo + ":1.0.0"})
+	err = src.SetRefs([]string{repo + ":1.0.0"})
 	src.refreshMu.Unlock()
 	require.NoError(t, err)
-	if _, err := src.Source.Get(t.Context(), "svc"); err == nil || !strings.Contains(err.Error(), "still loading") {
-		t.Errorf("Get(svc) before the new list is published: %v; want still loading", err)
-	}
+	_, err = src.Source.Get(t.Context(), "svc")
+	assert.ErrorContains(t, err, "still loading", "Get(svc) before the new list is published")
 }
 
 // A list that changes only other packages leaves a failed default failed,
@@ -1373,35 +1290,34 @@ func TestUnmovedDefaultStaysFailedUntilPublished(t *testing.T) {
 	reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
 	src := mustNew(t, Options{Open: reg.open, Now: clk.now})
 	require.NoError(t, src.SetPackagesAt(1, []Package{{Ref: repo + ":9.9.9", Default: true}}))
-	if _, err := src.Get(t.Context(), "svc"); err == nil || !strings.Contains(err.Error(), "default version failed to load") {
-		t.Fatalf("Get(svc) with its default failing: %v", err)
-	}
+	_, err := src.Get(t.Context(), "svc")
+	require.ErrorContains(t, err, "default version failed to load", "Get(svc) with its default failing")
 	src.refreshMu.Lock() // a refresh running, so the new list waits for it
-	err := src.SetPackagesAt(2, []Package{{Ref: repo + ":9.9.9", Default: true}, {Ref: repo + ":1.0.0"}})
+	err = src.SetPackagesAt(2, []Package{{Ref: repo + ":9.9.9", Default: true}, {Ref: repo + ":1.0.0"}})
 	src.refreshMu.Unlock()
 	require.NoError(t, err)
-	if _, err := src.Source.Get(t.Context(), "svc"); err == nil || !strings.Contains(err.Error(), "default version failed to load") {
-		t.Errorf("Get(svc) with the same default before the new list is published: %v; want its default failed", err)
-	}
+	_, err = src.Source.Get(t.Context(), "svc")
+	assert.ErrorContains(t, err, "default version failed to load", "Get(svc) with the same default before the new list is published: want its default failed")
 }
 
 func TestInspect(t *testing.T) {
 	reg := &registryFake{}
 	desc := reg.push(t, repo, templateFS("1.2.0", "x\n"), "1.2")
 	got, err := Inspect(t.Context(), repo+":1.2", reg.open)
-	if err != nil || got.Template != "svc" || got.Version != "1.2.0" || got.Digest != desc.Digest || got.Ref != repo+":1.2" {
-		t.Fatalf("Inspect = %+v, %v", got, err)
-	}
+	require.NoError(t, err, "Inspect")
+	require.Equal(t, "svc", got.Template, "Inspect")
+	require.Equal(t, "1.2.0", got.Version, "Inspect")
+	require.Equal(t, desc.Digest, got.Digest, "Inspect")
+	require.Equal(t, repo+":1.2", got.Ref, "Inspect")
 	reg.push(t, "registry.test/acme/impostor", templateFS("1.0.0", "x\n"), "1")
-	if _, err := Inspect(t.Context(), "registry.test/acme/impostor:1", reg.open); err == nil || !strings.Contains(err.Error(), `declares template "svc"`) {
-		t.Errorf("Inspect of a misnamed package: %v", err)
-	}
-	if _, err := Inspect(t.Context(), repo+":9.9", reg.open); err == nil {
-		t.Error("Inspect of a missing tag succeeded")
-	}
+	_, err = Inspect(t.Context(), "registry.test/acme/impostor:1", reg.open)
+	require.ErrorContains(t, err, `declares template "svc"`, "Inspect of a misnamed package")
+	_, err = Inspect(t.Context(), repo+":9.9", reg.open)
+	require.Error(t, err, "Inspect of a missing tag succeeded")
 	b, err := FormatPackages([]string{repo + ":1.2"})
 	require.NoError(t, err)
-	if refs, err := ParsePackages(b); err != nil || len(refs) != 1 || refs[0] != repo+":1.2" {
-		t.Errorf("FormatPackages doesn't round-trip: %q → %v, %v", b, refs, err)
+	refs, err := ParsePackages(b)
+	if assert.NoError(t, err, "FormatPackages doesn't round-trip: %q", b) {
+		assert.Equal(t, []string{repo + ":1.2"}, refs, "FormatPackages doesn't round-trip: %q", b)
 	}
 }
