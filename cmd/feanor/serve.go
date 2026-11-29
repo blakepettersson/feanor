@@ -22,6 +22,7 @@ import (
 	"github.com/blakepettersson/feanor/internal/delivery"
 	"github.com/blakepettersson/feanor/internal/discovery"
 	"github.com/blakepettersson/feanor/internal/mcpserver"
+	"github.com/blakepettersson/feanor/internal/preview"
 	"github.com/blakepettersson/feanor/internal/principal"
 	"github.com/blakepettersson/feanor/internal/safehttp"
 	"github.com/blakepettersson/feanor/internal/scaffold"
@@ -271,18 +272,6 @@ func (o *serveOptions) validateClient(hasClient bool) error {
 	return nil
 }
 
-// retireAfter is how long a build template references moved off stays
-// creatable by digest. A client provider's download link re-renders its
-// preview when used, so with one a build stays creatable at least as long as
-// a link lives; without one, --delivery-ttl (which has a default) must not
-// keep a bad release creatable any longer.
-func (o *serveOptions) retireAfter(hasClient bool) time.Duration {
-	if !hasClient {
-		return 2 * o.resolveInterval
-	}
-	return max(2*o.resolveInterval, o.deliveryTTL)
-}
-
 func (o *serveOptions) run(ctx context.Context) error {
 	// stdout belongs to the MCP protocol under stdio, so log to stderr.
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -291,17 +280,18 @@ func (o *serveOptions) run(ctx context.Context) error {
 	var store catalog.Store
 	var deliveries delivery.Store
 	var scans discovery.Store
+	var previews preview.Store
 	if url := os.Getenv("DATABASE_URL"); url != "" {
 		pg, err := postgres.Open(ctx, url)
 		if err != nil {
 			return err
 		}
 		defer pg.Close()
-		store, deliveries, scans = pg, pg, pg
+		store, deliveries, scans, previews = pg, pg, pg, pg
 		log.Info("catalog: postgres")
 	} else {
 		mem := catalog.NewMemoryStore()
-		store, deliveries, scans = mem, delivery.NewMemoryStore(), mem
+		store, deliveries, scans, previews = mem, delivery.NewMemoryStore(), mem, preview.NewMemoryStore()
 		log.Warn("catalog: in-memory (set DATABASE_URL to persist)")
 	}
 	specs, err := o.providerSpecs()
@@ -321,7 +311,6 @@ func (o *serveOptions) run(ctx context.Context) error {
 	if len(o.templateRefs) > 0 || o.packagesFile != "" {
 		opts := oci.Options{
 			Refs: o.templateRefs, AllowUnsigned: o.allowUnsigned, ResolveInterval: o.resolveInterval,
-			RetireAfter: o.retireAfter(hasKind(specs, "client")),
 		}
 		// Read before anything starts, so a missing or broken file fails
 		// startup; once running, a bad edit keeps the last good set.
@@ -377,6 +366,7 @@ func (o *serveOptions) run(ctx context.Context) error {
 		Funcs:    templates.Funcs(),
 		Allowed:  o.allowed,
 		DraftTTL: o.draftTTL,
+		Previews: previews,
 	}
 
 	// Discovery starts once the catalog, providers and templates are set

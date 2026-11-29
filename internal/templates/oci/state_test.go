@@ -186,13 +186,15 @@ func TestView(t *testing.T) {
 func TestEvictions(t *testing.T) {
 	at := func(s int) time.Time { return time.Unix(int64(s), 0) }
 	cur := tpl("a", "1", "sha256:cur")
+	cur.Origin = templates.Origin{Repository: "registry.test/a/a", ManifestDigest: "sha256:cur"}
 	builds := map[digest.Digest]*build{
 		"sha256:old":    {tpl: tpl("a", "0", "sha256:old"), used: at(1)},
 		"sha256:cur":    {tpl: cur, used: at(2)},
 		"sha256:middle": {tpl: tpl("a", "0.5", "sha256:middle"), used: at(3)},
 		"sha256:recent": {tpl: tpl("a", "0.9", "sha256:recent"), used: at(4)},
 	}
-	current := map[string]*entry{"k": {tpl: cur}}
+	// The entry holds the build as served from another repository, a copy.
+	current := map[string]*entry{"k": {tpl: fromRepository(cur, "registry.test/mirror/a")}, "failed": {}}
 	// Least recently used first, skipping the build a reference points at.
 	if got := evictions(builds, current, 2); !slices.Equal(got, []digest.Digest{"sha256:old", "sha256:middle"}) {
 		t.Errorf("evictions = %v", got)
@@ -229,41 +231,5 @@ func TestFollowedTag(t *testing.T) {
 		if err := followedTag(c.tag, c.version); (err == nil) != c.ok {
 			t.Errorf("followedTag(%q, %q) = %v, want ok %v", c.tag, c.version, err, c.ok)
 		}
-	}
-}
-
-func TestRetire(t *testing.T) {
-	v1, v2 := tpl("svc", "1.0.0", "sha256:one"), tpl("svc", "2.0.0", "sha256:two")
-	other := tpl("other", "1.0.0", "sha256:other")
-	names := map[string]bool{"svc": true, "other": true}
-	t0, grace := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC), time.Minute
-
-	// v1 leaves the view: retired from now; what stays isn't.
-	r := retire([]*templates.Template{v1, other}, []*templates.Template{v2, other}, nil, names, t0, grace)
-	if len(r) != 1 || !r[v1].Equal(t0) {
-		t.Fatalf("after v1 left: %v", r)
-	}
-	if got := recent(r, t0.Add(grace-time.Second), grace); !slices.Equal(got, []*templates.Template{v1}) {
-		t.Errorf("within grace: %v", got)
-	}
-	if got := recent(r, t0.Add(grace), grace); len(got) != 0 {
-		t.Errorf("after grace: %v", got)
-	}
-
-	// Back in the view, it isn't retired; leaving again later restarts it.
-	if back := retire([]*templates.Template{v2}, []*templates.Template{v1}, r, names, t0.Add(time.Second), grace); len(back) != 1 || !back[v2].Equal(t0.Add(time.Second)) {
-		t.Errorf("v1 back, v2 left: %v", back)
-	}
-	// A build already retired keeps the time it first left.
-	if again := retire([]*templates.Template{v1}, nil, r, names, t0.Add(30*time.Second), grace); !again[v1].Equal(t0) {
-		t.Errorf("left again while retired: %v", again)
-	}
-	// Past grace, an entry is dropped.
-	if late := retire(nil, nil, r, names, t0.Add(grace), grace); len(late) != 0 {
-		t.Errorf("past grace: %v", late)
-	}
-	// A template no longer configured keeps nothing: removal revokes at once.
-	if gone := retire([]*templates.Template{v1, other}, nil, r, map[string]bool{"other": true}, t0, grace); len(gone) != 1 || gone[other].IsZero() {
-		t.Errorf("svc removed: %v", gone)
 	}
 }

@@ -1124,27 +1124,6 @@ func TestServeAllowedHost(t *testing.T) {
 	}
 }
 
-// Only a client provider's download links keep a moved-off build creatable
-// longer than two resolve intervals; --delivery-ttl's default must not
-// stretch the window for a server issuing none.
-func TestRetireAfter(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		hasClient bool
-		ttl       time.Duration
-		want      time.Duration
-	}{
-		{"no client provider ignores the delivery TTL", false, time.Hour, 10 * time.Minute},
-		{"a client provider covers a longer link", true, time.Hour, time.Hour},
-		{"a client provider with a short link keeps two intervals", true, 3 * time.Minute, 10 * time.Minute},
-	} {
-		o := serveOptions{resolveInterval: 5 * time.Minute, deliveryTTL: tc.ttl}
-		if got := o.retireAfter(tc.hasClient); got != tc.want {
-			t.Errorf("%s: retireAfter = %s, want %s", tc.name, got, tc.want)
-		}
-	}
-}
-
 // tokens is the environment the serve and discover tests check flags
 // against: a distinct token for each variable they name, none for
 // EMPTY_TOKEN or anything else.

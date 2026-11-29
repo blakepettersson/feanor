@@ -54,7 +54,7 @@ kind: Deployment
 metadata:
   name: feanor
 spec:
-  replicas: 2   # the server is stateless; previews survive across replicas
+  replicas: 2   # previews are stored in the database, so any replica creates them
   selector:
     matchLabels: { app: feanor }
   template:

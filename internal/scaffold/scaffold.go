@@ -1,11 +1,13 @@
 // Package scaffold is the create-a-project use case: list templates, preview
 // a render, and create the repository plus its catalog entry.
 //
-// Previews are stateless: the preview ID encodes the template ref, digest and
-// resolved inputs, and Create re-renders from them. Because rendering is
-// hermetic, the result is identical to what was previewed; if the template
-// changed in between, Create refuses and asks for a new preview. This keeps
-// the server free of session state, matching the stateless MCP spec.
+// A preview is stored (internal/preview): the preview ID is an opaque key
+// for an immutable record of the exact build, the inputs and the
+// destination, so a caller can name a preview but never alter one, and any
+// replica can create it, fetching the build if it hasn't loaded it. Create
+// re-renders from the record; because rendering is hermetic, the result is
+// identical to what was previewed, and if the files differ anyway Create
+// refuses and asks for a new preview.
 package scaffold
 
 import (
@@ -18,11 +20,13 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"text/template"
 	"time"
 
 	"github.com/blakepettersson/feanor/internal/catalog"
 	"github.com/blakepettersson/feanor/internal/gitprovider"
+	"github.com/blakepettersson/feanor/internal/preview"
 	"github.com/blakepettersson/feanor/internal/principal"
 	"github.com/blakepettersson/feanor/internal/templates"
 )
@@ -31,7 +35,7 @@ var (
 	ErrNotAllowed      = errors.New("template is not on the allow-list")
 	ErrNameTaken       = errors.New("a project with this name already exists")
 	ErrTemplateChanged = errors.New("the template changed since the preview; preview again")
-	ErrBadPreview      = errors.New("invalid or outdated preview_id; call preview_project again")
+	ErrBadPreview      = errors.New("invalid, unknown or expired preview_id (previews last an hour); call preview_project again")
 	ErrUnknownProvider = errors.New("no such provider; call list_providers")
 	ErrNoDraft         = errors.New("no draft project with that name; link_repo claims projects created with a client provider (list_projects shows them with state \"client\")")
 	ErrRepoMismatch    = errors.New("the repository's .feanor/answers.json doesn't match the draft")
@@ -53,7 +57,39 @@ type Service struct {
 	// DraftTTL is how long a client provider's project stays a draft in
 	// the catalog, holding its name, before it is dropped unless claimed.
 	DraftTTL time.Duration
-	Now      func() time.Time
+	// Previews stores previews. Replicas sharing a catalog must share it,
+	// so a preview made on one can be created on another; nil means an
+	// in-process store, enough for one process.
+	Previews preview.Store
+	// MaxPreviews bounds the previews made within preview.Lifetime; 0 or
+	// less means preview.DefaultMax.
+	MaxPreviews int
+	Now         func() time.Time
+
+	localOnce sync.Once
+	local     preview.Store
+}
+
+// maxPreviews is n, or preview.DefaultMax when n isn't positive.
+func maxPreviews(n int) int {
+	if n <= 0 {
+		return preview.DefaultMax
+	}
+	return n
+}
+
+func (s *Service) previews() preview.Store {
+	if s.Previews != nil {
+		return s.Previews
+	}
+	s.localOnce.Do(func() { s.local = preview.NewMemoryStore() })
+	return s.local
+}
+
+// buildSource is a templates.Source that can fetch a build it served before
+// by its origin, even one its references have moved off (oci.Source).
+type buildSource interface {
+	GetBuild(ctx context.Context, o templates.Origin) (*templates.Template, error)
 }
 
 // TemplateInfo is what agents see when choosing a template.
@@ -207,7 +243,9 @@ func (s *Service) checkName(ctx context.Context, name string) error {
 	return nameTaken(name, existing)
 }
 
-// previewToken is what a preview ID encodes.
+// previewToken is what a pv2_ preview ID encodes. Replicas of the previous
+// release still make them during a rollout, so they are accepted while their
+// build is current (see lookup).
 type previewToken struct {
 	V        int            `json:"v"`
 	Template string         `json:"t"`
@@ -253,7 +291,8 @@ func decodePreview(id string) (previewToken, error) {
 var keyFiles = []string{"README.md", ".github/CODEOWNERS", "CODEOWNERS"}
 
 // Preview renders a template with inputs and checks where it would go. It
-// writes nothing.
+// stores the preview, creatable for preview.Lifetime, and creates nothing
+// else.
 func (s *Service) Preview(ctx context.Context, _ principal.Principal, ref string, inputs map[string]any, opts PreviewOptions) (*Preview, error) {
 	if err := checkPreviewOptions(opts.Provider, opts.Directory); err != nil {
 		return nil, err
@@ -277,14 +316,16 @@ func (s *Service) Preview(ctx context.Context, _ principal.Principal, ref string
 	if err != nil {
 		return nil, err
 	}
-	id, err := encodePreview(previewToken{
-		V: previewVersion, Template: r.Template, Version: r.Version, Digest: r.Digest, Inputs: r.Inputs,
-		Provider: providerName, Directory: opts.Directory,
-	})
-	if err != nil {
+	now := s.now()
+	rec := preview.New(preview.Record{
+		ID: preview.NewID(), Template: r.Template, Version: r.Version,
+		Repository: t.Origin.Repository, ManifestDigest: t.Origin.ManifestDigest, ContentDigest: r.Digest,
+		Inputs: r.Inputs, Provider: providerName, Directory: opts.Directory,
+	}, now)
+	if err := s.previews().PutPreview(ctx, rec, now, maxPreviews(s.MaxPreviews)); err != nil {
 		return nil, err
 	}
-	return newPreview(id, r, providerName, dest), nil
+	return newPreview(rec.ID, r, providerName, dest), nil
 }
 
 // Created is the result of Create.
@@ -302,52 +343,97 @@ type Created struct {
 // previewed is a preview ID rendered again: exactly the files the preview
 // showed, for the provider it chose.
 type previewed struct {
-	tok          previewToken
+	rec          preview.Record
 	providerName string
 	provider     gitprovider.Provider
 	t            *templates.Template
 	r            *templates.Rendered
 }
 
-// rerender decodes a preview ID and renders it again, refusing if the
-// template's files are no longer the ones previewed.
-func (s *Service) rerender(ctx context.Context, previewID string) (previewed, error) {
-	tok, err := decodePreview(previewID)
+// rerender looks up a preview and renders it again, refusing if the
+// template's files are no longer the ones previewed. A download link's
+// re-render (download) isn't held to preview.Lifetime: the link's own expiry
+// bounds it, and the preview was kept for it.
+func (s *Service) rerender(ctx context.Context, previewID string, download bool) (previewed, error) {
+	rec, err := s.lookup(ctx, previewID, download)
 	if err != nil {
 		return previewed{}, err
 	}
-	// The preview ID comes from the caller, so bound what Preview bounded.
-	if checkPreviewOptions(tok.Provider, tok.Directory) != nil {
+	// Bound what Preview bounded: a pv2_ ID's fields come from the caller.
+	if checkPreviewOptions(rec.Provider, rec.Directory) != nil {
 		return previewed{}, ErrBadPreview
 	}
 	// Exactly the provider the preview showed, never another: a provider
 	// removed since then fails rather than sending the repo elsewhere.
-	providerName, provider, err := s.provider(tok.Provider)
+	providerName, provider, err := s.provider(rec.Provider)
 	if err != nil {
 		return previewed{}, fmt.Errorf("the previewed provider is no longer configured; preview again: %w", err)
 	}
-	// Fetch by digest, not version: the digest pins exactly the files that
-	// were previewed, so a source still serving them can do so even if the
-	// version now points elsewhere (an OCI source does for a while after a
-	// tag moves off them).
-	t, err := s.template(ctx, tok.Template+"@"+tok.Digest)
+	t, err := s.build(ctx, rec)
 	if errors.Is(err, templates.ErrTemplateNotFound) {
 		// Keep the source's error: it says why, e.g. a template that failed to load.
-		return previewed{}, fmt.Errorf("%w: the previewed build of %s@%s is no longer available (%w)", ErrTemplateChanged, tok.Template, tok.Version, err)
+		return previewed{}, fmt.Errorf("%w: the previewed build of %s@%s is no longer available (%w)", ErrTemplateChanged, rec.Template, rec.Version, err)
 	}
 	if err != nil {
 		return previewed{}, err
 	}
-	// The preview ID comes from the caller, and a Source may resolve refs
-	// more loosely than DirSource does, so check the digest itself.
-	if t.Digest != tok.Digest {
+	// A Source may resolve more loosely than DirSource does, so check the
+	// files themselves.
+	if t.Digest != rec.ContentDigest || t.Manifest.Name != rec.Template {
 		return previewed{}, ErrTemplateChanged
 	}
-	r, err := templates.Render(t, tok.Inputs, s.Funcs)
+	r, err := templates.Render(t, rec.Inputs, s.Funcs)
 	if err != nil {
 		return previewed{}, err
 	}
-	return previewed{tok: tok, providerName: providerName, provider: provider, t: t, r: r}, nil
+	return previewed{rec: rec, providerName: providerName, provider: provider, t: t, r: r}, nil
+}
+
+// lookup is the preview previewID names: a stored one, or a pv2_ ID's
+// contents.
+func (s *Service) lookup(ctx context.Context, previewID string, download bool) (preview.Record, error) {
+	if strings.HasPrefix(previewID, previewPrefix) {
+		tok, err := decodePreview(previewID)
+		if err != nil {
+			return preview.Record{}, err
+		}
+		// No manifest digest, so build finds only a build the source still
+		// serves: a pv2_ ID works while its build is current here.
+		return preview.Record{
+			ID: previewID, Template: tok.Template, Version: tok.Version, ContentDigest: tok.Digest,
+			Inputs: tok.Inputs, Provider: tok.Provider, Directory: tok.Directory,
+		}, nil
+	}
+	if !preview.ValidID(previewID) {
+		return preview.Record{}, ErrBadPreview
+	}
+	now := s.now()
+	rec, err := s.previews().GetPreview(ctx, previewID, now)
+	if errors.Is(err, preview.ErrNotFound) {
+		return preview.Record{}, ErrBadPreview
+	}
+	if err != nil {
+		return preview.Record{}, err
+	}
+	if !download {
+		if err := preview.Creatable(rec, now); err != nil {
+			return preview.Record{}, fmt.Errorf("%w: %w", ErrBadPreview, err)
+		}
+	}
+	return rec, nil
+}
+
+// build is the template rec rendered: the exact build by its origin from a
+// source that can fetch one (which refuses a template no longer served),
+// else the build its source serves with those files now.
+func (s *Service) build(ctx context.Context, rec preview.Record) (*templates.Template, error) {
+	if !s.allowed(rec.Template) {
+		return nil, fmt.Errorf("%w: %s", ErrNotAllowed, rec.Template)
+	}
+	if bs, ok := s.Templates.(buildSource); ok && rec.ManifestDigest != "" {
+		return bs.GetBuild(ctx, templates.Origin{Repository: rec.Repository, ManifestDigest: rec.ManifestDigest})
+	}
+	return s.Templates.Get(ctx, rec.Template+"@"+rec.ContentDigest)
 }
 
 // Delivery is a client provider's project, ready for the caller to
@@ -363,7 +449,7 @@ type Delivery struct {
 // checks that its name is still free: the name was checked at preview and
 // create, but nothing held it since.
 func (s *Service) Deliver(ctx context.Context, previewID, createdBy string) (Delivery, error) {
-	pv, err := s.rerender(ctx, previewID)
+	pv, err := s.rerender(ctx, previewID, true)
 	if err != nil {
 		return Delivery{}, err
 	}
@@ -464,16 +550,16 @@ func (s *Service) checkRepo(ctx context.Context, p catalog.Project, repoURL stri
 // Create re-renders a preview, creates the repository and registers it; a
 // client provider instead returns a download for the caller.
 func (s *Service) Create(ctx context.Context, who principal.Principal, previewID string) (Created, error) {
-	pv, err := s.rerender(ctx, previewID)
+	pv, err := s.rerender(ctx, previewID, false)
 	if err != nil {
 		return Created{}, err
 	}
-	tok, providerName, provider, t, r := pv.tok, pv.providerName, pv.provider, pv.t, pv.r
+	rec, providerName, provider, t, r := pv.rec, pv.providerName, pv.provider, pv.t, pv.r
 	if err := s.checkName(ctx, r.Repo.Name); err != nil {
 		return Created{}, err
 	}
 
-	repo, err := provider.CreateRepository(ctx, r.Repo, r.Files, gitprovider.Options{Directory: tok.Directory, Preview: previewID, CreatedBy: who.Subject})
+	repo, err := provider.CreateRepository(ctx, r.Repo, r.Files, gitprovider.Options{Directory: rec.Directory, Preview: previewID, CreatedBy: who.Subject})
 	if err != nil {
 		s.audit(ctx, who, "project.create_failed", r.Repo.Name, createFailedDetails(err, repo.URL, t, providerName))
 		return Created{}, createFailed(err, repo.URL)
@@ -484,6 +570,13 @@ func (s *Service) Create(ctx context.Context, who principal.Principal, previewID
 	}
 	if d := repo.Download; d != nil {
 		s.audit(ctx, who, "project.delivery_created", r.Repo.Name, deliveryDetails(r.Repo.Name, t, providerName, d))
+		// The link re-renders this preview when used, so keep it until the
+		// link expires (a pv2_ ID has nothing stored to keep).
+		if preview.ValidID(previewID) {
+			if err := s.previews().KeepPreview(ctx, previewID, d.ExpiresAt, s.now()); err != nil {
+				return Created{}, fmt.Errorf("the download link was made, but keeping its preview failed, so it may not work; create again: %w", err)
+			}
+		}
 		return Created{Warnings: warnings, Download: d}, nil
 	}
 

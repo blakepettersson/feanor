@@ -17,6 +17,7 @@ The developer starting a project. Success = from "I need a new service" to a wor
 cmd/feanor/                 cobra CLI: `serve` (flags, wiring, stdio or Streamable HTTP), `templates validate|render|schema|push|init` (`render --compare`), `version`
 internal/templates/        manifest parsing (YAML), input validation, deterministic rendering, Check, template sources
 internal/templates/oci/    OCI template packages: Source (background refresh, resolve, verify, pull, unpack with limits, cache by digest), Push, the packages file (parse, edit, follow)
+internal/preview/           stored previews: the record, the pure rules (IDs, the hour a preview lasts, the bound, the sweep), the Store interface and MemoryStore; storetest/ is the suite every Store passes (Postgres in e2e)
 internal/templates/packagelist/ the package list as append-only revisions in a database: the pure core (validation, what each kind of write makes of the list, diffs), the Store interface and MemoryStore; storetest/ is the suite every Store passes (Postgres in e2e)
 internal/templatise/       templates made from, and checked against, an existing project: source selection (git tracked files or a walk), init's rewrite plan, secret detection (gitleaks' rules, embedded as gitleaks.json), round trip, leak check
 internal/scaffold/         the use case: ListTemplates, Preview, Create
@@ -36,7 +37,7 @@ e2e/                       separate Go module: Docker-backed tests (testcontaine
 tools/                     separate Go module for dev tools run with `go tool -modfile=tools/go.mod` (goreleaser), so their dependencies stay out of feanor's go.mod
 ```
 
-Dependency direction: `mcpserver` → `scaffold` → `templates`, `catalog`, `gitprovider`, `principal`; `templatise` → `templates`, `bundle`; `delivery` → `gitprovider`, `bundle` (wired in by `cmd/feanor`, so `scaffold` never imports it), and `catalog/postgres` → `delivery` and `templates/packagelist` for its stores; `discovery` → `catalog` (wired in by `cmd/feanor`). Core packages must not import the MCP SDK.
+Dependency direction: `mcpserver` → `scaffold` → `templates`, `catalog`, `gitprovider`, `principal`, `preview`; `templatise` → `templates`, `bundle`; `delivery` → `gitprovider`, `bundle` (wired in by `cmd/feanor`, so `scaffold` never imports it), and `catalog/postgres` → `delivery`, `preview` and `templates/packagelist` for its stores; `discovery` → `catalog` (wired in by `cmd/feanor`). Core packages must not import the MCP SDK.
 
 ## Commands
 
@@ -58,7 +59,7 @@ make build && claude mcp add --transport stdio feanor -- "$PWD/bin/feanor" serve
 
 - **Go**, MCP Go SDK v1.8.x (`github.com/modelcontextprotocol/go-sdk/mcp`). TypeScript only for future MCP Apps UI bundles.
 - **Templates**: Go `text/template` + **Sprig hermetic** functions (less the ones that aren't, `templates.notHermetic`, and with size-building ones bounded; `TestFuncsAreReviewed` lists every function served), plus Feanor's own `goinitialisms`, all from `templates.Funcs()`: the one function map, used by the server, the CLI and templatise. A function added there needs every server upgraded before a template uses it. No Jinja. Only files ending `.tmpl` are rendered (suffix stripped); everything else is copied verbatim, so `${{ }}` in GitHub Actions needs no escaping. Paths may contain `{{ }}`. `conditions` in `feanor.yaml` (`feanor.json` still accepted) include or skip files. The author guide is `docs/templates.md`.
-- **Rendering must stay deterministic.** Previews are stateless: `preview_id` encodes template name, version, digest and inputs; `create_project` re-renders and refuses if the digest changed. Never add non-hermetic functions.
+- **Rendering must stay deterministic.** Previews are stored (`internal/preview`): `preview_id` is an opaque key for an immutable record of the exact build (repository and manifest digest), the inputs and the destination, in the catalog's database when there is one, so any replica can create it. A preview is creatable for an hour (a download link keeps it for the link's lifetime); `create_project` re-renders and refuses if the digest changed. Never add non-hermetic functions.
 - Every generated project gets `.feanor/answers.json` (template, version, digest, inputs). It powers upgrades and rediscovery.
 - **Storage**: Postgres (CloudNativePG in-cluster). `DATABASE_URL` unset → in-memory store for local dev.
 - **Migrations**: goose v3, SQL files in `internal/catalog/postgres/migrations/` (`NNNNN_name.sql`), applied by every replica on start under a Postgres advisory lock. Forward-only: no `-- +goose Down`, and never edit an applied migration; add a new one. `TestMigrationFiles` enforces the naming and Up-only rules.
@@ -121,7 +122,7 @@ There are two replicas in-cluster, so a rolling deploy runs old and new binaries
 
 - A migration must work with the previous release's binary: add columns nullable or with defaults; rename or drop in a later release, once nothing reads the old shape (expand, then contract).
 - Existing data must keep working. Before tightening validation (template manifests, inputs, names), check what existing templates and catalog rows look like, and say in the commit what breaks.
-- `preview_id` is versioned (`pv1_`, `"v": 1`). A format change bumps the version, and old IDs fail with an error that says to preview again.
+- `preview_id` is versioned by its prefix (`pv3_`, a stored preview's key; `pv1_` and `pv2_` encoded the preview). A format change bumps the version, and old IDs fail with an error that says to preview again; `pv2_` IDs are still accepted, while their build is current, for one release.
 - Tool names and output fields are an API agents depend on: add fields freely, but don't rename or remove them.
 
 ## Testing

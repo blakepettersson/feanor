@@ -242,16 +242,10 @@ func TestTagMovesAfterResolveInterval(t *testing.T) {
 	if err != nil || cur.Manifest.Version != "1.0.1" {
 		t.Fatalf("after the interval: got %v, %v; want 1.0.1", cur, err)
 	}
-	// The old build is still found by digest (create after a preview made
-	// before the move, maybe on a replica not yet re-resolved) for twice the
-	// interval by default, then retired.
-	clk.advance(2*time.Minute - time.Second)
-	if got, err := src.Get(ctx, "svc@"+old.Digest); err != nil || got != old {
-		t.Errorf("by old digest, within two intervals: %v, %v", got, err)
-	}
-	clk.advance(time.Second)
+	// Get serves only what references point at now, by digest too, so
+	// repeated previews can't keep a moved-off build alive.
 	if got, err := src.Get(ctx, "svc@"+old.Digest); !errors.Is(err, templates.ErrTemplateNotFound) {
-		t.Errorf("by old digest, two intervals later: got %v, %v; want not found", got, err)
+		t.Errorf("by old digest after the move: got %v, %v; want not found", got, err)
 	}
 	if _, err := src.Get(ctx, "svc@1.0.0"); !errors.Is(err, templates.ErrTemplateNotFound) {
 		t.Errorf("by old version: want not found, got %v", err)
@@ -1173,27 +1167,156 @@ func TestPushRefPushesUnderTheTag(t *testing.T) {
 	}
 }
 
-// RetireAfter sets how long a moved-off build stays creatable by digest,
-// as a server issuing longer-lived download links needs.
-func TestRetireAfterOption(t *testing.T) {
+// A build first loaded from one repository and then served from a copy in
+// another is named for the copy, so a preview made of it records a
+// repository that is still configured, and create can fetch it.
+func TestCopiedBuildNamesItsRepository(t *testing.T) {
+	reg := &registryFake{}
+	desc := reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0")
+	const mirror = "registry.test/mirror/svc"
+	from, _ := reg.open(repo)
+	to, _ := reg.open(mirror)
+	if _, err := oras.Copy(t.Context(), from, "1.0", to, "1.0", oras.DefaultCopyOptions); err != nil {
+		t.Fatal(err)
+	}
+	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open})
+	ctx := t.Context()
+	first, err := src.Get(ctx, "svc")
+	if err != nil || first.Origin.Repository != repo {
+		t.Fatalf("Get = %+v, %v", first, err)
+	}
+	if err := src.SetRefs([]string{mirror + ":1.0"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := src.Get(ctx, "svc")
+	if err != nil || got.Origin.Repository != mirror || got.Origin.ManifestDigest != desc.Digest.String() || first.Origin.Repository != repo {
+		t.Fatalf("Get from the copy = %+v, %v; want the build named for %s", got, err, mirror)
+	}
+	if _, err := src.GetBuild(ctx, got.Origin); err != nil {
+		t.Errorf("GetBuild of the origin Get gave: %v", err)
+	}
+	// The entry holds a copy of the cached build; it still pins it.
+	src.mu.Lock()
+	drop := evictions(src.builds, src.current, 0)
+	src.mu.Unlock()
+	if len(drop) != 0 {
+		t.Errorf("evictions = %v; the build a reference serves was dropped", drop)
+	}
+}
+
+// layerless is a repository whose layer blobs were deleted (garbage
+// collected, say) while its manifests remain.
+type layerless struct{ oras.Target }
+
+func (l layerless) Fetch(ctx context.Context, d ocispec.Descriptor) (io.ReadCloser, error) {
+	if d.MediaType != ocispec.MediaTypeImageManifest {
+		return nil, fmt.Errorf("%s: %w", d.Digest, errdef.ErrNotFound)
+	}
+	return l.Target.Fetch(ctx, d)
+}
+
+// A build whose blobs the registry lost is not found, so create says to
+// preview again rather than to retry.
+func TestGetBuildOfLostBlobs(t *testing.T) {
+	reg := &registryFake{}
+	reg.push(t, repo, templateFS("1.0.0", "a\n"), "1.0")
+	lost := reg.push(t, repo, templateFS("1.0.1", "b\n"), "lost")
+	open := func(r string) (oras.Target, error) {
+		target, err := reg.open(r)
+		return layerless{target}, err
+	}
+	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open})
+	if _, err := src.List(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	src.open = open
+	_, err := src.GetBuild(t.Context(), templates.Origin{Repository: repo, ManifestDigest: lost.Digest.String()})
+	if !errors.Is(err, templates.ErrTemplateNotFound) {
+		t.Errorf("GetBuild with its layer gone: %v; want not found", err)
+	}
+}
+
+// GetBuild fetches the exact build a stored preview names: from the cache
+// after a tag moved off it, from the registry on a replica that never loaded
+// it, and not once its template is no longer served.
+func TestGetBuild(t *testing.T) {
 	reg, clk := &registryFake{}, newClock()
 	reg.push(t, repo, templateFS("1.0.0", "old\n"), "1.0")
-	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, ResolveInterval: time.Minute, RetireAfter: time.Hour})
-	old, err := src.Get(t.Context(), "svc")
+	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, ResolveInterval: time.Minute})
+	ctx := t.Context()
+	old, err := src.Get(ctx, "svc")
 	if err != nil {
 		t.Fatal(err)
 	}
 	reg.push(t, repo, templateFS("1.0.1", "new\n"), "1.0")
 	clk.advance(time.Minute)
-	if cur, err := src.Get(t.Context(), "svc"); err != nil || cur.Manifest.Version != "1.0.1" {
+	if cur, err := src.Get(ctx, "svc"); err != nil || cur.Manifest.Version != "1.0.1" {
 		t.Fatalf("after the move: %v, %v", cur, err)
 	}
-	clk.advance(time.Hour - time.Second)
-	if got, err := src.Get(t.Context(), "svc@"+old.Digest); err != nil || got != old {
-		t.Errorf("within RetireAfter: %v, %v", got, err)
+	opens := reg.opens
+	if got, err := src.GetBuild(ctx, old.Origin); err != nil || got != old {
+		t.Errorf("GetBuild(old) = %v, %v; want the cached old build", got, err)
 	}
-	clk.advance(time.Second)
-	if _, err := src.Get(t.Context(), "svc@"+old.Digest); !errors.Is(err, templates.ErrTemplateNotFound) {
-		t.Errorf("after RetireAfter: %v", err)
+	if reg.opens != opens {
+		t.Error("GetBuild of a cached build called the registry")
+	}
+
+	// Another replica, which only ever saw the new build, fetches the old one.
+	other := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now})
+	if _, err := other.List(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := other.GetBuild(ctx, old.Origin)
+	if err != nil || got.Digest != old.Digest || got.Origin.ManifestDigest != old.Origin.ManifestDigest {
+		t.Fatalf("GetBuild on another replica = %v, %v; want build %s", got, err, old.Digest)
+	}
+	if again, _ := other.GetBuild(ctx, old.Origin); again != got {
+		t.Error("a fetched build wasn't cached")
+	}
+
+	// The same manifest copied into another configured repository is the
+	// cached build, named for the repository the preview recorded.
+	copied := old.Origin
+	copied.Repository = "registry.test/mirror/svc"
+	if err := src.SetRefs([]string{repo + ":1.0", copied.Repository + ":1.0"}); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = src.List(ctx)
+	if got, err := src.GetBuild(ctx, copied); err != nil || got.Digest != old.Digest || got.Origin.Repository != copied.Repository || old.Origin.Repository != repo {
+		t.Errorf("GetBuild from the mirror = %+v, %v; want the cached build named for the mirror", got, err)
+	}
+	if err := src.SetRefs([]string{repo + ":1.0"}); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = src.List(ctx)
+	// A build of a template that isn't served, never.
+	foreign := templates.Origin{Repository: "registry.test/acme/other", ManifestDigest: old.Origin.ManifestDigest}
+	if _, err := other.GetBuild(ctx, foreign); !errors.Is(err, templates.ErrTemplateNotFound) {
+		t.Errorf("GetBuild of an unserved template: %v; want not found", err)
+	}
+	if _, err := other.GetBuild(ctx, templates.Origin{Repository: repo, ManifestDigest: "md5:x"}); !errors.Is(err, templates.ErrTemplateNotFound) {
+		t.Errorf("GetBuild of a malformed digest: %v; want not found", err)
+	}
+	// A build deleted from the registry is not found, so the caller previews
+	// again rather than retrying.
+	if _, err := other.GetBuild(ctx, templates.Origin{Repository: repo, ManifestDigest: digest.FromString("deleted").String()}); !errors.Is(err, templates.ErrTemplateNotFound) {
+		t.Errorf("GetBuild of a build the registry doesn't have: %v; want not found", err)
+	}
+	// Moving the template to another repository revokes builds from the
+	// old one, cached or not.
+	if err := src.SetRefs([]string{"registry.test/elsewhere/svc:1.0"}); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = src.List(ctx)
+	if _, err := src.GetBuild(ctx, old.Origin); !errors.Is(err, templates.ErrTemplateNotFound) {
+		t.Errorf("GetBuild after the template moved repository: %v; want not found", err)
+	}
+	// Removing the package revokes it at once.
+	if err := src.SetRefs([]string{"registry.test/acme/other:2.0.0"}); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = src.List(ctx)
+	if _, err := src.GetBuild(ctx, old.Origin); !errors.Is(err, templates.ErrTemplateNotFound) {
+		t.Errorf("GetBuild after the package was removed: %v; want not found", err)
 	}
 }
