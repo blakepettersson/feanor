@@ -11,6 +11,7 @@ linters:
     - depguard
     - errname
     - errorlint
+    - exptostd
     - gocritic
     - gosec
     - intrange
@@ -19,15 +20,58 @@ linters:
     - nilerr
     - noctx
     - nolintlint
+    - perfsprint
     - rowserrcheck
     - sqlclosecheck
     - thelper
+    - tparallel
     - unconvert
     - unparam
     - usestdlibvars
     - usetesting
+    - whitespace
 
   settings:
+    # Stricter than the defaults, as Argo CD's .golangci.yaml runs them.
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment # memory layout over readable field order
+        - shadow # too noisy for err := in nested scopes
+    staticcheck:
+      checks:
+        - all
+        - -SA5011 # nil dereference after a nil check: false positives with t.Fatal
+        - -ST1003 # initialisms: our names follow goinitialisms, not staticcheck's list
+        - -ST1016 # receiver names: consistent per type already
+    gocritic:
+      enable-all: true
+      disabled-checks:
+        - appendAssign
+        - appendCombine # several appends can read better than one
+        - assignOp # x = x + y can be clearer than x += y
+        - commentedOutCode
+        - deferInLoop
+        - exitAfterDefer
+        - filepathJoin # flags slash-separated literals, which are fine in tests
+        - hugeParam
+        - importShadow
+        - paramTypeCombine
+        - rangeValCopy
+        - tooManyResultsChecker
+        - typeDefFirst # declaration order is the file's to choose
+        - unnamedResult
+        - whyNoLint # nolintlint already requires an explanation
+    perfsprint:
+      # Only fmt.Errorf without formatting, which should be errors.New;
+      # Sprintf into concatenation reads worse for no measurable gain.
+      integer-format: false
+      string-format: false
+      bool-format: false
+      hex-format: false
+      concat-loop: false
+      err-error: false
+      errorf: true
     depguard:
       # Architecture rules from AGENTS.md, enforced.
       rules:
@@ -68,7 +112,7 @@ linters:
 
 formatters:
   enable:
-    - gofmt
+    - gofumpt
     - goimports
   settings:
     goimports:

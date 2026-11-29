@@ -158,8 +158,10 @@ func noSleep(context.Context, time.Duration) error { return nil }
 
 func TestGitHubList(t *testing.T) {
 	f := &fakeGitHub{pageSize: 2, orgs: map[string][]map[string]any{"acme": {
-		repoNode("R_1", "api", map[string]any{"description": " The API ", "primaryLanguage": map[string]any{"name": "Go"},
-			"repositoryTopics": map[string]any{"nodes": []any{map[string]any{"topic": map[string]any{"name": "payments"}}}}}),
+		repoNode("R_1", "api", map[string]any{
+			"description": " The API ", "primaryLanguage": map[string]any{"name": "Go"},
+			"repositoryTopics": map[string]any{"nodes": []any{map[string]any{"topic": map[string]any{"name": "payments"}}}},
+		}),
 		repoNode("R_2", "api-fork", map[string]any{"isFork": true}),
 		repoNode("R_3", "secrets", map[string]any{"visibility": "PRIVATE"}),
 		repoNode("R_4", "old", map[string]any{"isArchived": true}),
@@ -327,6 +329,7 @@ func (stubConnector) ExternalIDPrefix() string { return "github.com:" }
 func (stubConnector) ReadFiles(context.Context, string, []catalog.Observation) (FilesRead, error) {
 	return FilesRead{Files: map[string]Files{}}, nil
 }
+
 func (c stubConnector) List(_ context.Context, _ string, page func([]catalog.Observation) error) (int, error) {
 	for _, p := range c.pages {
 		if err := page(p); err != nil {
@@ -401,6 +404,7 @@ func (nsConnector) ExternalIDPrefix() string { return "github.com:" }
 func (nsConnector) ReadFiles(context.Context, string, []catalog.Observation) (FilesRead, error) {
 	return FilesRead{Files: map[string]Files{}}, nil
 }
+
 func (c nsConnector) List(ctx context.Context, ns string, _ func([]catalog.Observation) error) (int, error) {
 	*c.order = append(*c.order, ns)
 	return 0, ctx.Err()

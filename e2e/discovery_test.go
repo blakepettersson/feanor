@@ -284,8 +284,10 @@ func TestPostgresObserveExpiresDraftsByPageTime(t *testing.T) {
 	dbURL := newDB(t)
 	s := openStore(t, dbURL)
 	expires := time.Now().Add(time.Hour)
-	if err := s.PutProject(ctx, catalog.Project{ID: "prj_draft", Name: "ledger", Owner: "payments", Source: catalog.SourceFeanor,
-		State: catalog.StateClient, DraftExpiresAt: &expires}); err != nil {
+	if err := s.PutProject(ctx, catalog.Project{
+		ID: "prj_draft", Name: "ledger", Owner: "payments", Source: catalog.SourceFeanor,
+		State: catalog.StateClient, DraftExpiresAt: &expires,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	name, _ := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrName, "ledger")
@@ -336,10 +338,12 @@ func TestDiscoverClaimsDraft(t *testing.T) {
 	if err := s.PutProject(ctx, draft); err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeGitHub{orgs: map[string][]map[string]any{"acme": {ghRepo("R_7", "acme", "ledger")}, "acme-labs": {}},
+	f := &fakeGitHub{
+		orgs: map[string][]map[string]any{"acme": {ghRepo("R_7", "acme", "ledger")}, "acme-labs": {}},
 		files: map[string]map[string]string{"ledger": {
 			"head-R_7:.feanor/answers.json": `{"template":"go-service","version":"1.0.0","digest":"sha256:x","inputs":{"name":"ledger","port":8080}}`,
-		}}}
+		}},
+	}
 	srv := httptest.NewServer(f)
 	defer srv.Close()
 	if out, err := discover(t, dbURL, srv.URL); err != nil || !strings.Contains(out, "github/acme: 1 listed, 1 read, 0 skipped, 1 linked, 0 gone") {
@@ -366,8 +370,10 @@ func TestDiscoverClaimsDraft(t *testing.T) {
 func TestServeDiscoversInMemory(t *testing.T) {
 	ledger := ghRepo("R_1", "acme", "ledger")
 	ledger["repositoryTopics"] = map[string]any{"nodes": []any{map[string]any{"topic": map[string]any{"name": "kafka"}}}}
-	f := &fakeGitHub{orgs: map[string][]map[string]any{"acme": {ledger, ghRepo("R_2", "acme", "web")}, "acme-labs": {}},
-		files: map[string]map[string]string{"ledger": {"head-R_1:.github/CODEOWNERS": "* @acme/ledger-team\n/billing/ @acme/Payments @alice\n"}}}
+	f := &fakeGitHub{
+		orgs:  map[string][]map[string]any{"acme": {ledger, ghRepo("R_2", "acme", "web")}, "acme-labs": {}},
+		files: map[string]map[string]string{"ledger": {"head-R_1:.github/CODEOWNERS": "* @acme/ledger-team\n/billing/ @acme/Payments @alice\n"}},
+	}
 	srv := httptest.NewServer(f)
 	defer srv.Close()
 	t.Setenv("FEANOR_DISCOVERY_TOKEN", "discovery-token")

@@ -32,21 +32,39 @@ func TestFileClaims(t *testing.T) {
 		problems int
 	}{
 		{"none: both sources say nothing", repoFiles{}, "", 0},
-		{"answers.json", repoFiles{Answers: text(answers)},
-			`github.answers/template={"name":"go-service","version":"1.2.0","digest":"sha256:ab","inputs":{"name":"billing","port":8080}}`, 0},
-		{"CODEOWNERS, the org's teams by bare name", repoFiles{Co1: text("* @acme/payments @alice\n/docs/ @Acme/Writers @other-org/x docs@example.com\n")},
-			`github.codeowners/owners_by_path=[{"pattern":"*","owners":["payments","@alice"]},{"pattern":"/docs/","owners":["writers","@other-org/x","docs@example.com"]}] github.codeowners/owner="payments"`, 0},
-		{".github/CODEOWNERS before the root's", repoFiles{Co0: text("* @acme/first\n"), Co1: text("* @acme/second\n")},
-			`github.codeowners/owners_by_path=[{"pattern":"*","owners":["first"]}] github.codeowners/owner="first"`, 0},
-		{"no catch-all: rules, no owner", repoFiles{Co2: text("*.go @acme/go\n")},
-			`github.codeowners/owners_by_path=[{"pattern":"*.go","owners":["go"]}]`, 0},
+		{
+			"answers.json",
+			repoFiles{Answers: text(answers)},
+			`github.answers/template={"name":"go-service","version":"1.2.0","digest":"sha256:ab","inputs":{"name":"billing","port":8080}}`, 0,
+		},
+		{
+			"CODEOWNERS, the org's teams by bare name",
+			repoFiles{Co1: text("* @acme/payments @alice\n/docs/ @Acme/Writers @other-org/x docs@example.com\n")},
+			`github.codeowners/owners_by_path=[{"pattern":"*","owners":["payments","@alice"]},{"pattern":"/docs/","owners":["writers","@other-org/x","docs@example.com"]}] github.codeowners/owner="payments"`, 0,
+		},
+		{
+			".github/CODEOWNERS before the root's",
+			repoFiles{Co0: text("* @acme/first\n"), Co1: text("* @acme/second\n")},
+			`github.codeowners/owners_by_path=[{"pattern":"*","owners":["first"]}] github.codeowners/owner="first"`, 0,
+		},
+		{
+			"no catch-all: rules, no owner",
+			repoFiles{Co2: text("*.go @acme/go\n")},
+			`github.codeowners/owners_by_path=[{"pattern":"*.go","owners":["go"]}]`, 0,
+		},
 		{"answers.json not JSON", repoFiles{Answers: text("{")}, "", 1},
 		{"answers.json naming no template", repoFiles{Answers: text(`{"version":"1"}`)}, "", 1},
 		{"binary answers.json", repoFiles{Answers: &blob{Typename: "Blob", IsBinary: true}}, "", 1},
-		{"a directory named CODEOWNERS is no file", repoFiles{Co0: &blob{Typename: "Tree"}, Co1: text("* @acme/x\n")},
-			`github.codeowners/owners_by_path=[{"pattern":"*","owners":["x"]}] github.codeowners/owner="x"`, 0},
-		{"unsupported CODEOWNERS lines are problems", repoFiles{Co1: text("!x @a\n**/* @acme/all\n")},
-			`github.codeowners/owners_by_path=[{"pattern":"**/*","owners":["all"]}] github.codeowners/owner="all"`, 1},
+		{
+			"a directory named CODEOWNERS is no file",
+			repoFiles{Co0: &blob{Typename: "Tree"}, Co1: text("* @acme/x\n")},
+			`github.codeowners/owners_by_path=[{"pattern":"*","owners":["x"]}] github.codeowners/owner="x"`, 0,
+		},
+		{
+			"unsupported CODEOWNERS lines are problems",
+			repoFiles{Co1: text("!x @a\n**/* @acme/all\n")},
+			`github.codeowners/owners_by_path=[{"pattern":"**/*","owners":["all"]}] github.codeowners/owner="all"`, 1,
+		},
 		{"a large CODEOWNERS GitHub gives no text for is used, not passed over", repoFiles{Co0: &blob{Typename: "Blob", ByteSize: 4 << 20}, Co1: text("* @acme/x\n")}, "", 1},
 		{"truncated CODEOWNERS", repoFiles{Co0: &blob{Typename: "Blob", Text: new(string), ByteSize: 5 << 20, IsTruncated: true}, Co1: text("* @acme/x\n")}, "", 1},
 	} {
@@ -276,8 +294,10 @@ func TestScannerAuditsClaimedDraft(t *testing.T) {
 	ctx := context.Background()
 	store := catalog.NewMemoryStore()
 	expires := time.Now().Add(time.Hour)
-	if err := store.PutProject(ctx, catalog.Project{ID: "prj_d", Name: "ledger", Owner: "payments", TemplateName: "web", TemplateVersion: "1.0.0",
-		Source: catalog.SourceFeanor, State: catalog.StateClient, DraftExpiresAt: &expires}); err != nil {
+	if err := store.PutProject(ctx, catalog.Project{
+		ID: "prj_d", Name: "ledger", Owner: "payments", TemplateName: "web", TemplateVersion: "1.0.0",
+		Source: catalog.SourceFeanor, State: catalog.StateClient, DraftExpiresAt: &expires,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	f := &fakeGitHub{pageSize: 10, orgs: map[string][]map[string]any{"acme": {

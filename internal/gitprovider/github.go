@@ -47,7 +47,7 @@ func (g GitHub) noOrgTeamsWarning(spec templates.RepoSpec) []string {
 // preview stays fast; the team lookups happen when creating.
 func (g GitHub) Plan(_ context.Context, spec templates.RepoSpec, _ []templates.File, opts Options) (Destination, error) {
 	if opts.Directory != "" {
-		return Destination{}, fmt.Errorf("directory applies only to a local or client provider; GitHub repositories have no directory")
+		return Destination{}, errors.New("directory applies only to a local or client provider; GitHub repositories have no directory")
 	}
 	owner := g.Org
 	if owner == "" {
@@ -62,10 +62,10 @@ func (g GitHub) Plan(_ context.Context, spec templates.RepoSpec, _ []templates.F
 
 func (g GitHub) CreateRepository(ctx context.Context, spec templates.RepoSpec, files []templates.File, opts Options) (Repository, error) {
 	if opts.Directory != "" {
-		return Repository{}, fmt.Errorf("directory applies only to a local or client provider; GitHub repositories have no directory")
+		return Repository{}, errors.New("directory applies only to a local or client provider; GitHub repositories have no directory")
 	}
 	if g.Token == "" {
-		return Repository{}, fmt.Errorf("github: no token configured (set GITHUB_TOKEN)")
+		return Repository{}, errors.New("github: no token configured (set GITHUB_TOKEN)")
 	}
 	// A user account has no teams: the repo is still created, and the agent
 	// is told the template's team access wasn't applied.

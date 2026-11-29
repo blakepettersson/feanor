@@ -21,7 +21,7 @@ const releaseSigner = `^https://github\.com/blakepettersson/feanor/\.github/work
 
 // releaseVersion matches the versions release builds carry; anything else
 // (dev, a hash) has no published binaries.
-var releaseVersion = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`)
+var releaseVersion = regexp.MustCompile(`^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$`)
 
 // maxPromptArg bounds each argument the caller fills into the prompt.
 const maxPromptArg = 1024

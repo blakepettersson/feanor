@@ -17,7 +17,7 @@ var _ preview.Store = (*Store)(nil)
 // transaction (migration 10). Two replicas inserting at once may both pass
 // the count, so the bound can be exceeded by a few: it guards against a
 // flood, not an exact number.
-func (s *Store) PutPreview(ctx context.Context, r preview.Record, now time.Time, max int) error {
+func (s *Store) PutPreview(ctx context.Context, r preview.Record, now time.Time, limit int) error {
 	inputs, err := json.Marshal(r.Inputs)
 	if err != nil {
 		return err
@@ -30,7 +30,7 @@ func (s *Store) PutPreview(ctx context.Context, r preview.Record, now time.Time,
 		if err := tx.QueryRow(ctx, `SELECT count(*) FROM previews WHERE created_at > $1`, pgTime(now.Add(-preview.Lifetime))).Scan(&recent); err != nil {
 			return err
 		}
-		if recent >= max {
+		if recent >= limit {
 			return preview.ErrTooMany
 		}
 		_, err := tx.Exec(ctx, `

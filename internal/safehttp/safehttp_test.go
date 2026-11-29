@@ -52,7 +52,7 @@ func TestClientKeepsTokenHome(t *testing.T) {
 		http.Redirect(w, r, other.URL+"/steal", http.StatusFound)
 	}))
 	defer api.Close()
-	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, api.URL, nil)
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, api.URL, http.NoBody)
 	req.Header.Set("Authorization", "Bearer secret")
 	if resp, err := Client(nil).Do(req); err == nil {
 		_ = resp.Body.Close()

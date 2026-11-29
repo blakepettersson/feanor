@@ -81,8 +81,10 @@ func TestDatabaseMode(t *testing.T) {
 	}
 
 	// Both versions, the older one the default.
-	if _, err := list.Write(ctx, packagelist.Write{Kind: packagelist.KindImport, CreatedBy: "e2e",
-		Entries: []packagelist.Entry{entry(older, true), entry(newer, false)}}); err != nil {
+	if _, err := list.Write(ctx, packagelist.Write{
+		Kind: packagelist.KindImport, CreatedBy: "e2e",
+		Entries: []packagelist.Entry{entry(older, true), entry(newer, false)},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	a := startStdioWith(t, dbURL, outDir, "--allow-unsigned")
@@ -101,16 +103,22 @@ func TestDatabaseMode(t *testing.T) {
 
 	// Revisions 2 and 3 move the default away and back; revision 4 removes
 	// 2.0.0, revoking the preview made of it, on every replica.
-	if _, err := list.Write(ctx, packagelist.Write{BasedOn: 1, Kind: packagelist.KindDefault, CreatedBy: "e2e",
-		Entries: []packagelist.Entry{entry(older, false), entry(newer, true)}}); err != nil {
+	if _, err := list.Write(ctx, packagelist.Write{
+		BasedOn: 1, Kind: packagelist.KindDefault, CreatedBy: "e2e",
+		Entries: []packagelist.Entry{entry(older, false), entry(newer, true)},
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := list.Write(ctx, packagelist.Write{BasedOn: 2, Kind: packagelist.KindDefault, CreatedBy: "e2e",
-		Entries: []packagelist.Entry{entry(older, true), entry(newer, false)}}); err != nil {
+	if _, err := list.Write(ctx, packagelist.Write{
+		BasedOn: 2, Kind: packagelist.KindDefault, CreatedBy: "e2e",
+		Entries: []packagelist.Entry{entry(older, true), entry(newer, false)},
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := list.Write(ctx, packagelist.Write{BasedOn: 3, Kind: packagelist.KindRemove, CreatedBy: "e2e",
-		Entries: []packagelist.Entry{entry(older, true)}}); err != nil {
+	if _, err := list.Write(ctx, packagelist.Write{
+		BasedOn: 3, Kind: packagelist.KindRemove, CreatedBy: "e2e",
+		Entries: []packagelist.Entry{entry(older, true)},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	b := startStdioWith(t, dbURL, outDir, "--allow-unsigned")

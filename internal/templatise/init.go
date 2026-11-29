@@ -497,7 +497,7 @@ func checkReplacements(reps, spellings []Replacement) (replacing, error) {
 		r.given[rp.Input] = rp.Value
 	}
 	if _, ok := r.given["name"]; !ok {
-		return replacing{}, fmt.Errorf("one --replace must be for the input name (--replace <repo name>=name): it becomes the repository's name")
+		return replacing{}, errors.New("one --replace must be for the input name (--replace <repo name>=name): it becomes the repository's name")
 	}
 
 	bySpelling := map[string]Replacement{}

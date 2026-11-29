@@ -213,7 +213,7 @@ func TestCompare(t *testing.T) {
 	if rt.OK() {
 		t.Error("OK with differences")
 	}
-	if !(Compare(&Source{Files: map[string]File{"a": {Content: []byte("x")}}}, []templates.File{{Path: "a", Content: []byte("x")}})).OK() {
+	if !Compare(&Source{Files: map[string]File{"a": {Content: []byte("x")}}}, []templates.File{{Path: "a", Content: []byte("x")}}).OK() {
 		t.Error("identical files not OK")
 	}
 

@@ -141,7 +141,7 @@ Environment: `DATABASE_URL` (Postgres catalog, and with no source flag the templ
 | `make test` | Unit tests. Hermetic: no Docker, network or Postgres |
 | `make test-e2e` | Needs Docker. Starts Postgres with [testcontainers](https://golang.testcontainers.org/), tests the store and migrations, and drives the built `feanor` binary over MCP (stdio and HTTP) |
 | `make lint` | [golangci-lint](https://golangci-lint.run/) v2 with `.golangci.yml`, over both modules |
-| `make fmt` | gofmt + goimports |
+| `make fmt` | gofumpt + goimports |
 | `make release-snapshot` | The release build: [goreleaser](https://goreleaser.com), at the version `tools/go.mod` pins (run with `go tool`), into `dist/` without publishing or signing; refuses an existing `dist/` |
 
 The e2e tests live in `e2e/`, a separate Go module, so testcontainers stays out of the main `go.mod`.

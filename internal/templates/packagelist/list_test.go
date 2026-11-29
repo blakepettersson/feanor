@@ -123,8 +123,10 @@ func TestCheckWrite(t *testing.T) {
 }
 
 func TestNext(t *testing.T) {
-	w := packagelist.Write{BasedOn: 2, Kind: packagelist.KindAdd, CreatedBy: "alice", Reason: "r",
-		Entries: []packagelist.Entry{e("web", "1.0.0", true), e("api", "1.0.0", true)}}
+	w := packagelist.Write{
+		BasedOn: 2, Kind: packagelist.KindAdd, CreatedBy: "alice", Reason: "r",
+		Entries: []packagelist.Entry{e("web", "1.0.0", true), e("api", "1.0.0", true)},
+	}
 	r, err := packagelist.Next(2, w)
 	if err != nil {
 		t.Fatal(err)
@@ -163,14 +165,26 @@ func TestAdd(t *testing.T) {
 		want      []packagelist.Entry
 		wantWarns int
 	}{
-		{"newer version", e("web", "3.0.0", false),
-			[]packagelist.Entry{e("api", "1.0.0", true), e("web", "3.0.0", true), e("web", "2.0.0", false), e("web", "1.0.0", false)}, 0},
-		{"older version warns", e("web", "0.9.0", false),
-			[]packagelist.Entry{e("api", "1.0.0", true), e("web", "2.0.0", false), e("web", "1.0.0", false), e("web", "0.9.0", true)}, 1},
-		{"listed version is replaced", func() packagelist.Entry { x := e("web", "1.0.0", false); x.Digest = storetest.Digest('f'); return x }(),
-			[]packagelist.Entry{e("api", "1.0.0", true), e("web", "2.0.0", false), func() packagelist.Entry { x := e("web", "1.0.0", true); x.Digest = storetest.Digest('f'); return x }()}, 1},
-		{"new template", e("cli", "0.1.0", false),
-			[]packagelist.Entry{e("api", "1.0.0", true), e("cli", "0.1.0", true), e("web", "2.0.0", true), e("web", "1.0.0", false)}, 0},
+		{
+			"newer version", e("web", "3.0.0", false),
+			[]packagelist.Entry{e("api", "1.0.0", true), e("web", "3.0.0", true), e("web", "2.0.0", false), e("web", "1.0.0", false)},
+			0,
+		},
+		{
+			"older version warns", e("web", "0.9.0", false),
+			[]packagelist.Entry{e("api", "1.0.0", true), e("web", "2.0.0", false), e("web", "1.0.0", false), e("web", "0.9.0", true)},
+			1,
+		},
+		{
+			"listed version is replaced", func() packagelist.Entry { x := e("web", "1.0.0", false); x.Digest = storetest.Digest('f'); return x }(),
+			[]packagelist.Entry{e("api", "1.0.0", true), e("web", "2.0.0", false), func() packagelist.Entry { x := e("web", "1.0.0", true); x.Digest = storetest.Digest('f'); return x }()},
+			1,
+		},
+		{
+			"new template", e("cli", "0.1.0", false),
+			[]packagelist.Entry{e("api", "1.0.0", true), e("cli", "0.1.0", true), e("web", "2.0.0", true), e("web", "1.0.0", false)},
+			0,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

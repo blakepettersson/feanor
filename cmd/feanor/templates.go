@@ -176,10 +176,10 @@ It exits non-zero when either check fails.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if compare == "" && (len(samples) > 0 || len(keeps) > 0 || len(excludes) > 0 || len(literals) > 0 || asJSON) {
-				return fmt.Errorf("--sample, --keep, --exclude, --literal and --json need --compare")
+				return errors.New("--sample, --keep, --exclude, --literal and --json need --compare")
 			}
 			if compare != "" && outDir != "" {
-				return fmt.Errorf("--compare checks the template and writes nothing; drop --out")
+				return errors.New("--compare checks the template and writes nothing; drop --out")
 			}
 			inputs := map[string]any{}
 			for _, s := range sets {
@@ -289,7 +289,7 @@ with a trust policy is given it.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if tagOnly && packagesFile == "" {
-				return fmt.Errorf("--tag-only needs --packages")
+				return errors.New("--tag-only needs --packages")
 			}
 			// Before pushing, so a file that can't be updated doesn't leave a
 			// pushed package missing from it.

@@ -23,8 +23,12 @@ func TestDiscoverSpecs(t *testing.T) {
 		wantErr string
 	}{
 		{"orgs", []string{"github,org=acme,org=acme-labs"}, []discoverSpec{gh("github", "acme", "acme-labs")}, ""},
-		{"two hosts, named", []string{"github,org=acme", "ghe=github,org=platform,api=https://ghe.example/api/v3,token-env=GHE_TOKEN,forks=true,private=false"},
-			[]discoverSpec{gh("github", "acme"), ghe}, ""},
+		{
+			"two hosts, named",
+			[]string{"github,org=acme", "ghe=github,org=platform,api=https://ghe.example/api/v3,token-env=GHE_TOKEN,forks=true,private=false"},
+			[]discoverSpec{gh("github", "acme"), ghe},
+			"",
+		},
 		{"no org", []string{"github"}, nil, "at least one org"},
 		{"org twice", []string{"github,org=acme,org=acme"}, nil, "listed twice"},
 		{"unknown kind", []string{"gitlab,org=acme"}, nil, `unknown kind "gitlab"`},

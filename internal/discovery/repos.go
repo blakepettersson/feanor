@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -64,7 +65,7 @@ func observe(host, org string, repos []ghRepo, f Filter) (obs []catalog.Observat
 
 func observation(host, org string, r ghRepo) (catalog.Observation, error) {
 	if r.ID == "" {
-		return catalog.Observation{}, fmt.Errorf("no node ID")
+		return catalog.Observation{}, errors.New("no node ID")
 	}
 	o := catalog.Observation{ExternalID: host + ":" + r.ID, Namespace: org, Sources: []string{catalog.FromGitHubRepo}}
 	add := func(attr string, v any) error {

@@ -1,6 +1,7 @@
 package templates
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -118,7 +119,7 @@ func TestRenderDeterministic(t *testing.T) {
 		t.Fatal("file count differs")
 	}
 	for i := range a.Files {
-		if a.Files[i].Path != b.Files[i].Path || string(a.Files[i].Content) != string(b.Files[i].Content) {
+		if a.Files[i].Path != b.Files[i].Path || !bytes.Equal(a.Files[i].Content, b.Files[i].Content) {
 			t.Fatalf("render not deterministic at %s", a.Files[i].Path)
 		}
 	}
@@ -610,8 +611,11 @@ func TestCheck(t *testing.T) {
 		{"syntax error", map[string]string{"files/a.txt.tmpl": "{{ if .name }}"}, []string{"unexpected EOF"}},
 		{"templated path", map[string]string{"files/{{ .nope }}/x": "x"}, []string{`path {{ .nope }}/x`}},
 		{"non-tmpl files are not executed", map[string]string{"files/ci.yml": "${{ .naame }}"}, nil},
-		{"every problem is reported", map[string]string{"files/a.tmpl": "{{ .one }}", "files/b.tmpl": "{{ .two }}"},
-			[]string{`"one"`, `"two"`}},
+		{
+			"every problem is reported",
+			map[string]string{"files/a.tmpl": "{{ .one }}", "files/b.tmpl": "{{ .two }}"},
+			[]string{`"one"`, `"two"`},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fsys := testFS()
@@ -731,19 +735,32 @@ func TestCheckSamplesAreRealInputs(t *testing.T) {
 		files  map[string]string
 		want   string // "" = passes
 	}{
-		{"int enum sample is converted",
+		{
+			"int enum sample is converted",
 			`{name: replicas, type: int, enum: ["1", "3"]}`, "",
-			map[string]string{"files/a.tmpl": "{{ if gt .replicas 1 }}many{{ end }}"}, ""},
-		{"default with a newline is rejected like a real input",
-			`{name: d, default: "a\nb"}`, "", nil, "control character"},
-		{"empty default for a required input",
-			`{name: d, required: true, default: ""}`, "", nil, "d: required"},
-		{"excluded file is not executed",
+			map[string]string{"files/a.tmpl": "{{ if gt .replicas 1 }}many{{ end }}"},
+			"",
+		},
+		{
+			"default with a newline is rejected like a real input",
+			`{name: d, default: "a\nb"}`, "", nil, "control character",
+		},
+		{
+			"empty default for a required input",
+			`{name: d, required: true, default: ""}`, "", nil, "d: required",
+		},
+		{
+			"excluded file is not executed",
 			`{name: db}`, "conditions: {db.yaml.tmpl: '{{ ne .db \"\" }}'}\n",
-			map[string]string{"files/db.yaml.tmpl": `{{ index (splitList "/" .db) 1 }}`}, ""},
-		{"excluded file is still parsed",
+			map[string]string{"files/db.yaml.tmpl": `{{ index (splitList "/" .db) 1 }}`},
+			"",
+		},
+		{
+			"excluded file is still parsed",
 			`{name: db}`, "conditions: {db.yaml.tmpl: '{{ ne .db \"\" }}'}\n",
-			map[string]string{"files/db.yaml.tmpl": "{{ if .db }}"}, "unexpected EOF"},
+			map[string]string{"files/db.yaml.tmpl": "{{ if .db }}"},
+			"unexpected EOF",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fsys := fstest.MapFS{
@@ -905,15 +922,28 @@ func TestRepoTeams(t *testing.T) {
 		want        []TeamAccess
 		wantErr     string
 	}{
-		{"from inputs", `[{name: "{{ .owner }}", permission: maintain}, {name: sre, permission: pull}]`,
+		{
+			"from inputs", `[{name: "{{ .owner }}", permission: maintain}, {name: sre, permission: pull}]`,
 			map[string]any{"owner": "payments"},
-			[]TeamAccess{{"payments", "maintain"}, {"sre", "pull"}}, ""},
-		{"empty name dropped", `[{name: "{{ .reviewers }}", permission: push}, {name: sre, permission: pull}]`,
-			map[string]any{}, []TeamAccess{{"sre", "pull"}}, ""},
-		{"not a slug", `[{name: "{{ .owner }}", permission: push}]`,
-			map[string]any{"owner": "Payments Team"}, nil, "not a GitHub team slug"},
-		{"listed twice", `[{name: "{{ .owner }}", permission: push}, {name: payments, permission: admin}]`,
-			map[string]any{"owner": "payments"}, nil, "listed twice"},
+			[]TeamAccess{{"payments", "maintain"}, {"sre", "pull"}},
+			"",
+		},
+		{
+			"empty name dropped", `[{name: "{{ .reviewers }}", permission: push}, {name: sre, permission: pull}]`,
+			map[string]any{},
+			[]TeamAccess{{"sre", "pull"}},
+			"",
+		},
+		{
+			"not a slug", `[{name: "{{ .owner }}", permission: push}]`,
+			map[string]any{"owner": "Payments Team"},
+			nil, "not a GitHub team slug",
+		},
+		{
+			"listed twice", `[{name: "{{ .owner }}", permission: push}, {name: payments, permission: admin}]`,
+			map[string]any{"owner": "payments"},
+			nil, "listed twice",
+		},
 	} {
 		tpl, err := Load(manifest(tc.teams))
 		if err != nil {
