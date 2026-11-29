@@ -20,6 +20,12 @@ func TestAdmit(t *testing.T) {
 		return r
 	}
 	pinned := tag(repo + "@sha256:" + strings.Repeat("a", 64))
+	// Pinned by the database list's follower, which names the tag listed.
+	listed := func(tagName string) reference {
+		r := tag(repo + ":" + tagName + "@sha256:" + strings.Repeat("a", 64))
+		r.listedTag = tagName
+		return r
+	}
 	for _, tc := range []struct {
 		name      string
 		r         reference
@@ -28,9 +34,13 @@ func TestAdmit(t *testing.T) {
 		wantErr   string
 	}{
 		{"its version's tag, verified", tag(repo + ":1.1.0"), true, true, ""},
-		{"another version's tag, verified: cached, not served", tag(repo + ":1.0.0"), true, true, `tag "1.0.0" names a package of version "1.1.0"`},
-		{"a tag that isn't a version, verified", tag(repo + ":stable"), true, true, `tag "stable" isn't a version`},
+		{"another version's tag, verified: cached, not served", tag(repo + ":1.0.0"), true, true, `tag "1.0.0" names a package of version "1.1.0"; with a trust policy, a version tag must name that version's build (to serve this build anyway, pin the reference by digest`},
+		{"a tag that isn't a version, verified", tag(repo + ":stable"), true, true, `tag "stable" isn't a version (such as 1.2.0); with a trust policy, follow the package's version tag or pin the reference by digest`},
 		{"pinned, verified", pinned, true, true, ""},
+		{"pinned by the list, its version's tag, verified", listed("1.1.0"), true, true, ""},
+		{"pinned by the list, another version's tag, verified", listed("1.0.0"), true, true, `tag "1.0.0" names a package of version "1.1.0"; with a trust policy, a version tag must name that version's build (to serve this build anyway, write the package list's entry pinned by digest`},
+		{"pinned by the list, a tag that isn't a version, verified", listed("stable"), true, true, `tag "stable" isn't a version (such as 1.2.0); with a trust policy, follow the package's version tag or write the package list's entry pinned by digest`},
+		{"pinned by the list, any tag, unsigned allowed", listed("stable"), false, true, ""},
 		{"any tag, unsigned allowed", tag(repo + ":stable"), false, true, ""},
 		{"another repository's name: neither", tag("registry.test/acme/impostor:1.1.0"), false, false, `declares template "svc", but its repository is named "impostor"`},
 		{"another repository's name, pinned and verified", tag("registry.test/acme/impostor@sha256:" + strings.Repeat("a", 64)), true, false, "they must match"},

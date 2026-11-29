@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"testing/synctest"
 	"time"
 
 	"github.com/opencontainers/go-digest"
@@ -243,24 +244,39 @@ func cmpMode(m os.FileMode) os.FileMode {
 	return m
 }
 
-func TestTagMovesAfterResolveInterval(t *testing.T) {
+// A tag is resolved once, when listed: a moved tag changes nothing, however
+// long it waits, until the list names the package anew.
+func TestTagIsResolvedOnce(t *testing.T) {
 	reg, clk := &registryFake{}, newClock()
 	reg.push(t, repo, templateFS("1.0.0", "old\n"), "1.0")
-	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, ResolveInterval: time.Minute})
+	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now})
 	ctx := t.Context()
 	old, err := src.Get(ctx, "svc")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	reg.push(t, repo, templateFS("1.0.1", "new\n"), "1.0")
-	if got, _ := src.Get(ctx, "svc"); got != old {
-		t.Fatalf("re-resolved before the interval: got %v", got)
+	moved := reg.push(t, repo, templateFS("1.0.1", "new\n"), "1.0")
+	before := reg.opens
+	clk.advance(24 * time.Hour)
+	// The same list again, as a packages file re-read unchanged.
+	if err := src.SetRefs([]string{repo + ":1.0"}); err != nil {
+		t.Fatal(err)
 	}
-	clk.advance(time.Minute)
+	if got, err := src.Get(ctx, "svc"); err != nil || got != old {
+		t.Fatalf("a day after the tag moved: got %v, %v; want the build first resolved", got, err)
+	}
+	if reg.opens != before {
+		t.Errorf("a loaded tag went back to the registry %d times", reg.opens-before)
+	}
+
+	// Listed anew, pinned to the moved build.
+	if err := src.SetRefs([]string{repo + ":1.0@" + moved.Digest.String()}); err != nil {
+		t.Fatal(err)
+	}
 	cur, err := src.Get(ctx, "svc")
 	if err != nil || cur.Manifest.Version != "1.0.1" {
-		t.Fatalf("after the interval: got %v, %v; want 1.0.1", cur, err)
+		t.Fatalf("listed anew: got %v, %v; want 1.0.1", cur, err)
 	}
 	// Get serves only what references point at now, by digest too, so
 	// repeated previews can't keep a moved-off build alive.
@@ -295,17 +311,26 @@ func TestPinnedRefNeverReresolves(t *testing.T) {
 	}
 }
 
-func TestServesLastGoodBuildWhileRegistryIsDown(t *testing.T) {
+// A loaded build keeps serving while the registry is down, and a package
+// listed meanwhile fails alone.
+func TestServesLoadedBuildsWhileRegistryIsDown(t *testing.T) {
 	reg, clk := &registryFake{}, newClock()
 	reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0.0")
-	src := mustNew(t, Options{Refs: []string{repo + ":1.0.0"}, Open: reg.open, Now: clk.now, ResolveInterval: time.Minute})
+	reg.push(t, "registry.test/acme/other", otherFS(), "2.0.0")
+	src := mustNew(t, Options{Refs: []string{repo + ":1.0.0"}, Open: reg.open, Now: clk.now})
 	if _, err := src.Get(t.Context(), "svc"); err != nil {
 		t.Fatal(err)
 	}
 	reg.down = true
+	if err := src.SetRefs([]string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}); err != nil {
+		t.Fatal(err)
+	}
 	clk.advance(time.Hour)
 	if got, err := src.Get(t.Context(), "svc"); err != nil || got.Ref() != "svc@1.0.0" {
-		t.Errorf("got %v, %v; want the cached build", got, err)
+		t.Errorf("got %v, %v; want the loaded build", got, err)
+	}
+	if _, err := src.Get(t.Context(), "other"); err == nil {
+		t.Error("a package listed while the registry is down was served")
 	}
 }
 
@@ -452,10 +477,14 @@ func TestNewRejectsRefsWithoutTagOrDigest(t *testing.T) {
 
 func TestEvictionKeepsCurrentBuilds(t *testing.T) {
 	reg, clk := &registryFake{}, newClock()
-	src := mustNew(t, Options{Refs: []string{repo + ":1"}, Open: reg.open, Now: clk.now, ResolveInterval: time.Second})
+	src := mustNew(t, Options{Open: reg.open, Now: clk.now})
 	var first, last *templates.Template
 	for i := range maxCachedBuilds + 5 {
-		reg.push(t, repo, templateFS(fmt.Sprintf("1.0.%d", i), "x\n"), "1")
+		// Each build listed in turn, pinned, as a database revision names it.
+		desc := reg.push(t, repo, templateFS(fmt.Sprintf("1.0.%d", i), "x\n"), "1")
+		if err := src.SetRefs([]string{repo + ":1@" + desc.Digest.String()}); err != nil {
+			t.Fatal(err)
+		}
 		clk.advance(time.Second)
 		var err error
 		if last, err = src.Get(t.Context(), "svc"); err != nil {
@@ -522,82 +551,89 @@ func TestReadsDoNotNeedTheCallersContext(t *testing.T) {
 // Before the first refresh, a read waits; with a context that ends, it says
 // the packages are still loading rather than "not found".
 func TestReadsWaitForTheFirstRefresh(t *testing.T) {
-	src := mustNew(t, Options{Refs: []string{repo + ":1.0.0"}, Open: (&registryFake{}).open})
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-	if _, err := src.Source.List(ctx); err == nil || !strings.Contains(err.Error(), "still loading") {
-		t.Errorf("List before the first refresh: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		src := mustNew(t, Options{Refs: []string{repo + ":1.0.0"}, Open: (&registryFake{}).open})
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		if _, err := src.Source.List(ctx); err == nil || !strings.Contains(err.Error(), "still loading") {
+			t.Errorf("List before the first refresh: %v", err)
+		}
+		if waited := time.Since(start); waited != 50*time.Millisecond {
+			t.Errorf("waited %v; want the context's 50ms", waited)
+		}
+	})
 }
 
 // Run stops when its context ends, including in the middle of a fetch.
 func TestRunStopsWithItsContext(t *testing.T) {
-	reg := &registryFake{}
-	reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0.0")
-	open := func(repository string) (oras.Target, error) {
-		target, err := reg.open(repository)
-		return ctxTarget{target}, err
-	}
-	src := mustNew(t, Options{Refs: []string{repo + ":1.0.0"}, Open: open})
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() { defer close(done); src.Run(ctx) }()
-	if _, err := src.Source.Get(t.Context(), "svc"); err != nil {
-		t.Fatal(err)
-	}
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not return after its context ended")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		reg := &registryFake{}
+		reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0.0")
+		open := func(repository string) (oras.Target, error) {
+			target, err := reg.open(repository)
+			return ctxTarget{target}, err
+		}
+		src := mustNew(t, Options{Refs: []string{repo + ":1.0.0"}, Open: open})
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); src.Run(ctx) }()
+		if _, err := src.Source.Get(t.Context(), "svc"); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("Run did not return after its context ended")
+		}
+	})
 }
 
-// SetRefs takes effect at the next refresh: added packages appear, removed
-// ones go, and Run is woken rather than waiting for the resolve interval.
+// SetRefs takes effect at once: Run is woken, added packages appear and
+// removed ones go.
 func TestSetRefsAddsAndRemoves(t *testing.T) {
-	reg := &registryFake{}
-	reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0.0")
-	reg.push(t, "registry.test/acme/other", otherFS(), "2.0.0")
-	s, err := New(Options{AllowUnsigned: true, Open: reg.open, ResolveInterval: time.Hour})
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan struct{})
-	ctx, cancel := context.WithCancel(t.Context())
-	defer func() { cancel(); <-done }()
-	go func() { defer close(done); s.Run(ctx) }()
-
-	names := func() []string {
-		t.Helper()
-		var out []string
-		ts, err := s.List(t.Context())
+	synctest.Test(t, func(t *testing.T) {
+		reg := &registryFake{}
+		reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0.0")
+		reg.push(t, "registry.test/acme/other", otherFS(), "2.0.0")
+		s, err := New(Options{AllowUnsigned: true, Open: reg.open})
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, tpl := range ts {
-			out = append(out, tpl.Ref())
-		}
-		return out
-	}
-	waitFor := func(want string) {
-		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		for strings.Join(names(), ",") != want {
-			if time.Now().After(deadline) {
-				t.Fatalf("templates %v, want %s", names(), want)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go s.Run(ctx)
+
+		names := func() string {
+			t.Helper()
+			// Once Run has nothing left to do: it waits only on its kick
+			// and context, as no loaded package is fetched again.
+			synctest.Wait()
+			ts, err := s.List(t.Context())
+			if err != nil {
+				t.Fatal(err)
 			}
-			time.Sleep(10 * time.Millisecond)
+			var out []string
+			for _, tpl := range ts {
+				out = append(out, tpl.Ref())
+			}
+			return strings.Join(out, ",")
 		}
-	}
-	if err := s.SetRefs([]string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}); err != nil {
-		t.Fatal(err)
-	}
-	waitFor("other@2.0.0,svc@1.0.0")
-	if err := s.SetRefs([]string{"registry.test/acme/other:2.0.0"}); err != nil {
-		t.Fatal(err)
-	}
-	waitFor("other@2.0.0")
+		if err := s.SetRefs([]string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := names(); got != "other@2.0.0,svc@1.0.0" {
+			t.Errorf("after adding: %s", got)
+		}
+		if err := s.SetRefs([]string{"registry.test/acme/other:2.0.0"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := names(); got != "other@2.0.0" {
+			t.Errorf("after removing: %s", got)
+		}
+	})
 }
 
 func otherFS() fstest.MapFS {
@@ -631,11 +667,11 @@ func (c ctxTarget) Resolve(ctx context.Context, ref string) (ocispec.Descriptor,
 }
 
 // Create looks templates up by digest; a cached build answers without the
-// registry, even when a tag is due to be re-resolved and the registry is down.
+// registry, even when it is down.
 func TestGetByDigestUsesCacheWithoutRegistry(t *testing.T) {
 	reg, clk := &registryFake{}, newClock()
 	reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0.0")
-	src := mustNew(t, Options{Refs: []string{repo + ":1.0.0"}, Open: reg.open, Now: clk.now, ResolveInterval: time.Minute})
+	src := mustNew(t, Options{Refs: []string{repo + ":1.0.0"}, Open: reg.open, Now: clk.now})
 	cur, err := src.Get(t.Context(), "svc")
 	if err != nil {
 		t.Fatal(err)
@@ -651,13 +687,6 @@ func TestGetByDigestUsesCacheWithoutRegistry(t *testing.T) {
 	}
 	if _, err := src.Get(t.Context(), "svc@sha256:"+strings.Repeat("0", 64)); !errors.Is(err, templates.ErrTemplateNotFound) {
 		t.Errorf("unknown digest: want not found, got %v", err)
-	}
-}
-
-func TestNewRejectsNegativeInterval(t *testing.T) {
-	_, err := New(Options{Refs: []string{repo + ":1"}, AllowUnsigned: true, ResolveInterval: -time.Second, Open: (&registryFake{}).open})
-	if err == nil || !strings.Contains(err.Error(), "negative") {
-		t.Errorf("err = %v, want a negative interval error", err)
 	}
 }
 
@@ -734,13 +763,17 @@ func TestReadsDoNotWaitOnARefresh(t *testing.T) {
 		}
 		return reg.open(repository)
 	}
-	src := mustNew(t, Options{Refs: []string{repo + ":1.0.0"}, Open: open, Now: clk.now, ResolveInterval: time.Minute})
+	src := mustNew(t, Options{Refs: []string{repo + ":1.0.0"}, Open: open, Now: clk.now})
 	cur, err := src.Get(t.Context(), "svc")
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A second package listed: the next refresh fetches it, and blocks.
+	reg.push(t, "registry.test/acme/other", otherFS(), "2.0.0")
+	if err := src.SetRefs([]string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}); err != nil {
+		t.Fatal(err)
+	}
 	blocking.Store(true)
-	clk.advance(time.Hour)
 	done := make(chan struct{})
 	go func() { defer close(done); src.refresh(t.Context()) }()
 	<-entered // the refresh is now inside a registry call
@@ -997,7 +1030,7 @@ func TestRefChangeAmongOthersKeepsServing(t *testing.T) {
 		return reg.open(repository)
 	}
 	var err error
-	s, err = New(Options{AllowUnsigned: true, Open: open, Now: clk.now, ResolveInterval: time.Minute})
+	s, err = New(Options{AllowUnsigned: true, Open: open, Now: clk.now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1005,7 +1038,7 @@ func TestRefChangeAmongOthersKeepsServing(t *testing.T) {
 	_ = s.SetRefs([]string{other, repo + ":1.0.0"})
 	s.refresh(t.Context())
 
-	clk.advance(time.Hour) // other is due again, so it's fetched (and published) first
+	// SetRefs publishes the new list before the refresh fetches svc's ref.
 	_ = s.SetRefs([]string{other, "registry.test/moved/svc:1.0.1"})
 	s.refresh(t.Context())
 	if !slices.Equal(during, []string{"1.0.0"}) {
@@ -1036,15 +1069,13 @@ func TestFailedPromotionDropsTheFallback(t *testing.T) {
 		return reg.open(repository)
 	}
 	var err error
-	if s, err = New(Options{AllowUnsigned: true, Open: open, Now: clk.now, ResolveInterval: time.Minute}); err != nil {
+	if s, err = New(Options{AllowUnsigned: true, Open: open, Now: clk.now}); err != nil {
 		t.Fatal(err)
 	}
 	other := "registry.test/acme/other:2.0.0"
 	set := func(ref string) {
 		t.Helper()
-		// other comes first and is due each time, so a publish happens
-		// before svc's new ref is fetched.
-		clk.advance(time.Hour)
+		// SetRefs publishes the new list before svc's new ref is fetched.
 		_ = s.SetRefs([]string{other, ref})
 		s.refresh(t.Context())
 	}
@@ -1262,14 +1293,16 @@ func TestGetBuildOfLostBlobs(t *testing.T) {
 func TestGetBuild(t *testing.T) {
 	reg, clk := &registryFake{}, newClock()
 	reg.push(t, repo, templateFS("1.0.0", "old\n"), "1.0")
-	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, ResolveInterval: time.Minute})
+	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now})
 	ctx := t.Context()
 	old, err := src.Get(ctx, "svc")
 	if err != nil {
 		t.Fatal(err)
 	}
-	reg.push(t, repo, templateFS("1.0.1", "new\n"), "1.0")
-	clk.advance(time.Minute)
+	moved := reg.push(t, repo, templateFS("1.0.1", "new\n"), "1.0")
+	if err := src.SetRefs([]string{repo + ":1.0@" + moved.Digest.String()}); err != nil {
+		t.Fatal(err)
+	}
 	if cur, err := src.Get(ctx, "svc"); err != nil || cur.Manifest.Version != "1.0.1" {
 		t.Fatalf("after the move: %v, %v", cur, err)
 	}

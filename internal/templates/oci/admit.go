@@ -18,7 +18,7 @@ import (
 // copied into another repository or a moved tag land on a build already
 // cached. A build is cached only when its name is its repository's last
 // segment, so a cached build's Origin is a repository named for it; and
-// served through r only when, besides, the tag r follows is the package's
+// served through r only when, besides, the tag r names is the package's
 // version under a trust policy (verifying), as a signature doesn't cover
 // the tag. A build refused for its tag alone stays cached, so retrying r
 // doesn't verify it again.
@@ -28,8 +28,15 @@ func admit(r reference, t *templates.Template, verifying bool) (cache bool, err 
 		// template, past the allow-list.
 		return false, fmt.Errorf("the package declares template %q, but its repository is named %q; they must match", t.Manifest.Name, r.name)
 	}
-	if verifying && !r.pinned {
-		return true, followedTag(r.ref, t.Manifest.Version)
+	switch {
+	case !verifying:
+	case !r.pinned:
+		return true, followedTag(r.ref, t.Manifest.Version, "pin the reference by digest (@sha256:...)")
+	case r.listedTag != "":
+		// Pinned by the list's own follower, not by whoever wrote the
+		// list: the tag they named is held to the same rule. The reference
+		// served already looks pinned, so the advice names the list entry.
+		return true, followedTag(r.listedTag, t.Manifest.Version, "write the package list's entry pinned by digest (@sha256:...)")
 	}
 	return true, nil
 }

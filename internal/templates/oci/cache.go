@@ -200,8 +200,8 @@ func (c *DiskCache) load(ctx context.Context, d digest.Digest) (cached, error) {
 }
 
 // touch marks d's entry most recently used, for evict: called when it is
-// loaded, and whenever a refresh serves d, so the builds being served are
-// the last evicted even if they never leave memory.
+// loaded or fetched, and by Source.keepWarm for the builds being served, so
+// those are the last evicted even if they never leave memory.
 func (c *DiskCache) touch(d digest.Digest) {
 	now := c.now()
 	_ = c.root.Chtimes(c.entryDir(d), now, now)

@@ -106,7 +106,11 @@ func TestFollower(t *testing.T) {
 	}
 	now = now.Add(time.Minute)
 	f.Sync(ctx)
-	want := []oci.Package{{Ref: e("web", "2.0.0", true).Ref, Default: true}, {Ref: e("web", "1.0.0", false).Ref}}
+	// Each tag pinned to the digest recorded when it was written, so a tag
+	// moved since changes nothing.
+	pinned := func(x packagelist.Entry) string { return x.Ref + "@" + x.Digest }
+	// The tag listed goes along, held to the trust policy's version rule.
+	want := []oci.Package{{Ref: pinned(e("web", "2.0.0", true)), Default: true, Tag: "2.0.0"}, {Ref: pinned(e("web", "1.0.0", false)), Tag: "1.0.0"}}
 	if len(set.sets) != 2 || !slices.Equal(set.sets[1], want) || f.Revision() != 1 || !f.Readable() || f.Packages() != 2 {
 		t.Fatalf("after revision 1: sets %v, revision %d, readable %v, %d packages; want %v", set.sets, f.Revision(), f.Readable(), f.Packages(), want)
 	}
@@ -244,5 +248,21 @@ func TestFollowerUnreadableAtStartup(t *testing.T) {
 	f.Sync(ctx)
 	if len(set.sets) != 2 || len(set.sets[1]) != 1 || !f.Readable() || f.Revision() != 1 || f.Packages() != 1 {
 		t.Errorf("once readable: sets %v, readable %v, revision %d, %d packages", set.sets, f.Readable(), f.Revision(), f.Packages())
+	}
+}
+
+// An entry already pinned is served as written, not pinned twice.
+func TestFollowerServesPinnedEntriesAsWritten(t *testing.T) {
+	ctx := t.Context()
+	mem := &packagelist.MemoryStore{}
+	x := e("web", "1.0.0", true)
+	x.Ref += "@" + x.Digest
+	if _, err := mem.Write(ctx, packagelist.Write{Kind: packagelist.KindImport, CreatedBy: "a", Entries: []packagelist.Entry{x}}); err != nil {
+		t.Fatal(err)
+	}
+	set := &fakeSetter{}
+	(&packagelist.Follower{Store: mem, Source: set}).Sync(ctx)
+	if len(set.sets) != 1 || !slices.Equal(set.sets[0], []oci.Package{{Ref: x.Ref, Default: true}}) {
+		t.Errorf("sets %v; want %s as written", set.sets, x.Ref)
 	}
 }

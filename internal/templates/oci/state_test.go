@@ -53,23 +53,21 @@ func TestRevoked(t *testing.T) {
 func TestDue(t *testing.T) {
 	now := time.Unix(1000, 0)
 	built := tpl("svc", "1.0.0", "sha256:a")
-	tag := reference{pinned: false}
-	pinned := reference{pinned: true}
 	for _, tc := range []struct {
 		name string
-		r    reference
 		e    entry
 		want bool
 	}{
-		{"new tag", tag, entry{}, true},
-		{"tag not yet due", tag, entry{tpl: built, next: now.Add(time.Second)}, false},
-		{"tag due exactly now", tag, entry{tpl: built, next: now}, true},
-		{"pinned, not loaded", pinned, entry{}, true},
-		{"pinned, failed and due", pinned, entry{err: errors.New("x"), next: now}, true},
-		{"pinned, failed, retry not due", pinned, entry{err: errors.New("x"), next: now.Add(time.Second)}, false},
-		{"pinned, loaded", pinned, entry{tpl: built, next: now.Add(-time.Hour)}, false},
+		{"new", entry{}, true},
+		{"failed and due", entry{err: errors.New("x"), next: now}, true},
+		{"failed, retry not due", entry{err: errors.New("x"), next: now.Add(time.Second)}, false},
+		// A loaded build is never fetched again, however long ago it loaded.
+		{"loaded", entry{tpl: built, next: now.Add(-time.Hour)}, false},
+		{"loaded, failed since", entry{tpl: built, err: errors.New("x"), next: now.Add(-time.Hour)}, false},
+		{"from the disk cache, due", entry{tpl: built, stale: true, next: now}, true},
+		{"from the disk cache, retry not due", entry{tpl: built, stale: true, next: now.Add(time.Second)}, false},
 	} {
-		if got := due(tc.r, tc.e, now); got != tc.want {
+		if got := due(tc.e, now); got != tc.want {
 			t.Errorf("%s: due = %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -84,19 +82,22 @@ func TestAfterFetch(t *testing.T) {
 		e            entry
 		tpl          *templates.Template
 		err          error
+		pinned       bool
 		shuttingDown bool
 		want         entry
 		note         fetchNote
 	}{
-		{"loaded", entry{tpl: old, err: boom}, fresh, nil, false, entry{tpl: fresh, next: now.Add(time.Minute)}, noteNone},
-		{"failed with a last good build", entry{tpl: old}, nil, boom, false, entry{tpl: old, err: boom, next: now.Add(errorRetry)}, noteServingLastGood},
-		{"failed with nothing", entry{}, nil, boom, false, entry{err: boom, next: now.Add(errorRetry)}, noteUnavailable},
-		{"cut short by shutdown", entry{tpl: old, err: boom, next: now.Add(-time.Hour)}, nil, errors.New("canceled"), true, entry{tpl: old, err: boom, next: now}, noteNone},
-		{"loaded as shutdown began", entry{tpl: old}, fresh, nil, true, entry{tpl: fresh, next: now.Add(time.Minute)}, noteNone},
-		{"served from the disk cache", entry{}, old, staleError{boom}, false, entry{tpl: old, next: now.Add(errorRetry)}, noteServingCached},
-		{"stale without a build", entry{}, nil, staleError{boom}, false, entry{err: staleError{boom}, next: now.Add(errorRetry)}, noteUnavailable},
+		{"loaded", entry{tpl: old, err: boom, stale: true, next: now}, fresh, nil, false, false, entry{tpl: fresh}, noteNone},
+		{"failed with a last good build", entry{tpl: old}, nil, boom, false, false, entry{tpl: old, err: boom, next: now.Add(errorRetry)}, noteServingLastGood},
+		{"failed with nothing", entry{}, nil, boom, false, false, entry{err: boom, next: now.Add(errorRetry)}, noteUnavailable},
+		{"cut short by shutdown", entry{tpl: old, err: boom, next: now.Add(-time.Hour)}, nil, errors.New("canceled"), false, true, entry{tpl: old, err: boom, next: now}, noteNone},
+		{"loaded as shutdown began", entry{tpl: old}, fresh, nil, false, true, entry{tpl: fresh}, noteNone},
+		{"served from the disk cache", entry{}, old, staleError{boom}, false, false, entry{tpl: old, stale: true, next: now.Add(errorRetry)}, noteServingCached},
+		{"from the disk cache, registry still down", entry{tpl: old, stale: true}, nil, boom, false, false, entry{tpl: old, stale: true, err: boom, next: now.Add(errorRetry)}, noteServingLastGood},
+		{"pinned, from the disk cache", entry{}, old, staleError{boom}, true, false, entry{tpl: old}, noteServingCached},
+		{"stale without a build", entry{}, nil, staleError{boom}, false, false, entry{err: staleError{boom}, next: now.Add(errorRetry)}, noteUnavailable},
 	} {
-		got, note := afterFetch(tc.e, tc.tpl, tc.err, tc.shuttingDown, now, time.Minute)
+		got, note := afterFetch(tc.e, tc.tpl, tc.err, tc.pinned, tc.shuttingDown, now)
 		if got != tc.want || note != tc.note {
 			t.Errorf("%s: %+v, %v; want %+v, %v", tc.name, got, note, tc.want, tc.note)
 		}
@@ -105,28 +106,29 @@ func TestAfterFetch(t *testing.T) {
 
 func TestNextWake(t *testing.T) {
 	now := time.Unix(1000, 0)
-	tagA, tagB := ref(t, "r.example/a:1"), ref(t, "r.example/b:1")
-	pin := ref(t, "r.example/c@sha256:"+digest.FromString("c").Encoded())
-	unloadedPin := ref(t, "r.example/d@sha256:"+digest.FromString("d").Encoded())
+	loaded, failed := ref(t, "r.example/a:1"), ref(t, "r.example/b:1")
+	cached := ref(t, "r.example/c:1")
+	pin := ref(t, "r.example/d@sha256:"+digest.FromString("d").Encoded())
 	bad := reference{raw: "x", parseErr: errors.New("bad")}
-	built := tpl("c", "1.0.0", "sha256:c")
+	built := tpl("a", "1.0.0", "sha256:a")
 	current := map[string]*entry{
-		tagA.key(): {tpl: built, next: now.Add(5 * time.Minute)},
-		tagB.key(): {err: errors.New("x"), next: now.Add(30 * time.Second)},
-		pin.key():  {tpl: built, next: now.Add(time.Second)},
-		// A pinned digest that hasn't loaded yet is retried like a tag.
-		unloadedPin.key(): {err: errors.New("x"), next: now.Add(2 * time.Minute)},
+		// Loaded: never fetched again, whatever its next says.
+		loaded.key(): {tpl: built, next: now.Add(time.Second)},
+		failed.key(): {err: errors.New("x"), next: now.Add(30 * time.Second)},
+		// Served from the disk cache: the registry is tried again.
+		cached.key(): {tpl: built, stale: true, next: now.Add(2 * time.Minute)},
+		pin.key():    {err: errors.New("x"), next: now.Add(time.Minute)},
 	}
-	// The pinned, loaded build never wakes the loop, and a bad ref has no
-	// entry. The earliest is neither first nor last, so only a minimum finds it.
-	if got := nextWake([]reference{tagA, tagB, pin, bad, tagA}, current); !got.Equal(now.Add(30 * time.Second)) {
+	// A bad ref has no entry. The earliest is neither first nor last, so only
+	// a minimum finds it.
+	if got := nextWake([]reference{cached, failed, loaded, bad, pin}, current); !got.Equal(now.Add(30 * time.Second)) {
 		t.Errorf("next = %v, want the failed tag's retry", got)
 	}
-	if got := nextWake([]reference{tagA, unloadedPin, pin}, current); !got.Equal(now.Add(2 * time.Minute)) {
-		t.Errorf("next = %v, want the unloaded pin's retry", got)
+	if got := nextWake([]reference{loaded, cached}, current); !got.Equal(now.Add(2 * time.Minute)) {
+		t.Errorf("next = %v, want the cached build's retry", got)
 	}
-	if got := nextWake([]reference{pin}, current); !got.IsZero() {
-		t.Errorf("only a loaded pin: next = %v, want none", got)
+	if got := nextWake([]reference{loaded}, current); !got.IsZero() {
+		t.Errorf("only a loaded build: next = %v, want none", got)
 	}
 }
 
@@ -261,8 +263,13 @@ func TestFollowedTag(t *testing.T) {
 		{"latest", "1.2.0", false},
 		{"dev", "1.2.0", false},
 	} {
-		if err := followedTag(c.tag, c.version); (err == nil) != c.ok {
+		err := followedTag(c.tag, c.version, "pin it")
+		if (err == nil) != c.ok {
 			t.Errorf("followedTag(%q, %q) = %v, want ok %v", c.tag, c.version, err, c.ok)
+		}
+		// Every refusal carries the caller's advice on pinning.
+		if err != nil && !strings.Contains(err.Error(), "pin it") {
+			t.Errorf("followedTag(%q, %q) = %v; want the pin advice in it", c.tag, c.version, err)
 		}
 	}
 }

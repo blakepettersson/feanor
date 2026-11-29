@@ -263,10 +263,10 @@ func TestDiskCacheTagRecordFollowsServedBuilds(t *testing.T) {
 	if _, err := src.Get(t.Context(), "svc"); err != nil {
 		t.Fatal(err)
 	}
-	// Another template pushed over the tag is refused for its name.
+	// Another template pushed over the tag is refused for its name, by a
+	// server that resolves the tag afresh.
 	bad := reg.push(t, repo, otherFS(), "1.0")
-	clk.advance(DefaultResolveInterval)
-	_, _ = src.Get(t.Context(), "svc")
+	_, _ = mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, Cache: cache}).Get(t.Context(), "svc")
 	if got, ok := cache.tag(repo, "1.0"); !ok || got != good.Digest {
 		t.Errorf("tag record = %s, %v; want the served %s, not the refused %s", got, ok, good.Digest, bad.Digest)
 	}
@@ -302,50 +302,93 @@ func TestDiskCacheRefusesInvalidBlobDigests(t *testing.T) {
 	}
 }
 
-// A build a refresh serves is marked used on disk, so eviction keeps the
+// A build loaded from disk is marked used there, so eviction keeps the
 // builds being served even when they never leave memory.
 func TestDiskCacheTouchesServedBuilds(t *testing.T) {
 	reg, clk := &registryFake{}, newClock()
 	desc := reg.push(t, repo, templateFS("1.0.0", "served\n"), "1.0")
 	cache := newCache(t)
 	cache.now = clk.now
-	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, Cache: cache, ResolveInterval: time.Minute})
-	if _, err := src.Get(t.Context(), "svc"); err != nil {
+	if _, err := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, Cache: cache}).Get(t.Context(), "svc"); err != nil {
 		t.Fatal(err)
 	}
+	// A restarted server, an hour on, loads it from disk.
 	clk.advance(time.Hour)
-	if _, err := src.Get(t.Context(), "svc"); err != nil {
+	if _, err := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, Cache: cache}).Get(t.Context(), "svc"); err != nil {
 		t.Fatal(err)
 	}
 	fi, err := cache.root.Stat(cache.entryDir(desc.Digest))
 	if err != nil || !fi.ModTime().Equal(clk.now()) {
-		t.Errorf("entry used at %v, %v; want the refresh's time %v", fi.ModTime(), err, clk.now())
+		t.Errorf("entry used at %v, %v; want the restarted server's load at %v", fi.ModTime(), err, clk.now())
 	}
 }
 
-// A running server keeps its last good build through an outage, even when
-// the disk's record names another.
-func TestDiskCacheKeepsTheLastGoodBuildInAnOutage(t *testing.T) {
+// A long-running server marks the builds it serves as used on disk, at most
+// every touchEvery, though it never fetches them again.
+func TestDiskCacheKeepsServedBuildsWarm(t *testing.T) {
 	reg, clk := &registryFake{}, newClock()
-	v1 := reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0")
+	desc := reg.push(t, repo, templateFS("1.0.0", "served\n"), "1.0")
 	cache := newCache(t)
-	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, Cache: cache, ResolveInterval: time.Minute})
+	cache.now = clk.now
+	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, Cache: cache})
 	if _, err := src.Get(t.Context(), "svc"); err != nil {
 		t.Fatal(err)
 	}
+	used := func() time.Time {
+		t.Helper()
+		fi, err := cache.root.Stat(cache.entryDir(desc.Digest))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.ModTime()
+	}
+	loaded := clk.now()
+	clk.advance(touchEvery / 2)
+	if _, err := src.Source.Get(t.Context(), "svc"); err != nil {
+		t.Fatal(err)
+	}
+	if got := used(); !got.Equal(loaded) {
+		t.Errorf("touched again within touchEvery: used at %v, want %v", got, loaded)
+	}
+	clk.advance(touchEvery)
+	if _, err := src.Source.List(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := used(); !got.Equal(clk.now()) {
+		t.Errorf("used at %v; want the read at %v", got, clk.now())
+	}
+}
+
+// A server that started in an outage serves the disk's build for its tag and
+// keeps retrying the registry; a retry still in the outage keeps that build,
+// even when the disk's record has since moved to another.
+func TestDiskCacheKeepsTheLastGoodBuildInAnOutage(t *testing.T) {
+	reg, clk := &registryFake{}, newClock()
+	cache := newCache(t)
+	v1 := reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0")
+	if _, err := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, Cache: cache}).Get(t.Context(), "svc"); err != nil {
+		t.Fatal(err)
+	}
 	reg.push(t, repo, templateFS("1.0.1", "two\n"), "1.0")
-	clk.advance(time.Minute)
+	if _, err := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, Cache: cache}).Get(t.Context(), "svc"); err != nil {
+		t.Fatal(err)
+	}
+	reg.down = true
+	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, Cache: cache})
 	if got, err := src.Get(t.Context(), "svc"); err != nil || got.Manifest.Version != "1.0.1" {
-		t.Fatalf("after the tag moved: %v, %v", got, err)
+		t.Fatalf("started in the outage: %v, %v; want the recorded 1.0.1", got, err)
 	}
 	// The record names v1 again (another process, or a failed write).
 	if err := cache.recordTag(repo, "1.0", v1.Digest); err != nil {
 		t.Fatal(err)
 	}
-	reg.down = true
-	clk.advance(time.Minute)
+	before := reg.opens
+	clk.advance(errorRetry)
 	if got, err := src.Get(t.Context(), "svc"); err != nil || got.Manifest.Version != "1.0.1" {
-		t.Errorf("during the outage: %v, %v; want the last good 1.0.1", got, err)
+		t.Errorf("retried in the outage: %v, %v; want the last good 1.0.1", got, err)
+	}
+	if reg.opens == before {
+		t.Error("a build served from the disk cache didn't retry the registry")
 	}
 }
 

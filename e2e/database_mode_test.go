@@ -86,6 +86,26 @@ func TestDatabaseMode(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// The 1.0.0 tag then moves to another build: the server serves the
+	// digest the revision recorded, not what the tag names now.
+	moved := filepath.Join(t.TempDir(), "go-service")
+	if err := os.CopyFS(moved, os.DirFS(filepath.Join(repoRoot, "templates", "go-service"))); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := os.ReadFile(filepath.Join(moved, "feanor.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(moved, "feanor.yaml"), []byte(strings.Replace(string(manifest), "version: 0.4.0", "version: 1.0.0", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(moved, "files", "MOVED.md"), []byte("moved\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.CommandContext(ctx, feanorBin, "templates", "push", moved, older.ref, "--force").CombinedOutput(); err != nil {
+		t.Fatalf("templates push --force: %v\n%s", err, out)
+	}
+
 	a := startStdioWith(t, dbURL, outDir, "--allow-unsigned")
 	l := call[listTemplatesOut](t, a, "list_templates", nil)
 	if l.PackageListRevision != 1 || l.Note != "" {
@@ -97,6 +117,11 @@ func TestDatabaseMode(t *testing.T) {
 	}
 	inputs := map[string]any{"name": "orders", "owner": "payments"}
 	bare := call[previewOut](t, a, "preview_project", map[string]any{"template": "go-service", "inputs": inputs})
+	for _, f := range bare.Files {
+		if f.Path == "MOVED.md" {
+			t.Errorf("served the build the 1.0.0 tag moved to, not the recorded %s", older.digest)
+		}
+	}
 	if bare.Digest != ts[0].Digest {
 		t.Errorf("a bare name previewed %s; want the default's %s", bare.Digest, ts[0].Digest)
 	}

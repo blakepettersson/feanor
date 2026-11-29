@@ -2,9 +2,11 @@
 //
 // Each configured reference names one template package. A tag is resolved
 // to a manifest digest, and that same digest is then fetched, so the content
-// can't change between resolving and reading. Tags are re-resolved after
-// ResolveInterval; a reference pinned with @sha256: never is. Builds are
-// cached by manifest digest, so a tag that moves back costs no download.
+// can't change between resolving and reading. A reference is resolved once,
+// when it is listed, never again while it stays listed: a package moves
+// only when its list says so, by naming it anew (the database's list pins
+// each reference to the digest recorded when it was written). Builds are
+// cached by manifest digest, so moving back to one costs no download.
 // List and Get serve only the builds references currently point at.
 // GetBuild fetches one exact build, by manifest digest, for a stored preview
 // made of it: on another replica, before a tag moved, or since evicted.
@@ -28,7 +30,6 @@ package oci
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -59,10 +60,8 @@ import (
 )
 
 const (
-	// DefaultResolveInterval bounds how stale a tag's digest may get.
-	DefaultResolveInterval = 5 * time.Minute
-	// errorRetry is how soon a failed reference is tried again; shorter than
-	// the resolve interval so a registry blip heals quickly.
+	// errorRetry is how soon a failed reference is tried again, so a
+	// registry blip heals quickly.
 	errorRetry = 30 * time.Second
 	// registryTimeout bounds one reference's resolve and fetch.
 	registryTimeout = 30 * time.Second
@@ -70,6 +69,12 @@ const (
 	// more are evicted first, least recently used; they aren't served, and
 	// only save a download if a reference moves back.
 	maxCachedBuilds = 64
+	// touchEvery is how often reads mark the builds being served as used in
+	// the disk cache: a disk write per hour at most on the read path, while
+	// keeping served builds ahead of anything another process sharing the
+	// cache last used more than an hour ago. Only reads touch, so a server
+	// nobody asks for templates lets its builds age like any other.
+	touchEvery = time.Hour
 	// maxReadyWait bounds how long a read waits for the first refresh: long
 	// enough for a first pass over a few packages, short enough for a tool call.
 	maxReadyWait = 20 * time.Second
@@ -90,9 +95,6 @@ type Options struct {
 	Verifier *Verifier
 	// AllowUnsigned serves packages without any signature check.
 	AllowUnsigned bool
-	// ResolveInterval is how often tags are re-resolved; 0 means
-	// DefaultResolveInterval.
-	ResolveInterval time.Duration
 	// Cache keeps packages on disk too, so a restart starts warm and a
 	// registry outage on the first load serves what was cached; nil keeps
 	// them in memory only.
@@ -114,6 +116,8 @@ type reference struct {
 	// reference is its template's default when templates are listed once
 	// (a packages file, --template-ref).
 	def bool
+	// listedTag is the tag the list named before it was pinned (Package.Tag).
+	listedTag string
 }
 
 // key identifies a reference's entry. The name comes from raw, so raw alone
@@ -124,7 +128,10 @@ func (r reference) key() string { return r.raw }
 type entry struct {
 	tpl  *templates.Template // last good build; nil if there never was one
 	err  error               // the last attempt's error, if it failed
-	next time.Time           // when to resolve again
+	next time.Time           // when to try again, while there is reason to (see due)
+	// stale marks a build served from the disk cache because the registry
+	// couldn't be reached; the registry is tried again.
+	stale bool
 }
 
 type build struct {
@@ -138,7 +145,6 @@ type Source struct {
 	open     Opener
 	verifier *Verifier  // nil: unsigned packages are allowed
 	disk     *DiskCache // nil: no disk cache
-	interval time.Duration
 	now      func() time.Time
 
 	// refreshMu serializes refreshes, and so registry calls, and guards current.
@@ -180,6 +186,9 @@ type Source struct {
 	// no longer serves builds from the old one.
 	repositories map[string]bool
 
+	// nextTouch is when keepWarm next marks served builds used on disk.
+	nextTouch time.Time
+
 	ready     chan struct{} // closed after the first refresh with refs known
 	readyOnce sync.Once
 	kick      chan struct{} // wakes Run when refs change
@@ -195,14 +204,10 @@ func New(o Options) (*Source, error) {
 	if (o.Verifier == nil) == !o.AllowUnsigned {
 		return nil, errors.New("choose one: a trust policy to verify template packages, or allow unsigned packages")
 	}
-	if o.ResolveInterval < 0 {
-		return nil, fmt.Errorf("resolve interval %s must not be negative", o.ResolveInterval)
-	}
 	s := &Source{
 		open:      o.Open,
 		verifier:  o.Verifier,
 		disk:      o.Cache,
-		interval:  cmp.Or(o.ResolveInterval, DefaultResolveInterval),
 		now:       o.Now,
 		current:   map[string]*entry{},
 		previous:  map[string]*templates.Template{},
@@ -252,6 +257,11 @@ type Package struct {
 	Ref string
 	// Default marks the version a bare template name gets.
 	Default bool
+	// Tag is the tag a list named before its caller pinned Ref to the digest
+	// it recorded (the database's list): under a trust policy it must still
+	// be the package's version, as an unpinned tag must. Empty when the
+	// list's own reference was pinned, or named no tag.
+	Tag string
 }
 
 // SetPackages replaces the packages to serve and wakes Run, as SetRefs
@@ -266,7 +276,7 @@ func (s *Source) SetPackagesAt(revision int64, pkgs []Package) error {
 	var errs []error
 	for _, p := range pkgs {
 		pr := parseRef(p.Ref)
-		pr.def = p.Default
+		pr.def, pr.listedTag = p.Default, p.Tag
 		if pr.parseErr != nil {
 			errs = append(errs, pr.parseErr)
 		}
@@ -324,6 +334,16 @@ func RefTemplate(raw string) (string, error) {
 	return r.name, r.parseErr
 }
 
+// RefTag is the tag an unpinned package reference names, or "" when it is
+// pinned by digest or doesn't parse.
+func RefTag(raw string) string {
+	r := parseRef(raw)
+	if r.parseErr != nil || r.pinned {
+		return ""
+	}
+	return r.ref
+}
+
 // RefPin is the digest a package reference is pinned by, or "" when it names
 // a tag or doesn't parse.
 func RefPin(raw string) string {
@@ -376,6 +396,31 @@ func (s *Source) Run(ctx context.Context) {
 	}
 }
 
+// keepWarm marks the builds being served as used in the disk cache, at most
+// every touchEvery: a loaded build is never fetched again, so without this
+// another process's saves could evict it from under a long-running server,
+// which then restarts cold.
+func (s *Source) keepWarm() {
+	if s.disk == nil {
+		return
+	}
+	now := s.now()
+	s.mu.Lock()
+	if now.Before(s.nextTouch) {
+		s.mu.Unlock()
+		return
+	}
+	s.nextTouch = now.Add(touchEvery)
+	ds := make([]digest.Digest, 0, len(s.view))
+	for _, t := range s.view {
+		ds = append(ds, digest.Digest(t.Origin.ManifestDigest))
+	}
+	s.mu.Unlock()
+	for _, d := range ds {
+		s.disk.touch(d)
+	}
+}
+
 // waitReady blocks until the first refresh has loaded what was configured,
 // so a server that has just started doesn't answer "no templates".
 func (s *Source) waitReady(ctx context.Context) error {
@@ -412,6 +457,7 @@ func (s *Source) List(ctx context.Context) ([]*templates.Template, error) {
 	if err := s.waitReady(ctx); err != nil {
 		return nil, err
 	}
+	s.keepWarm()
 	s.mu.Lock()
 	current, errs := slices.Clone(s.view), slices.Clone(s.viewErrs)
 	s.mu.Unlock()
@@ -429,6 +475,7 @@ func (s *Source) Get(ctx context.Context, ref string) (*templates.Template, erro
 	if err := s.waitReady(ctx); err != nil {
 		return nil, err
 	}
+	s.keepWarm()
 	s.mu.Lock()
 	current, errs := slices.Clone(s.view), slices.Clone(s.viewErrs)
 	name, _, versioned := strings.Cut(ref, "@")
@@ -565,7 +612,7 @@ func (s *Source) GetBuild(ctx context.Context, o templates.Origin) (*templates.T
 	return b.tpl, nil
 }
 
-// refresh resolves the references that are due and publishes each one's
+// refresh fetches the references that are due and publishes each one's
 // current build for List and Get, after every fetch, so a slow registry
 // doesn't hold back templates that already loaded. A reference that fails
 // but still has a last good build is logged, and that build served. It
@@ -600,12 +647,12 @@ func (s *Source) refresh(ctx context.Context) time.Time {
 			e = &entry{}
 			s.current[r.key()] = e
 		}
-		if !due(r, *e, now) {
+		if !due(*e, now) {
 			continue
 		}
 		tpl, err := s.fetch(ctx, r, now)
 		var note fetchNote
-		*e, note = afterFetch(*e, tpl, err, ctx.Err() != nil, now, s.interval)
+		*e, note = afterFetch(*e, tpl, err, r.pinned, ctx.Err() != nil, now)
 		switch note {
 		case noteServingLastGood:
 			slog.Warn("template package unavailable; serving its last good build", "ref", r.raw, "build", e.tpl.Ref(), "err", err)
