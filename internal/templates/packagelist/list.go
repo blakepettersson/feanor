@@ -246,6 +246,34 @@ func Add(cur []Entry, e Entry) Edit {
 	return Edit{Entries: out, Warnings: warns}
 }
 
+// CanAdd is why Add of template@version to cur would make a list Validate
+// refuses for its bounds, or nil: what can be checked before the package
+// exists to read, so a push that would then be refused isn't made.
+func CanAdd(cur []Entry, template, version string) error {
+	switch {
+	case len(version) > MaxVersionBytes:
+		return fmt.Errorf("version is %d bytes; the limit is %d", len(version), MaxVersionBytes)
+	case !templates.ValidVersion(version):
+		return fmt.Errorf("version %q isn't semver", version)
+	}
+	versions, listed := 0, false
+	for _, c := range cur {
+		if c.Template == template {
+			versions++
+			listed = listed || sameVersion(c, template, version)
+		}
+	}
+	switch {
+	case listed:
+		return nil // replaces an entry: no more versions or entries
+	case versions >= MaxVersions:
+		return fmt.Errorf("template %q already lists %d versions, the limit; remove one first (feanor packages remove)", template, versions)
+	case len(cur) >= MaxEntries:
+		return fmt.Errorf("the list already has %d entries, the limit", len(cur))
+	}
+	return nil
+}
+
 // Remove is cur without template's version, or without the whole template
 // when version is "". The default can't be removed while other versions
 // stay listed: which one agents get next must be chosen, not guessed.
@@ -340,6 +368,12 @@ type Change struct {
 	// From and To are the refs before and after: From is "" when added, To
 	// when removed.
 	From, To string
+	// FromDigest and ToDigest are the manifest digests before and after,
+	// as From and To are the refs.
+	FromDigest, ToDigest string
+	// Default is whether the version is its template's default after the
+	// change (for "added", whether it was added as the default).
+	Default bool
 }
 
 // Diff lists how next differs from cur, in Sort order.
@@ -367,19 +401,19 @@ func Diff(cur, next []Entry) []Change {
 		a, inAfter := after[k]
 		switch {
 		case !inBefore:
-			out = append(out, Change{Template: e.Template, Version: e.Version, Op: "added", To: a.Ref})
+			out = append(out, Change{Template: e.Template, Version: e.Version, Op: "added", To: a.Ref, ToDigest: a.Digest, Default: a.Default})
 		case !inAfter:
-			out = append(out, Change{Template: e.Template, Version: e.Version, Op: "removed", From: b.Ref})
+			out = append(out, Change{Template: e.Template, Version: e.Version, Op: "removed", From: b.Ref, FromDigest: b.Digest})
 		default:
 			if b.Ref != a.Ref || b.Digest != a.Digest {
-				out = append(out, Change{Template: e.Template, Version: e.Version, Op: "changed", From: b.Ref, To: a.Ref})
+				out = append(out, Change{Template: e.Template, Version: e.Version, Op: "changed", From: b.Ref, To: a.Ref, FromDigest: b.Digest, ToDigest: a.Digest})
 			}
 			if b.Default != a.Default {
 				op := "default"
 				if !a.Default {
 					op = "undefault"
 				}
-				out = append(out, Change{Template: e.Template, Version: e.Version, Op: op, From: b.Ref, To: a.Ref})
+				out = append(out, Change{Template: e.Template, Version: e.Version, Op: op, From: b.Ref, To: a.Ref, FromDigest: b.Digest, ToDigest: a.Digest})
 			}
 		}
 	}

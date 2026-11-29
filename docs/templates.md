@@ -352,6 +352,13 @@ feanor templates push templates/python-service ghcr.io/acme/feanor-templates/pyt
   --packages deploy/feanor/packages.yaml
 ```
 
+**`--publish`** instead adds the pushed version to the package list in the database (`DATABASE_URL`), as its template's default, for a server in database mode (`DATABASE_URL` and no source flag). The list is managed with `feanor packages`: `import` a packages file, `add`, `remove` (which revokes previews already made of a version at once), `default`, `list`, `history`, `rollback` and `export` back to a packages file. Every change is a numbered revision recording who made it and why (`--reason`, `--as`).
+
+```sh
+feanor templates push templates/python-service ghcr.io/acme/feanor-templates/python-service --publish --reason "1.4: Python 3.13"
+feanor packages history
+```
+
 Plain oras produces the same package: `oras push --artifact-type application/vnd.feanor.template.v1 REF python-service/`, run from the directory that contains `python-service/`. (Its manifest records when it was pushed, so its digest differs from `feanor templates push`'s, and a version first published with oras needs `--force` to push again with Feanor. Nor does it record its version, so `push` can't tell that tag is a release when another version is pushed to it by name.) Either way:
 
 - **The repository's last path segment must be the template's `name`.** A package that declares another name is refused, so one repository can't stand in for another template.

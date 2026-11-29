@@ -10,6 +10,9 @@
 //	feanor serve --packages packages.yaml --trust-policy trust.yaml   # templates listed in a packages file, followed as it changes
 //	feanor serve --packages packages.yaml --trust-policy trust.yaml --cache-dir /cache  # cached on disk there (default: the user cache directory; --no-cache for none)
 //	feanor templates push templates/go-service ghcr.io/acme/templates/go-service --packages packages.yaml  # publish one, and list it
+//	feanor templates push templates/go-service ghcr.io/acme/templates/go-service --publish  # ... or add it to the database's package list
+//	feanor packages import packages.yaml --if-empty   # seed the package list in DATABASE_URL from a packages file
+//	feanor packages history                           # who changed the package list, when and why; rollback N undoes
 //	feanor serve --discover github,org=acme --discover-interval 30m  # also list the repositories acme already has
 //	feanor discover github,org=acme,org=acme-labs   # one scan into DATABASE_URL's catalog, then exit
 //	feanor version
@@ -106,7 +109,7 @@ func newRootCmd() *cobra.Command {
 		}
 		return err
 	})
-	root.AddCommand(newServeCmd(), newDiscoverCmd(), newTemplatesCmd(), newVersionCmd())
+	root.AddCommand(newServeCmd(), newDiscoverCmd(), newPackagesCmd(), newTemplatesCmd(), newVersionCmd())
 	return root
 }
 
