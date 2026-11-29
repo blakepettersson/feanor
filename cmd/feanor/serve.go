@@ -37,21 +37,20 @@ type serveOptions struct {
 	addr         string
 	templatesDir string
 	// templatesSet is whether --templates was given, since it has a default.
-	templatesSet    bool
-	templateRefs    []string
-	packagesFile    string
-	trustPolicy     string
-	allowUnsigned   bool
-	resolveInterval time.Duration
-	cacheDir        string
-	noCache         bool
-	allowed         []string
-	providers       []string
-	localRoots      []string
-	allowNetLocal   bool
-	publicURL       string
-	insecurePublic  bool
-	allowedHosts    []string
+	templatesSet   bool
+	templateRefs   []string
+	packagesFile   string
+	trustPolicy    string
+	allowUnsigned  bool
+	cacheDir       string
+	noCache        bool
+	allowed        []string
+	providers      []string
+	localRoots     []string
+	allowNetLocal  bool
+	publicURL      string
+	insecurePublic bool
+	allowedHosts   []string
 	// deliverySet is whether --delivery-ttl, --max-deliveries or
 	// --draft-ttl was given, since all have defaults.
 	deliverySet   bool
@@ -134,7 +133,6 @@ create_project returns a single-use link (under --public-url, served at
 	f.StringArrayVar(&o.templateRefs, "template-ref", nil, "OCI template package to serve instead of --templates, e.g. ghcr.io/acme/templates/go-service:1.0 (repeat for more; pin with @sha256:…)")
 	f.StringVar(&o.trustPolicy, "trust-policy", "", "YAML file of signers whose Sigstore signatures template packages (the database's package list, --packages or --template-ref) must carry")
 	f.BoolVar(&o.allowUnsigned, "allow-unsigned", false, "serve template packages (the database's package list, --packages or --template-ref) without checking signatures (instead of --trust-policy)")
-	f.DurationVar(&o.resolveInterval, "template-resolve-interval", oci.DefaultResolveInterval, "how often template package tags (the database's package list, --packages or --template-ref) are re-resolved")
 	f.StringVar(&o.cacheDir, "cache-dir", "", "where template packages (the database's package list, --packages or --template-ref) are cached on disk, in its feanor subdirectory (default: the user cache directory, else the temp directory); a restart starts warm, and a registry outage serves what was cached")
 	f.BoolVar(&o.noCache, "no-cache", false, "keep template packages in memory only, not on disk")
 	f.StringSliceVar(&o.allowed, "allow", nil, "template allow-list, comma-separated or repeated (empty allows all)")
@@ -187,9 +185,6 @@ func (o *serveOptions) validate() error {
 	}
 	if o.cacheDir != "" && o.noCache {
 		return errors.New("choose one: --cache-dir or --no-cache")
-	}
-	if packages && o.resolveInterval <= 0 {
-		return fmt.Errorf("--template-resolve-interval %s must be positive", o.resolveInterval)
 	}
 	switch o.transport {
 	case "stdio", "http":
@@ -336,7 +331,7 @@ func (o *serveOptions) run(ctx context.Context) error {
 	var packageList scaffold.PackageList
 	if len(o.templateRefs) > 0 || o.packagesFile != "" || o.databaseMode() {
 		opts := oci.Options{
-			Refs: o.templateRefs, AllowUnsigned: o.allowUnsigned, ResolveInterval: o.resolveInterval,
+			Refs: o.templateRefs, AllowUnsigned: o.allowUnsigned,
 		}
 		if !o.noCache {
 			// A cache that can't be used (a read-only home, a directory

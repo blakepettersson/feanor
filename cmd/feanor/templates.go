@@ -277,7 +277,9 @@ tags, such as dev, move as usual.
 
 With --packages FILE, it also sets the template's entry in that packages file
 (as "feanor serve --packages" reads), pinned to the digest it pushed
-(--tag-only leaves the digest out, so the server follows the tag): the
+(--tag-only leaves the digest out: a server resolves the tag when it first
+reads the entry, and again only after a restart, so replicas started at
+different times can serve different builds): the
 template's existing entry is replaced, or one is added, and a missing file is
 created. Commit it to the repository your deployment reads it from.
 
@@ -397,7 +399,7 @@ with a trust policy is given it.`,
 		},
 	}
 	cmd.Flags().StringVar(&packagesFile, "packages", "", "also set the template's entry in this packages file (created if missing), pinned to the pushed digest")
-	cmd.Flags().BoolVar(&tagOnly, "tag-only", false, "with --packages, reference the tag alone, so the server follows it")
+	cmd.Flags().BoolVar(&tagOnly, "tag-only", false, "with --packages, reference the tag alone, resolved when a server first reads the entry")
 	cmd.Flags().BoolVar(&force, "force", false, "move the version tag even if it already names a different build")
 	cmd.Flags().BoolVar(&publish, "publish", false, "also add the pushed version to the package list in the database (DATABASE_URL) as its template's default")
 	cmd.Flags().StringVar(&reason, "reason", "", "with --publish: why, recorded with the revision")

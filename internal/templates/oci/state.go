@@ -39,11 +39,15 @@ func revoked(installed map[string]bool, refs []reference) (gone []string, now ma
 	return gone, now
 }
 
-// due reports whether r is to be fetched at now: its entry's time has come,
-// and it is a tag, or a pinned digest not yet loaded (a pinned build never
-// changes, so once loaded it is never fetched again).
-func due(r reference, e entry, now time.Time) bool {
-	return !now.Before(e.next) && (!r.pinned || e.tpl == nil)
+// due reports whether a reference whose entry is e is to be fetched at now:
+// its entry's time has come, and it has no build yet, or serves one from the
+// disk cache while the registry was unreachable (a stand-in until the tag is
+// first resolved, which then decides the build). A tag is resolved once, when
+// it is listed: a loaded build is never fetched again, so a moved tag takes
+// effect only when the list names the package anew (pinned by digest, as
+// the database's list always is).
+func due(e entry, now time.Time) bool {
+	return !now.Before(e.next) && (e.tpl == nil || e.stale)
 }
 
 // fetchNote is what the shell should say about a fetch's outcome.
@@ -56,19 +60,23 @@ const (
 	noteServingCached             // the registry was unreachable; the disk cache's build is served
 )
 
-// afterFetch is e once a fetch at now returned tpl or err. A failure keeps
-// the last good build and retries after errorRetry; a fetch cut short by
-// shutdown is not the package's fault, so it is retried at once and not
-// reported.
-func afterFetch(e entry, tpl *templates.Template, err error, shuttingDown bool, now time.Time, interval time.Duration) (entry, fetchNote) {
+// afterFetch is e once a fetch at now of a reference (pinned or a tag)
+// returned tpl or err. A loaded build is kept, never fetched again (see
+// due). A failure keeps the last good build and retries after errorRetry; a
+// fetch cut short by shutdown is not the package's fault, so it is retried
+// at once and not reported.
+func afterFetch(e entry, tpl *templates.Template, err error, pinned, shuttingDown bool, now time.Time) (entry, fetchNote) {
 	var stale staleError
 	switch {
 	case err == nil:
-		return entry{tpl: tpl, next: now.Add(interval)}, noteNone
+		return entry{tpl: tpl}, noteNone
+	case errors.As(err, &stale) && tpl != nil && pinned:
+		// A digest's build can't change: the disk's copy is the build.
+		return entry{tpl: tpl}, noteServingCached
 	case errors.As(err, &stale) && tpl != nil:
-		// Served, but the registry is tried again soon, not after a whole
-		// interval.
-		return entry{tpl: tpl, next: now.Add(errorRetry)}, noteServingCached
+		// Served, but the disk cache's record of a tag may be out of date,
+		// so the registry is tried again soon.
+		return entry{tpl: tpl, stale: true, next: now.Add(errorRetry)}, noteServingCached
 	case shuttingDown:
 		e.next = now
 		return e, noteNone
@@ -81,13 +89,13 @@ func afterFetch(e entry, tpl *templates.Template, err error, shuttingDown bool, 
 	}
 }
 
-// nextWake is when the earliest reference that can still change comes due,
-// or zero when none can: a loaded pinned digest never needs another fetch.
+// nextWake is when the earliest reference still to fetch comes due, or
+// zero when none is (see due).
 func nextWake(refs []reference, current map[string]*entry) time.Time {
 	var next time.Time
 	for _, r := range refs {
 		e := current[r.key()]
-		if r.parseErr != nil || e == nil || (r.pinned && e.tpl != nil) {
+		if r.parseErr != nil || e == nil || (e.tpl != nil && !e.stale) {
 			continue
 		}
 		if next.IsZero() || e.next.Before(next) {
@@ -196,23 +204,23 @@ func evictions(builds map[digest.Digest]*build, current map[string]*entry, limit
 	return drop
 }
 
-// followedTag checks a tag that a server with a trust policy follows: it
+// followedTag checks a tag that a server with a trust policy resolves: it
 // must be the version of the package it names. A signature covers a
 // manifest, not the tag pointing at it, so whoever can push to the
 // registry could otherwise move a tag to any other signed build, such as
 // an older release with a known bug. A version tag can only name that
 // version's build, since push never moves one to another. A version tag is
 // spelt as push spells it (spellsVersion), so the two agree on which tags
-// are a version's. To follow another tag, pin the reference by digest
-// instead.
-func followedTag(tag, version string) error {
+// are a version's. To follow another tag, the reference is pinned by
+// digest instead; pin says how to do that where the tag came from.
+func followedTag(tag, version, pin string) error {
 	// Build metadata's "+" is spelt "_" in a tag (see spellsVersion).
 	v := "v" + strings.TrimPrefix(strings.Replace(tag, "_", "+", 1), "v")
 	if !semver.IsValid(v) || semver.Canonical(v)+semver.Build(v) != v {
-		return fmt.Errorf("tag %q isn't a version (such as 1.2.0); with a trust policy, follow the package's version tag or pin the reference by digest (@sha256:...), since a signature doesn't cover which tag names it", tag)
+		return fmt.Errorf("tag %q isn't a version (such as 1.2.0); with a trust policy, follow the package's version tag or %s, since a signature doesn't cover which tag names it", tag, pin)
 	}
 	if !spellsVersion(tag, version) {
-		return fmt.Errorf("tag %q names a package of version %q; with a trust policy, a version tag must name that version's build", tag, version)
+		return fmt.Errorf("tag %q names a package of version %q; with a trust policy, a version tag must name that version's build (to serve this build anyway, %s)", tag, version, pin)
 	}
 	return nil
 }

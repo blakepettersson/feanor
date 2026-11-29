@@ -141,16 +141,17 @@ local_resource(
 
 package_deps = []
 if packages == 'dev':
-    # Each bundled template is pushed as an unsigned package tagged dev, and
-    # push sets its entry in the packages file; a re-push moves the tag. One
-    # resource, so the pushes run one at a time instead of racing to edit
-    # the file, and entries you added yourself are kept. In the database,
-    # each push is pinned by digest, so a revision is written only when a
-    # template's build changes.
+    # Each bundled template is pushed as an unsigned package tagged dev and
+    # listed pinned by digest, in the packages file or the database, since a
+    # server resolves a reference only once: a changed template lists its
+    # new build, and an unchanged one leaves the list as it was (no new
+    # revision in the database). One resource, so the pushes run one at a
+    # time instead of racing to edit the file, and entries you added
+    # yourself are kept.
     if list_from == 'database':
         list_flags = '--publish --as tilt --reason ' + shlex.quote('tilt: templates-dev')
     else:
-        list_flags = '--packages %s --tag-only' % packages_file
+        list_flags = '--packages %s' % packages_file
     local_resource(
         'templates-dev',
         cmd=' && '.join(['mkdir -p .dev'] + [
@@ -208,8 +209,6 @@ local_resource(
     ] + ([] if list_from == 'database' else [
         '--packages ' + packages_file,
     ]) + [
-        # Re-pushes move dev tags; pick them up quickly.
-        '--template-resolve-interval 5s',
         '--trust-policy .dev/trust.yaml' if verify else '--allow-unsigned',
     ] + ([
         # Plain HTTP is fine: the address is loopback.

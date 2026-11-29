@@ -117,6 +117,17 @@ func (f *Follower) Sync(ctx context.Context) {
 	}
 }
 
+// servedRef is the reference the Source serves for e: e.Ref pinned to the
+// digest it resolved to when written, so every replica serves that build
+// and a tag moved since changes nothing until a write names the new build.
+// Validation keeps a pinned Ref's digest equal to Digest.
+func servedRef(e Entry) string {
+	if oci.RefPin(e.Ref) != "" {
+		return e.Ref
+	}
+	return e.Ref + "@" + e.Digest
+}
+
 // set makes the Source serve revision n (none when 0). Called with f.mu held.
 func (f *Follower) set(ctx context.Context, n int64) error {
 	var pkgs []oci.Package
@@ -126,7 +137,7 @@ func (f *Follower) set(ctx context.Context, n int64) error {
 			return err
 		}
 		for _, e := range r.Entries {
-			pkgs = append(pkgs, oci.Package{Ref: e.Ref, Default: e.Default})
+			pkgs = append(pkgs, oci.Package{Ref: servedRef(e), Default: e.Default, Tag: oci.RefTag(e.Ref)})
 		}
 	}
 	// Each ref was validated when written, so none fails to parse.

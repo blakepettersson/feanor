@@ -127,7 +127,7 @@ func TestGitHubAPIMustBeHTTPS(t *testing.T) {
 	} {
 		o := serveOptions{
 			getenv: tokens, transport: "http", addr: ":8080", providers: []string{"github"}, githubAPI: tc.api,
-			templateRefs: []string{"registry.test/acme/svc:1"}, allowUnsigned: true, resolveInterval: time.Minute,
+			templateRefs: []string{"registry.test/acme/svc:1"}, allowUnsigned: true,
 		}
 		if err := o.validate(); (err == nil) != tc.ok {
 			t.Errorf("%s: err = %v, want ok=%v", tc.api, err, tc.ok)
@@ -555,34 +555,31 @@ func TestTemplateSourceFlags(t *testing.T) {
 		o    serveOptions
 		want string // "" = valid
 	}{
-		{"refs need a mode", serveOptions{templateRefs: ref, resolveInterval: time.Minute}, "need one of --trust-policy"},
-		{"refs with --allow-unsigned", serveOptions{templateRefs: ref, allowUnsigned: true, resolveInterval: time.Minute}, ""},
-		{"refs with --trust-policy", serveOptions{templateRefs: ref, trustPolicy: "trust.yaml", resolveInterval: time.Minute}, ""},
-		{"not both modes", serveOptions{templateRefs: ref, trustPolicy: "trust.yaml", allowUnsigned: true, resolveInterval: time.Minute}, "need one of --trust-policy"},
-		{"file needs a mode", serveOptions{packagesFile: "packages.yaml", resolveInterval: time.Minute}, "need one of --trust-policy"},
-		{"file with --allow-unsigned", serveOptions{packagesFile: "packages.yaml", allowUnsigned: true, resolveInterval: time.Minute}, ""},
-		{"file with --trust-policy", serveOptions{packagesFile: "packages.yaml", trustPolicy: "trust.yaml", resolveInterval: time.Minute}, ""},
+		{"refs need a mode", serveOptions{templateRefs: ref}, "need one of --trust-policy"},
+		{"refs with --allow-unsigned", serveOptions{templateRefs: ref, allowUnsigned: true}, ""},
+		{"refs with --trust-policy", serveOptions{templateRefs: ref, trustPolicy: "trust.yaml"}, ""},
+		{"not both modes", serveOptions{templateRefs: ref, trustPolicy: "trust.yaml", allowUnsigned: true}, "need one of --trust-policy"},
+		{"file needs a mode", serveOptions{packagesFile: "packages.yaml"}, "need one of --trust-policy"},
+		{"file with --allow-unsigned", serveOptions{packagesFile: "packages.yaml", allowUnsigned: true}, ""},
+		{"file with --trust-policy", serveOptions{packagesFile: "packages.yaml", trustPolicy: "trust.yaml"}, ""},
 		{"trust policy alone", serveOptions{trustPolicy: "trust.yaml"}, "apply only to template packages"},
 		{"allow-unsigned alone", serveOptions{allowUnsigned: true}, "apply only to template packages"},
 		// With DATABASE_URL and no source flag, the package list in the
 		// database is the source, a package source like the others.
-		{"database mode needs a mode", serveOptions{getenv: withDB, resolveInterval: time.Minute}, "package list in the database, which needs one of --trust-policy"},
-		{"database mode with --allow-unsigned", serveOptions{getenv: withDB, allowUnsigned: true, resolveInterval: time.Minute}, ""},
-		{"database mode with --trust-policy", serveOptions{getenv: withDB, trustPolicy: "trust.yaml", resolveInterval: time.Minute}, ""},
-		{"database mode interval must be positive", serveOptions{getenv: withDB, allowUnsigned: true}, "must be positive"},
+		{"database mode needs a mode", serveOptions{getenv: withDB}, "package list in the database, which needs one of --trust-policy"},
+		{"database mode with --allow-unsigned", serveOptions{getenv: withDB, allowUnsigned: true}, ""},
+		{"database mode with --trust-policy", serveOptions{getenv: withDB, trustPolicy: "trust.yaml"}, ""},
 		{"a directory despite DATABASE_URL", serveOptions{getenv: withDB, templatesSet: true}, ""},
 		{"a directory with a trust flag despite DATABASE_URL", serveOptions{getenv: withDB, templatesSet: true, allowUnsigned: true}, "apply only to template packages"},
-		{"a file despite DATABASE_URL", serveOptions{getenv: withDB, packagesFile: "packages.yaml", allowUnsigned: true, resolveInterval: time.Minute}, ""},
+		{"a file despite DATABASE_URL", serveOptions{getenv: withDB, packagesFile: "packages.yaml", allowUnsigned: true}, ""},
 		{"cache dir without packages", serveOptions{cacheDir: "/cache"}, "--cache-dir and --no-cache apply only"},
 		{"no-cache without packages", serveOptions{noCache: true}, "--cache-dir and --no-cache apply only"},
-		{"cache dir and no-cache", serveOptions{packagesFile: "packages.yaml", allowUnsigned: true, resolveInterval: time.Minute, cacheDir: "/cache", noCache: true}, "choose one: --cache-dir or --no-cache"},
-		{"file with a cache dir", serveOptions{packagesFile: "packages.yaml", allowUnsigned: true, resolveInterval: time.Minute, cacheDir: "/cache"}, ""},
-		{"file with no cache", serveOptions{packagesFile: "packages.yaml", allowUnsigned: true, resolveInterval: time.Minute, noCache: true}, ""},
-		{"templates and refs", serveOptions{templateRefs: ref, allowUnsigned: true, resolveInterval: time.Minute, templatesSet: true}, "choose one template source"},
-		{"templates and file", serveOptions{packagesFile: "packages.yaml", allowUnsigned: true, resolveInterval: time.Minute, templatesSet: true}, "choose one template source"},
-		{"refs and file", serveOptions{templateRefs: ref, packagesFile: "packages.yaml", allowUnsigned: true, resolveInterval: time.Minute}, "choose one template source"},
-		{"interval must be positive", serveOptions{templateRefs: ref, allowUnsigned: true}, "must be positive"},
-		{"file interval must be positive", serveOptions{packagesFile: "packages.yaml", allowUnsigned: true}, "must be positive"},
+		{"cache dir and no-cache", serveOptions{packagesFile: "packages.yaml", allowUnsigned: true, cacheDir: "/cache", noCache: true}, "choose one: --cache-dir or --no-cache"},
+		{"file with a cache dir", serveOptions{packagesFile: "packages.yaml", allowUnsigned: true, cacheDir: "/cache"}, ""},
+		{"file with no cache", serveOptions{packagesFile: "packages.yaml", allowUnsigned: true, noCache: true}, ""},
+		{"templates and refs", serveOptions{templateRefs: ref, allowUnsigned: true, templatesSet: true}, "choose one template source"},
+		{"templates and file", serveOptions{packagesFile: "packages.yaml", allowUnsigned: true, templatesSet: true}, "choose one template source"},
+		{"refs and file", serveOptions{templateRefs: ref, packagesFile: "packages.yaml", allowUnsigned: true}, "choose one template source"},
 	} {
 		tc.o.transport, tc.o.providers = "stdio", []string{"local"}
 		if tc.o.getenv == nil {
@@ -753,7 +750,7 @@ func TestLocalProviderOnlyOnLoopback(t *testing.T) {
 		// its own rule: TestTemplateDirectoryOnlyOnLoopback).
 		o := serveOptions{
 			getenv: tokens, transport: tc.transport, addr: tc.addr, providers: tc.providers, allowNetLocal: tc.allow, githubAPI: "https://api.github.com",
-			templateRefs: []string{"registry.test/acme/svc:1"}, allowUnsigned: true, resolveInterval: time.Minute,
+			templateRefs: []string{"registry.test/acme/svc:1"}, allowUnsigned: true,
 		}
 		err := o.validate()
 		if (err == nil) != tc.ok {
@@ -790,7 +787,7 @@ func TestTemplateDirectoryOnlyOnLoopback(t *testing.T) {
 	} {
 		o := serveOptions{
 			getenv: tokens, transport: tc.transport, addr: tc.addr, providers: []string{"github"}, allowNetLocal: tc.allow,
-			githubAPI: "https://api.github.com", templatesDir: "./templates", resolveInterval: time.Minute,
+			githubAPI: "https://api.github.com", templatesDir: "./templates",
 		}
 		if tc.packages {
 			o.templateRefs, o.allowUnsigned = []string{"registry.test/acme/svc:1"}, true
@@ -843,7 +840,7 @@ func TestAddrMustBeHostPort(t *testing.T) {
 	} {
 		o := serveOptions{
 			getenv: tokens, transport: tc.transport, addr: tc.addr, providers: tc.providers, githubAPI: "https://api.github.com",
-			templateRefs: []string{"registry.test/acme/svc:1"}, allowUnsigned: true, resolveInterval: time.Minute,
+			templateRefs: []string{"registry.test/acme/svc:1"}, allowUnsigned: true,
 		}
 		err := o.validate()
 		if (err == nil) != tc.ok {
@@ -1169,7 +1166,7 @@ func TestServeAllowedHost(t *testing.T) {
 	} {
 		o := serveOptions{
 			getenv: tokens, transport: tc.transport, addr: "127.0.0.1:8080", providers: []string{"github"}, allowedHosts: tc.hosts,
-			githubAPI: "https://api.github.com", templatesDir: "./templates", resolveInterval: time.Minute,
+			githubAPI: "https://api.github.com", templatesDir: "./templates",
 		}
 		if err := o.validate(); (err == nil) != tc.ok {
 			t.Errorf("%s %v: err = %v, want ok=%v", tc.transport, tc.hosts, err, tc.ok)

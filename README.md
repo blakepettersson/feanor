@@ -119,7 +119,6 @@ feanor version
 | `--template-ref` | | OCI template package to serve instead of `--templates` (repeatable), e.g. `ghcr.io/acme/templates/go-service:1.0`; pin with `@sha256:…` |
 | `--trust-policy` | | YAML file of signers whose Sigstore signatures (cosign v3) every template package (the database's package list, `--packages` or `--template-ref`) must carry; see `docs/templates.md` |
 | `--allow-unsigned` | `false` | serve template packages without checking signatures; with the database's package list (`DATABASE_URL` and no source flag), `--packages` or `--template-ref`, exactly one of this and `--trust-policy` is required |
-| `--template-resolve-interval` | `5m` | how often template package tags (the database's package list, `--packages` or `--template-ref`) are re-resolved to digests |
 | `--cache-dir` | user cache directory | where template packages (the database's package list, `--packages` or `--template-ref`) are cached on disk, in its `feanor` subdirectory (mode 0700; skipped, with a warning, if another user owns it or others can open it); falls back to the temp directory where there is no home. A restart starts warm, a registry outage serves what was cached, and every cached package is checked against its digest and the trust policy when loaded |
 | `--no-cache` | `false` | keep template packages in memory only |
 | `--allow` | | template allow-list, comma-separated or repeated |

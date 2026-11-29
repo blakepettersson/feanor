@@ -403,14 +403,17 @@ func TestVerifiesEachDigestOnce(t *testing.T) {
 	fs.sign(target, desc, signature{subject: ciSubject, issuer: ghIssuer})
 	src := mustNewVerified(t, Options{
 		Refs: []string{repo + ":1.0.0", repo + "@" + desc.Digest.String()},
-		Open: reg.open, Now: clk.now, ResolveInterval: time.Second,
+		Open: reg.open, Now: clk.now,
 		Verifier: fs.verifier(Signer{Issuer: ghIssuer, Subject: ciSubject}),
 	})
+	// The tag and the pin name one digest; re-listing them changes nothing.
 	for range 3 {
+		if err := src.SetRefs([]string{repo + ":1.0.0", repo + "@" + desc.Digest.String()}); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := src.Get(t.Context(), "svc"); err != nil {
 			t.Fatal(err)
 		}
-		clk.advance(time.Minute) // the tag is re-resolved, to the same digest
 	}
 	if fs.parses != 1 {
 		t.Errorf("verified %d times; a digest already verified needs no second check", fs.parses)
@@ -563,10 +566,10 @@ func TestTUFTransportCheckRetryStopsWhenContextDone(t *testing.T) {
 	}
 }
 
-// With a trust policy, a followed tag can't be moved to another signed
-// build: a version tag moved to an older release is refused (the last good
-// build keeps serving), and a tag that isn't a version is refused unless the
-// reference is pinned. Without one, tags are followed as they are.
+// With a trust policy, a tag can't be moved to another signed build: a
+// server resolving a version tag moved to an older release refuses it, and a
+// tag that isn't a version is refused unless the reference is pinned.
+// Without one, tags are served as they resolve.
 func TestTrustPolicyLocksTagsToVersions(t *testing.T) {
 	fs, reg, clk := newFakeSigstore(t), &registryFake{}, newClock()
 	target, _ := reg.open(repo)
@@ -579,7 +582,7 @@ func TestTrustPolicyLocksTagsToVersions(t *testing.T) {
 	}
 	verifier := fs.verifier(Signer{Issuer: ghIssuer, Subject: ciSubject})
 
-	src := mustNewVerified(t, Options{Refs: []string{repo + ":1.1.0"}, Open: reg.open, Now: clk.now, ResolveInterval: time.Minute, Verifier: verifier})
+	src := mustNewVerified(t, Options{Refs: []string{repo + ":1.1.0"}, Open: reg.open, Now: clk.now, Verifier: verifier})
 	first, err := src.Get(t.Context(), "svc")
 	if err != nil || first.Manifest.Version != "1.1.0" {
 		t.Fatalf("before the move: %v, %v", first, err)
@@ -588,30 +591,45 @@ func TestTrustPolicyLocksTagsToVersions(t *testing.T) {
 	if err := target.Tag(t.Context(), old, "1.1.0"); err != nil {
 		t.Fatal(err)
 	}
-	clk.advance(time.Hour)
-	if got, err := src.Get(t.Context(), "svc"); err != nil || got != first {
-		t.Errorf("after the tag moved to 1.0.0: %v, %v; want 1.1.0's build kept", got, err)
+	// A server that resolves the tag afresh refuses the rolled-back build.
+	fresh := mustNewVerified(t, Options{Refs: []string{repo + ":1.1.0"}, Open: reg.open, Now: clk.now, Verifier: verifier})
+	if got, err := fresh.Get(t.Context(), "svc"); err == nil || !strings.Contains(err.Error(), `names a package of version "1.0.0"`) {
+		t.Errorf("a fresh server for the rolled-back tag: %v, %v; want it refused for its version", got, err)
 	}
-	if _, err := src.Get(t.Context(), "svc@1.0.0"); !errors.Is(err, templates.ErrTemplateNotFound) {
+	if _, err := fresh.Get(t.Context(), "svc@1.0.0"); !errors.Is(err, templates.ErrTemplateNotFound) {
 		t.Errorf("the older build was served: %v", err)
 	}
 
 	for _, c := range []struct {
 		name, ref string
+		// listedTag, when set, serves ref through SetPackages as the
+		// database list's follower does, naming the tag it pinned.
+		listedTag string
 		verified  bool
 		wantErr   string
 	}{
-		{"a tag that isn't a version", repo + ":stable", true, `tag "stable" isn't a version`},
-		{"the same tag, pinned", repo + ":stable@" + cur.Digest.String(), true, ""},
-		{"the same tag, unsigned allowed", repo + ":stable", false, ""},
+		{"a tag that isn't a version", repo + ":stable", "", true, `tag "stable" isn't a version`},
+		{"the same tag, pinned", repo + ":stable@" + cur.Digest.String(), "", true, ""},
+		{"the same tag, unsigned allowed", repo + ":stable", "", false, ""},
+		{"the same tag, pinned by the list", repo + ":stable@" + cur.Digest.String(), "stable", true, "write the package list's entry pinned by digest"},
+		{"the version's tag, pinned by the list", repo + ":1.1.0@" + cur.Digest.String(), "1.1.0", true, ""},
+		{"the same tag, pinned by the list, unsigned allowed", repo + ":stable@" + cur.Digest.String(), "stable", false, ""},
 	} {
-		o := Options{Refs: []string{c.ref}, Open: reg.open}
+		o := Options{Open: reg.open}
+		if c.listedTag == "" {
+			o.Refs = []string{c.ref}
+		}
 		var s testSource
 		if c.verified {
 			o.Verifier = verifier
 			s = mustNewVerified(t, o)
 		} else {
 			s = mustNew(t, o)
+		}
+		if c.listedTag != "" {
+			if err := s.SetPackages([]Package{{Ref: c.ref, Default: true, Tag: c.listedTag}}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		got, err := s.Get(t.Context(), "svc")
 		switch {
