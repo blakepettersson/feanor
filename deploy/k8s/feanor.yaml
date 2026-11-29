@@ -84,6 +84,7 @@ spec:
                  "--allowed-host", "feanor",
                  "--packages", "/etc/feanor/packages/packages.yaml",
                  "--trust-policy", "/etc/feanor/trust/trust.yaml",
+                 "--cache-dir", "/var/cache/feanor",
                  "--provider", "github", "--github-org", "your-org",
                  "--discover", "github,org=your-org"]
           # Whole directories, never subPath: a subPath mount is a copy the
@@ -93,6 +94,7 @@ spec:
             - { name: trust, mountPath: /etc/feanor/trust, readOnly: true }
             - { name: packages, mountPath: /etc/feanor/packages, readOnly: true }
             - { name: db-ca, mountPath: /etc/feanor/db-ca, readOnly: true }
+            - { name: cache, mountPath: /var/cache/feanor }
           envFrom:
             - secretRef: { name: feanor }
           ports:
@@ -103,6 +105,13 @@ spec:
             requests: { cpu: 50m, memory: 64Mi }
             limits: { memory: 256Mi }
       volumes:
+        # Template packages cached on disk (--cache-dir), so a crashed
+        # container restarts warm; it lasts as long as the pod, so a new pod
+        # from a rollout starts cold. 64 packages of at most 16 MiB each
+        # come to 1 GiB before their signatures and an entry being written,
+        # and going past sizeLimit evicts the pod, so the limit has room.
+        - name: cache
+          emptyDir: { sizeLimit: 2Gi }
         - name: trust
           configMap: { name: feanor-trust }
         - name: packages

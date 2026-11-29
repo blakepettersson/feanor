@@ -87,6 +87,28 @@ func TestOCITemplatePackageFlow(t *testing.T) {
 	if repository != host+"/feanor/go-service" || !strings.HasSuffix(pinned, "@"+manifestDigest) || signer != nil {
 		t.Errorf("audit: repository %q, manifest digest %q, signer %v; pushed %s", repository, manifestDigest, signer, pinned)
 	}
+
+	// The disk cache: a server caches what it loads, and one started while
+	// the registry is unreachable serves the tag from there.
+	cacheDir := t.TempDir()
+	tagged := host + "/feanor/go-service:0.1"
+	warm := startStdioWith(t, dbURL, outDir, "--template-ref", tagged, "--allow-unsigned", "--cache-dir", cacheDir)
+	call[struct {
+		Templates []templateOut `json:"templates"`
+	}](t, warm, "list_templates", nil)
+	if entries, err := filepath.Glob(filepath.Join(cacheDir, "feanor", "builds", "sha256-*", "entry.json")); err != nil || len(entries) != 1 {
+		t.Fatalf("cache entries %v, %v; want the one package", entries, err)
+	}
+	if err := reg.Stop(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	cold := startStdioWith(t, dbURL, outDir, "--template-ref", tagged, "--allow-unsigned", "--cache-dir", cacheDir)
+	ts := call[struct {
+		Templates []templateOut `json:"templates"`
+	}](t, cold, "list_templates", nil).Templates
+	if len(ts) != 1 || ts[0].Digest != contentDigest {
+		t.Errorf("with the registry down: list_templates = %+v; want go-service at %s from the cache", ts, contentDigest)
+	}
 }
 
 // push --packages sets the entry that serves what it pushed, and a released

@@ -1,6 +1,7 @@
 package oci
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -52,6 +53,7 @@ const (
 	noteNone            fetchNote = iota
 	noteServingLastGood           // failed, but an earlier build is still served
 	noteUnavailable               // failed, with nothing to serve
+	noteServingCached             // the registry was unreachable; the disk cache's build is served
 )
 
 // afterFetch is e once a fetch at now returned tpl or err. A failure keeps
@@ -59,9 +61,14 @@ const (
 // shutdown is not the package's fault, so it is retried at once and not
 // reported.
 func afterFetch(e entry, tpl *templates.Template, err error, shuttingDown bool, now time.Time, interval time.Duration) (entry, fetchNote) {
+	var stale staleError
 	switch {
 	case err == nil:
 		return entry{tpl: tpl, next: now.Add(interval)}, noteNone
+	case errors.As(err, &stale) && tpl != nil:
+		// Served, but the registry is tried again soon, not after a whole
+		// interval.
+		return entry{tpl: tpl, next: now.Add(errorRetry)}, noteServingCached
 	case shuttingDown:
 		e.next = now
 		return e, noteNone

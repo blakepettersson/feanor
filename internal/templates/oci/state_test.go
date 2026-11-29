@@ -91,6 +91,8 @@ func TestAfterFetch(t *testing.T) {
 		{"failed with nothing", entry{}, nil, boom, false, entry{err: boom, next: now.Add(errorRetry)}, noteUnavailable},
 		{"cut short by shutdown", entry{tpl: old, err: boom, next: now.Add(-time.Hour)}, nil, errors.New("canceled"), true, entry{tpl: old, err: boom, next: now}, noteNone},
 		{"loaded as shutdown began", entry{tpl: old}, fresh, nil, true, entry{tpl: fresh, next: now.Add(time.Minute)}, noteNone},
+		{"served from the disk cache", entry{}, old, staleError{boom}, false, entry{tpl: old, next: now.Add(errorRetry)}, noteServingCached},
+		{"stale without a build", entry{}, nil, staleError{boom}, false, entry{err: staleError{boom}, next: now.Add(errorRetry)}, noteUnavailable},
 	} {
 		got, note := afterFetch(tc.e, tc.tpl, tc.err, tc.shuttingDown, now, time.Minute)
 		if got != tc.want || note != tc.note {

@@ -36,7 +36,7 @@ const repo = "registry.test/acme/svc"
 type registryFake struct {
 	mu    sync.Mutex
 	repos map[string]*memory.Store
-	down  bool // every open fails, as if the registry were unreachable
+	down  bool // every call fails, as if the registry were unreachable
 	opens int
 }
 
@@ -45,7 +45,9 @@ func (r *registryFake) open(repository string) (oras.Target, error) {
 	defer r.mu.Unlock()
 	r.opens++
 	if r.down {
-		return nil, errors.New("registry unreachable")
+		// Opening succeeds, as remote.NewRepository connects to nothing;
+		// the first call fails.
+		return downTarget{}, nil
 	}
 	if r.repos == nil {
 		r.repos = map[string]*memory.Store{}
@@ -56,6 +58,23 @@ func (r *registryFake) open(repository string) (oras.Target, error) {
 		r.repos[repository] = s
 	}
 	return s, nil
+}
+
+// downTarget is a repository on a registry that can't be reached.
+type downTarget struct{ oras.Target }
+
+var errUnreachable = errors.New("registry unreachable")
+
+func (downTarget) Resolve(context.Context, string) (ocispec.Descriptor, error) {
+	return ocispec.Descriptor{}, errUnreachable
+}
+
+func (downTarget) Fetch(context.Context, ocispec.Descriptor) (io.ReadCloser, error) {
+	return nil, errUnreachable
+}
+
+func (downTarget) Exists(context.Context, ocispec.Descriptor) (bool, error) {
+	return false, errUnreachable
 }
 
 // push pushes a build of name to repository, tagged tag and also by its own
