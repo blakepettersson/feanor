@@ -72,12 +72,11 @@ func TestDatabaseMode(t *testing.T) {
 	dbURL, outDir := newDB(t), t.TempDir()
 	list := openStore(t, dbURL).PackageList()
 
-	// No revision yet: the server starts and serves nothing, at once.
+	// No revision yet: the server starts and serves nothing, at once, and
+	// says the list needs seeding.
 	empty := startStdioWith(t, dbURL, outDir, "--allow-unsigned")
-	if ts := call[struct {
-		Templates []templateOut `json:"templates"`
-	}](t, empty, "list_templates", nil).Templates; len(ts) != 0 {
-		t.Fatalf("with no revision: %+v", ts)
+	if l := call[listTemplatesOut](t, empty, "list_templates", nil); len(l.Templates) != 0 || l.PackageListRevision != 0 || !strings.Contains(l.Note, "feanor packages import") {
+		t.Fatalf("with no revision: %+v", l)
 	}
 
 	// Both versions, the older one the default.
@@ -88,9 +87,11 @@ func TestDatabaseMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := startStdioWith(t, dbURL, outDir, "--allow-unsigned")
-	ts := call[struct {
-		Templates []templateOut `json:"templates"`
-	}](t, a, "list_templates", nil).Templates
+	l := call[listTemplatesOut](t, a, "list_templates", nil)
+	if l.PackageListRevision != 1 || l.Note != "" {
+		t.Errorf("list_templates at revision 1: revision %d, note %q", l.PackageListRevision, l.Note)
+	}
+	ts := l.Templates
 	if len(ts) != 2 || ts[0].Version != "1.0.0" || !ts[0].Default || ts[1].Version != "2.0.0" || ts[1].Default {
 		t.Fatalf("list_templates = %+v; want 1.0.0 (the default) then 2.0.0", ts)
 	}
@@ -127,11 +128,9 @@ func TestDatabaseMode(t *testing.T) {
 	}
 	// The first server converges on the new revision once its check expires.
 	time.Sleep(3500 * time.Millisecond)
-	ts = call[struct {
-		Templates []templateOut `json:"templates"`
-	}](t, a, "list_templates", nil).Templates
-	if len(ts) != 1 || ts[0].Version != "1.0.0" {
-		t.Errorf("first server after the remove: %+v; want only 1.0.0", ts)
+	l = call[listTemplatesOut](t, a, "list_templates", nil)
+	if ts = l.Templates; len(ts) != 1 || ts[0].Version != "1.0.0" || l.PackageListRevision != 4 {
+		t.Errorf("first server after the remove: revision %d, %+v; want revision 4, only 1.0.0", l.PackageListRevision, ts)
 	}
 	// A preview of the version still listed creates.
 	if p := call[struct {

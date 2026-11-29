@@ -25,6 +25,12 @@ type templateOut struct {
 	Default bool   `json:"default"`
 }
 
+type listTemplatesOut struct {
+	Templates           []templateOut `json:"templates"`
+	PackageListRevision int64         `json:"package_list_revision"`
+	Note                string        `json:"note"`
+}
+
 type previewOut struct {
 	PreviewID   string   `json:"preview_id"`
 	Digest      string   `json:"digest"`
@@ -208,11 +214,14 @@ func TestCreateProjectFlow(t *testing.T) {
 	cs := startStdio(t, dbURL, outDir)
 
 	// 1. Discover templates.
-	ts := call[struct {
-		Templates []templateOut `json:"templates"`
-	}](t, cs, "list_templates", nil).Templates
+	list := call[listTemplatesOut](t, cs, "list_templates", nil)
+	ts := list.Templates
 	if len(ts) == 0 || ts[0].Name != "go-service" || ts[0].Digest == "" {
 		t.Fatalf("list_templates: %+v", ts)
+	}
+	// A template directory serves no package list.
+	if list.PackageListRevision != 0 || list.Note != "" {
+		t.Errorf("list_templates from a directory: revision %d, note %q", list.PackageListRevision, list.Note)
 	}
 
 	// 2. Invalid inputs: every problem is reported at once.

@@ -137,17 +137,23 @@ type listTemplatesIn struct{}
 
 type listTemplatesOut struct {
 	Templates []scaffold.TemplateInfo `json:"templates"`
+	// PackageListRevision is the package list revision served, when the
+	// server serves the list in its database; absent otherwise.
+	PackageListRevision int64 `json:"package_list_revision,omitempty" jsonschema:"the revision of the template package list this server serves, when it serves the list in its database (feanor packages history describes each revision)"`
+	// Note says why the list is empty, when the server can tell.
+	Note string `json:"note,omitempty" jsonschema:"why no templates are listed, when the server can tell; pass it on to the user"`
 }
 
 func (h *handlers) listTemplates(ctx context.Context, _ *mcp.CallToolRequest, _ listTemplatesIn) (*mcp.CallToolResult, listTemplatesOut, error) {
-	ts, err := h.d.Scaffold.ListTemplates(ctx)
+	l, err := h.d.Scaffold.ListTemplates(ctx)
 	if err != nil {
 		return nil, listTemplatesOut{}, err
 	}
+	ts := l.Templates
 	if ts == nil {
 		ts = []scaffold.TemplateInfo{}
 	}
-	return nil, listTemplatesOut{Templates: ts}, nil
+	return nil, listTemplatesOut{Templates: ts, PackageListRevision: l.Revision, Note: l.Note}, nil
 }
 
 // --- list_providers ---

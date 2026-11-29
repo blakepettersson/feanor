@@ -57,7 +57,7 @@ Discovery lists every repository in the orgs and records what GitHub says about 
 
 | Tool | Purpose |
 | --- | --- |
-| `list_templates` | Standard templates and their inputs: one entry per version, each template's `default` (what a bare name gets) first |
+| `list_templates` | Standard templates and their inputs: one entry per version, each template's `default` (what a bare name gets) first. When the server serves the package list in its database, `package_list_revision` is the revision served (`feanor packages history` describes it), and an empty list comes with a `note` saying why (no list yet, a list naming no templates, its templates still loading or failed to load, or the database unreadable) |
 | `list_providers` | Where projects can be created (each `--provider`), default first |
 | `preview_project` | Render a template (`name`, `name@version`, or `name@sha256:…` with the digest from `list_templates`) for a `provider` (default: the first) and, for a local or client one, a `directory` (the parent: the project goes in a `<repo name>` subdirectory of it); returns repo settings, the destination, warnings, files, key files, `archive_digest` (client provider) and a `preview_id`, creatable for an hour. Creates nothing; the preview itself is stored, so any replica can create it |
 | `create_project` | Create the repo from a `preview_id` and register it; `warnings` lists anything not applied (team access in a user account or with the local provider). A client provider returns no `project`, but `download_url` (single use), `archive_digest`, `command` (run it on the caller's machine: download, check, unpack, commit) and `expires_at`; the completed download registers the project as a draft (`state: client`, no `repo_url`) |
