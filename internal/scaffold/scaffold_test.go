@@ -253,7 +253,7 @@ func TestAllowList(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(list.Templates) != 0 || list.Note != "" {
-		t.Errorf("allow-list not applied to ListTemplates, or a note outside database mode: %+v", list)
+		t.Errorf("allow-list not applied to ListTemplates, or a note with no package list: %+v", list)
 	}
 }
 

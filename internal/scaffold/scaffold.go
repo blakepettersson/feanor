@@ -61,9 +61,10 @@ type Service struct {
 	// so a preview made on one can be created on another; nil means an
 	// in-process store, enough for one process.
 	Previews preview.Store
-	// Packages is the package list in a database (database mode), which a
-	// preview records the revision of and create checks for a later remove;
-	// nil in other modes, where the source itself revokes.
+	// Packages is the package list the source serves (from a database or a
+	// packages file), which a preview records the revision of and create
+	// checks for a later remove; nil when there is none (a template
+	// directory, or --template-ref).
 	Packages PackageList
 	// MaxPreviews bounds the previews made within preview.Lifetime; 0 or
 	// less means preview.DefaultMax.
@@ -74,8 +75,7 @@ type Service struct {
 	local     preview.Store
 }
 
-// revision is the package list revision served now; 0 outside database
-// mode.
+// revision is the package list revision served now; 0 for none.
 func (s *Service) revision() int64 {
 	if s.Packages == nil {
 		return 0
@@ -99,16 +99,25 @@ func (s *Service) previews() preview.Store {
 	return s.local
 }
 
-// PackageList is the package list as a database follower serves it.
+// PackageList is the list of template packages the source serves, as its
+// follower knows it, whether kept as revisions in a database or in a
+// packages file: ListTemplates explains an empty list from these facts
+// alone, whichever it is.
 type PackageList interface {
-	// Revision is the revision served now.
+	// Revision is the revision served now; 0 for none, or for a list
+	// without revisions.
 	Revision() int64
-	// Read reports whether the database has been read: when not, a
-	// Latest of 0 means "unknown", not "no list".
-	Read() bool
-	// Latest is the latest revision read from the database, which Revision
-	// lags while the source's refresh catches up; 0 for no list.
+	// Latest is the latest revision read, which Revision lags while the
+	// source's refresh catches up; 0 for none.
 	Latest() int64
+	// Readable reports whether the last check read the list: when not, the
+	// list read before, if any, is still served.
+	Readable() bool
+	// Packages is how many packages the list read last names.
+	Packages() int
+	// Describe says where the list is kept and how an administrator adds
+	// a package to it, for notes an agent passes on.
+	Describe() (where, add string)
 	// CheckPreview refuses a preview whose version was revoked since.
 	CheckPreview(ctx context.Context, rec preview.Record) error
 }
@@ -241,12 +250,12 @@ func (s *Service) provider(name string) (string, gitprovider.Provider, error) {
 // TemplateList is what ListTemplates returns.
 type TemplateList struct {
 	Templates []TemplateInfo
-	// Revision is the package list revision this replica serves, in
-	// database mode; 0 otherwise, while the database has no list, or until
-	// the source publishes its first list.
+	// Revision is the package list revision this replica serves; 0 for a
+	// list without revisions (a packages file), while the database has no
+	// list, or until the source publishes its first list.
 	Revision int64
-	// Note says why database mode lists nothing, for the agent to pass on;
-	// "" whenever something is listed.
+	// Note says why a package list's templates list nothing, for the agent
+	// to pass on; "" whenever something is listed, or with no package list.
 	Note string
 }
 
@@ -262,9 +271,10 @@ func (s *Service) ListTemplates(ctx context.Context) (*TemplateList, error) {
 	// revision before each of its builds has loaded. So it names the list
 	// being served, not a promise that each template shown is from it.
 	revision := s.revision()
-	read, latest := s.Packages == nil || s.Packages.Read(), revision
+	var st *listState
 	if s.Packages != nil {
-		latest = s.Packages.Latest()
+		st = &listState{revision: revision, latest: s.Packages.Latest(), readable: s.Packages.Readable(), packages: s.Packages.Packages()}
+		st.where, st.add = s.Packages.Describe()
 	}
 	out := make([]TemplateInfo, 0, len(all))
 	for _, t := range all {
@@ -295,42 +305,55 @@ func (s *Service) ListTemplates(ctx context.Context) (*TemplateList, error) {
 		}
 		return 1
 	})
-	return &TemplateList{Templates: out, Revision: revision, Note: listNote(s.Packages != nil, read, revision, latest, len(out))}, nil
+	return &TemplateList{Templates: out, Revision: revision, Note: listNote(st, len(out))}, nil
 }
 
-// listNote says why a database-mode list of listed templates is empty, or
+// listState is what ListTemplates knows of the package list, for listNote.
+type listState struct {
+	where, add       string // as PackageList.Describe says
+	readable         bool
+	revision, latest int64
+	packages         int
+}
+
+// listNote says why listed templates is empty with st's package list, or
 // "": an empty list alone reads as "no templates exist", when the list may
-// need seeding or still be loading. "No list" is judged from latest, the
-// revision read from the database, since revision (the one served) stays 0
-// until the source publishes the first list.
-func listNote(database, read bool, revision, latest int64, listed int) string {
+// need a package added or still be loading. A nil st (no package list) has
+// nothing to explain.
+func listNote(st *listState, listed int) string {
 	switch {
-	case !database || listed > 0:
+	case st == nil || listed > 0:
 		return ""
-	case !read:
-		return "This server serves the template package list in its database, which it can't read right now. " +
-			"Call list_templates again shortly; if it persists, tell the user the server's log says why."
-	case latest == 0:
-		return "This server serves the template package list in its database, which has no list yet. " +
-			"Tell the user an administrator must seed it (feanor packages import FILE) or add a template (feanor packages add REF)."
-	case revision < latest:
+	case !st.readable:
+		// Unreadable, or a broken edit of a file: what was read before, if
+		// anything, is still served, so this may not be why it's empty.
+		return fmt.Sprintf("This server's template packages come from %s, which it can't use right now (it keeps serving what it read before, if anything). "+
+			"Call list_templates again shortly; if it persists, tell the user the server's log says why.", st.where)
+	case st.revision < st.latest:
 		// Said apart from an empty list, so the numbers agree with
 		// package_list_revision and no one is sent to check a list that
-		// may well name templates.
+		// names templates.
 		served := "no package list yet"
-		if revision > 0 {
-			served = fmt.Sprintf("package list revision %d", revision)
+		if st.revision > 0 {
+			served = fmt.Sprintf("package list revision %d", st.revision)
 		}
 		return fmt.Sprintf("This server serves %s and is taking up revision %d, the latest. "+
-			"Call list_templates again once, shortly; if it is still empty, tell the user: none of its templates may be allowed on this server, or they failed to load (the server's log names packages that failed).", served, latest)
+			"Call list_templates again once, shortly; if it is still empty, tell the user: none of its templates may be allowed on this server, or they failed to load (the server's log names packages that failed).", served, st.latest)
+	case st.packages == 0:
+		return fmt.Sprintf("This server's template packages come from %s, which names none. "+
+			"Tell the user an administrator must add one: %s.", st.where, st.add)
 	}
-	// A remove, or an import of an empty file, can leave a revision listing
-	// nothing, which the follower doesn't report, so that case is named
-	// alongside loading.
-	return fmt.Sprintf("Package list revision %d is served, but none of its templates is available here: "+
-		"it may list none (feanor packages list shows it; an administrator adds one with feanor packages add REF), "+
-		"or they may still be loading or have failed to load, or none is allowed on this server. "+
-		"Call list_templates again once, shortly; if it is still empty, tell the user (the server's log names packages that failed to load).", revision)
+	from := st.where
+	if st.revision > 0 {
+		from += fmt.Sprintf(" (revision %d)", st.revision)
+	}
+	names := "1 package, but its template is not"
+	if st.packages != 1 {
+		names = fmt.Sprintf("%d packages, but none of their templates is", st.packages)
+	}
+	return fmt.Sprintf("This server's template packages come from %s, which names %s available here: "+
+		"still loading, failed to load, or not allowed on this server. "+
+		"Call list_templates again once, shortly; if it is still empty, tell the user (the server's log names packages that failed to load).", from, names)
 }
 
 // isDefault reports whether t is what a bare name of its template gets: as

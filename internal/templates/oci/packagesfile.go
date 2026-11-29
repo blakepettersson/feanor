@@ -10,6 +10,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/blakepettersson/feanor/internal/preview"
 )
 
 // DefaultCheckEvery is how long a check of the package list (a packages
@@ -65,11 +67,42 @@ type FileFollower struct {
 	checked time.Time
 }
 
-// NewFileFollower follows path, whose contents last (as ReadPackages
-// returned them) the Source already serves.
-func NewFileFollower(path string, src *Source, last []byte) *FileFollower {
-	return &FileFollower{Path: path, Source: src, st: follow{path: path, last: last}}
+// NewFileFollower follows path, whose contents last and their refs (as
+// ReadPackages returned them) the Source already serves.
+func NewFileFollower(path string, src *Source, refs []string, last []byte) *FileFollower {
+	return &FileFollower{Path: path, Source: src, st: follow{path: path, last: last, listed: len(refs)}}
 }
+
+// Revision is 0: a packages file has no revisions (its history is in git).
+func (*FileFollower) Revision() int64 { return 0 }
+
+// Latest is 0, as Revision.
+func (*FileFollower) Latest() int64 { return 0 }
+
+// Readable reports whether the last read of the file was usable: when not,
+// the packages it listed before are still served.
+func (f *FileFollower) Readable() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.st.problem == ""
+}
+
+// Packages is how many packages the file served lists.
+func (f *FileFollower) Packages() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.st.listed
+}
+
+// Describe says where the list is kept and how a package is added to it.
+func (*FileFollower) Describe() (where, add string) {
+	return "its packages file", "a reference added to the packages file (or the ConfigMap it is mounted from)"
+}
+
+// CheckPreview refuses nothing: a file has no history to judge a remove
+// from. GetBuild refuses a build once its repository is no longer listed;
+// a version dropped while its repository stays listed remains creatable.
+func (*FileFollower) CheckPreview(context.Context, preview.Record) error { return nil }
 
 // Sync reads the file, unless it was read within Every, and sets the
 // Source's references when its contents changed. A file that can't be read
@@ -103,10 +136,12 @@ func (f *FileFollower) Sync(context.Context) {
 }
 
 // follow is what a FileFollower remembers between reads: the contents last
-// set, and the problem last logged, so it isn't repeated each tick.
+// set and how many packages they list, and the problem last logged, so it
+// isn't repeated each tick.
 type follow struct {
 	path    string
 	last    []byte
+	listed  int
 	problem string
 }
 
@@ -144,6 +179,6 @@ func (st follow) next(b []byte, readErr error) (follow, followStep) {
 		st.problem = err.Error()
 		return st, followStep{problem: err}
 	}
-	st.last, st.problem = b, ""
+	st.last, st.listed, st.problem = b, len(refs), ""
 	return st, followStep{set: true, refs: refs}
 }

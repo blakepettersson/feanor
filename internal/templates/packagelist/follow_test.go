@@ -107,8 +107,8 @@ func TestFollower(t *testing.T) {
 	now = now.Add(time.Minute)
 	f.Sync(ctx)
 	want := []oci.Package{{Ref: e("web", "2.0.0", true).Ref, Default: true}, {Ref: e("web", "1.0.0", false).Ref}}
-	if len(set.sets) != 2 || !slices.Equal(set.sets[1], want) || f.Revision() != 1 {
-		t.Fatalf("after revision 1: sets %v, revision %d; want %v", set.sets, f.Revision(), want)
+	if len(set.sets) != 2 || !slices.Equal(set.sets[1], want) || f.Revision() != 1 || !f.Readable() || f.Packages() != 2 {
+		t.Fatalf("after revision 1: sets %v, revision %d, readable %v, %d packages; want %v", set.sets, f.Revision(), f.Readable(), f.Packages(), want)
 	}
 	now = now.Add(time.Minute)
 	f.Sync(ctx) // unchanged: nothing set
@@ -119,8 +119,19 @@ func TestFollower(t *testing.T) {
 	store.fail = true
 	now = now.Add(time.Minute)
 	f.Sync(ctx)
-	if len(set.sets) != 2 || f.Revision() != 1 {
-		t.Errorf("with the database down: sets %v, revision %d", set.sets, f.Revision())
+	if len(set.sets) != 2 || f.Revision() != 1 || f.Readable() || f.Packages() != 2 {
+		t.Errorf("with the database down: sets %v, revision %d, readable %v, %d packages; want revision 1's 2 still served, unreadable", set.sets, f.Revision(), f.Readable(), f.Packages())
+	}
+	store.fail = false
+	now = now.Add(time.Minute)
+	f.Sync(ctx)
+	if !f.Readable() {
+		t.Errorf("with the database back: not readable")
+	}
+	// import replaces the whole list, so it is offered only for a database
+	// never given one; add is the way otherwise.
+	if where, add := f.Describe(); !strings.Contains(where, "database") || !strings.HasPrefix(add, "feanor packages add REF") || !strings.Contains(add, "never given a list, feanor packages import FILE") {
+		t.Errorf("Describe: %q, %q", where, add)
 	}
 }
 
@@ -221,8 +232,8 @@ func TestFollowerUnreadableAtStartup(t *testing.T) {
 	now := time.Unix(1000, 0)
 	f := &packagelist.Follower{Store: store, Source: set, Every: time.Minute, Now: func() time.Time { return now }}
 	f.Sync(ctx)
-	if len(set.sets) != 1 || len(set.sets[0]) != 0 || f.Read() {
-		t.Fatalf("unreadable at startup: sets %v, read %v; want nothing served, not read", set.sets, f.Read())
+	if len(set.sets) != 1 || len(set.sets[0]) != 0 || f.Readable() || f.Packages() != 0 {
+		t.Fatalf("unreadable at startup: sets %v, readable %v, %d packages; want nothing served, not readable", set.sets, f.Readable(), f.Packages())
 	}
 	store.fail = false
 	f.Sync(ctx) // a failed check is reused for Every too
@@ -231,7 +242,7 @@ func TestFollowerUnreadableAtStartup(t *testing.T) {
 	}
 	now = now.Add(time.Minute)
 	f.Sync(ctx)
-	if len(set.sets) != 2 || len(set.sets[1]) != 1 || !f.Read() || f.Revision() != 1 {
-		t.Errorf("once readable: sets %v, read %v, revision %d", set.sets, f.Read(), f.Revision())
+	if len(set.sets) != 2 || len(set.sets[1]) != 1 || !f.Readable() || f.Revision() != 1 || f.Packages() != 1 {
+		t.Errorf("once readable: sets %v, readable %v, revision %d, %d packages", set.sets, f.Readable(), f.Revision(), f.Packages())
 	}
 }

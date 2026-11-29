@@ -112,6 +112,10 @@ func TestPackagesFile(t *testing.T) {
 	waitForTemplates(t, cs, []string{"python-service"})
 	cm.write(t, packagesYAML())
 	waitForTemplates(t, cs, []string{})
+	// An empty list says why, and a file has no revision to report.
+	if l := call[listTemplatesOut](t, cs, "list_templates", nil); l.PackageListRevision != 0 || !strings.Contains(l.Note, "its packages file, which names none") {
+		t.Errorf("list_templates with an empty packages file: %+v", l)
+	}
 }
 
 func templateNames(t *testing.T, cs *mcp.ClientSession) []string {
