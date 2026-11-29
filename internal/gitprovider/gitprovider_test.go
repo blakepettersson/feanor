@@ -1,7 +1,6 @@
 package gitprovider
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -28,7 +27,7 @@ var testFiles = []templates.File{
 func TestLocal(t *testing.T) {
 	root := t.TempDir()
 	l := Local{Root: root}
-	repo, err := l.CreateRepository(context.Background(), templates.RepoSpec{Name: "demo"}, testFiles, Options{})
+	repo, err := l.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +38,7 @@ func TestLocal(t *testing.T) {
 	if err != nil || fi.Mode().Perm()&0o100 == 0 {
 		t.Errorf("executable not preserved: %v %v", fi, err)
 	}
-	if _, err := l.CreateRepository(context.Background(), templates.RepoSpec{Name: "demo"}, testFiles, Options{}); !errors.Is(err, ErrRepoExists) {
+	if _, err := l.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles, Options{}); !errors.Is(err, ErrRepoExists) {
 		t.Errorf("want ErrRepoExists, got %v", err)
 	}
 }
@@ -118,7 +117,7 @@ func fakeGitHubWithGrants(t *testing.T) fakeGH {
 func TestGitHubCreate(t *testing.T) {
 	srv, calls, tree := fakeGitHub(t)
 	g := GitHub{BaseURL: srv.URL, Token: "tok", Org: "acme", Client: srv.Client()}
-	repo, err := g.CreateRepository(context.Background(), templates.RepoSpec{Name: "demo", Private: true, Topics: []string{"feanor"}}, testFiles, Options{})
+	repo, err := g.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo", Private: true, Topics: []string{"feanor"}}, testFiles, Options{})
 	if err != nil {
 		t.Fatalf("create: %v (calls %v)", err, *calls)
 	}
@@ -138,7 +137,7 @@ func TestGitHubCreate(t *testing.T) {
 func TestGitHubRepoExists(t *testing.T) {
 	srv, _, _ := fakeGitHub(t)
 	g := GitHub{BaseURL: srv.URL, Token: "tok", Org: "acme", Client: srv.Client()}
-	_, err := g.CreateRepository(context.Background(), templates.RepoSpec{Name: "taken"}, testFiles, Options{})
+	_, err := g.CreateRepository(t.Context(), templates.RepoSpec{Name: "taken"}, testFiles, Options{})
 	if !errors.Is(err, ErrRepoExists) {
 		t.Fatalf("want ErrRepoExists, got %v", err)
 	}
@@ -157,7 +156,7 @@ func TestGitHub422(t *testing.T) {
 			_, _ = w.Write([]byte(tc.body))
 		}))
 		g := GitHub{BaseURL: srv.URL, Token: "tok", Org: "acme"}
-		_, err := g.CreateRepository(context.Background(), templates.RepoSpec{Name: "svc"}, testFiles, Options{})
+		_, err := g.CreateRepository(t.Context(), templates.RepoSpec{Name: "svc"}, testFiles, Options{})
 		srv.Close()
 		if err == nil || errors.Is(err, ErrRepoExists) != tc.wantExists {
 			t.Errorf("body %s: got %v, want ErrRepoExists=%v", tc.body, err, tc.wantExists)
@@ -166,7 +165,7 @@ func TestGitHub422(t *testing.T) {
 }
 
 func TestLocalStaysInsideRoot(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	outside := t.TempDir()
 
 	// out/<name> is a symlink to a directory elsewhere: refuse, write nothing there.

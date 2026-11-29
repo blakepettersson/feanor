@@ -1,7 +1,6 @@
 package e2e
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"os"
@@ -19,7 +18,7 @@ import (
 
 func sqlExec(t *testing.T, dbURL, q string, args ...any) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	conn, err := pgx.Connect(ctx, dbURL)
 	if err != nil {
 		t.Fatal(err)
@@ -40,7 +39,7 @@ func summary(cs []catalog.Claim) string {
 }
 
 func TestPostgresClaims(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dbURL := newDB(t)
 	s := openStore(t, dbURL)
 
@@ -129,7 +128,7 @@ func TestPostgresClaims(t *testing.T) {
 // A database the previous release wrote: migration 5 turns its projects into
 // Feanor's claims, and they resolve to the same projects.
 func TestPostgresMigratesProjectsToClaims(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dbURL := newDB(t)
 	db, err := sql.Open("pgx", dbURL)
 	if err != nil {

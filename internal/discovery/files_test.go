@@ -1,7 +1,6 @@
 package discovery
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -121,7 +120,7 @@ func TestReadFilesContinuesPastFailedBatch(t *testing.T) {
 	srv := httptest.NewServer(f)
 	defer srv.Close()
 	gh := GitHub{ConnectorName: "github", API: srv.URL, Token: "tok", Orgs: []string{"acme"}, Sleep: noSleep}
-	got, err := gh.ReadFiles(context.Background(), "acme", repos)
+	got, err := gh.ReadFiles(t.Context(), "acme", repos)
 	if err == nil {
 		t.Error("the failed batch wasn't reported")
 	}
@@ -146,7 +145,7 @@ func TestReadFilesLeavesOutForbiddenRepository(t *testing.T) {
 	srv := httptest.NewServer(f)
 	defer srv.Close()
 	gh := GitHub{ConnectorName: "github", API: srv.URL, Token: "tok", Orgs: []string{"acme"}, Sleep: noSleep}
-	got, err := gh.ReadFiles(context.Background(), "acme", repos)
+	got, err := gh.ReadFiles(t.Context(), "acme", repos)
 	if err == nil || strings.Count(err.Error(), "github.com:R_1") != 1 {
 		t.Errorf("err = %v; want R_1 named once", err)
 	}
@@ -171,7 +170,7 @@ func TestReadFilesSplitsOversizedBatch(t *testing.T) {
 	srv := httptest.NewServer(f)
 	defer srv.Close()
 	gh := GitHub{ConnectorName: "github", API: srv.URL, Token: "tok", Orgs: []string{"acme"}, Sleep: noSleep}
-	got, err := gh.ReadFiles(context.Background(), "acme", repos)
+	got, err := gh.ReadFiles(t.Context(), "acme", repos)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +200,7 @@ func TestReadFilesOversizedErrorPage(t *testing.T) {
 	srv := httptest.NewServer(f)
 	defer srv.Close()
 	gh := GitHub{ConnectorName: "github", API: srv.URL, Token: "tok", Orgs: []string{"acme"}, Sleep: noSleep}
-	got, err := gh.ReadFiles(context.Background(), "acme", []catalog.Observation{o})
+	got, err := gh.ReadFiles(t.Context(), "acme", []catalog.Observation{o})
 	if err == nil || len(got.Files) != 0 || f.fileRequests != maxAttempts {
 		t.Errorf("files %+v, %d requests, %v", got.Files, f.fileRequests, err)
 	}
@@ -210,7 +209,7 @@ func TestReadFilesOversizedErrorPage(t *testing.T) {
 // Files are read when a repository is new or its head moved, and again
 // after a read failed; never for an unchanged head.
 func TestScannerReadsFilesOnlyWhenHeadMoves(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	head := func(oid string) map[string]any { return map[string]any{"target": map[string]any{"oid": oid}} }
 	f := &fakeGitHub{pageSize: 10, orgs: map[string][]map[string]any{"acme": {
 		repoNode("R_1", "api", map[string]any{"defaultBranchRef": head("h1")}),
@@ -291,7 +290,7 @@ func TestScannerReadsFilesOnlyWhenHeadMoves(t *testing.T) {
 
 // A draft claimed during a scan is audited, as link_repo would.
 func TestScannerAuditsClaimedDraft(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := catalog.NewMemoryStore()
 	expires := time.Now().Add(time.Hour)
 	if err := store.PutProject(ctx, catalog.Project{

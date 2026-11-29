@@ -1,7 +1,6 @@
 package catalog
 
 import (
-	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -118,7 +117,7 @@ func TestGoneBefore(t *testing.T) {
 }
 
 func TestMemoryStoreObserve(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s := NewMemoryStore()
 	s.Now = func() time.Time { return t0 }
 	if err := s.PutProject(ctx, Project{ID: "prj_mine", Name: "billing", Owner: "payments", RepoURL: "https://github.com/acme/Billing/", Source: SourceFeanor}); err != nil {
@@ -175,7 +174,7 @@ func TestMemoryStoreObserve(t *testing.T) {
 // A complete scan marks gone only its own host's repositories, and a
 // recorded repository skipped for a taken name is still there.
 func TestMemoryStoreGoneScope(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s := NewMemoryStore()
 	ghe := repo(t, "R_9", "tools", false)
 	ghe.ExternalID = "ghe.example:R_9"
@@ -212,7 +211,7 @@ func TestMemoryStoreGoneScope(t *testing.T) {
 // registering it doesn't make the registration clash: Feanor's project
 // absorbs the discovered one. Any other holder of the name still clashes.
 func TestMemoryStoreAbsorbsOwnRepository(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s := NewMemoryStore()
 	s.Now = func() time.Time { return t1 }
 	if _, err := s.Observe(ctx, []Observation{repo(t, "R_1", "payments", false, claim(t, FromGitHubRepo, AttrDescription, "Payments"))}, t0); err != nil {
@@ -258,15 +257,15 @@ func TestMemoryStoreAbsorbsOwnRepository(t *testing.T) {
 
 func TestMemoryStoreScanLease(t *testing.T) {
 	s := NewMemoryStore()
-	release, err := s.TryScanLease(context.Background())
+	release, err := s.TryScanLease(t.Context())
 	if err != nil || release == nil {
 		t.Fatalf("first lease: %v", err)
 	}
-	if again, _ := s.TryScanLease(context.Background()); again != nil {
+	if again, _ := s.TryScanLease(t.Context()); again != nil {
 		t.Error("a second lease while the first is held")
 	}
 	release()
-	if again, _ := s.TryScanLease(context.Background()); again == nil {
+	if again, _ := s.TryScanLease(t.Context()); again == nil {
 		t.Error("no lease after release")
 	}
 }
@@ -290,7 +289,7 @@ func TestSameRepoURL(t *testing.T) {
 // A long-running server keeps only each namespace's latest complete scan
 // and latest attempt.
 func TestMemoryStoreScanHistoryBounded(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s := NewMemoryStore()
 	start := t0
 	for i := range 50 {
@@ -356,7 +355,7 @@ func TestObserveProjectSources(t *testing.T) {
 // A repository pushed from a draft, recognised by its answers.json, claims
 // the draft; one whose answers differ is skipped on the name.
 func TestMemoryStoreClaimsDraft(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s := NewMemoryStore()
 	s.Now = func() time.Time { return t0 }
 	expires := t0.Add(24 * time.Hour)

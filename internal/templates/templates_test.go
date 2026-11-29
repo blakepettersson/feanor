@@ -2,7 +2,6 @@ package templates
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -323,7 +322,7 @@ func TestDirSourceMultipleVersions(t *testing.T) {
 		{"svc@4.0.0", ""},
 		{"nope", ""},
 	} {
-		tpl, err := src.Get(context.Background(), tc.ref)
+		tpl, err := src.Get(t.Context(), tc.ref)
 		if tc.wantVersion == "" {
 			if !errors.Is(err, ErrTemplateNotFound) {
 				t.Errorf("%s: want not found, got %v", tc.ref, err)
@@ -351,7 +350,7 @@ func TestDirSourceGetByDigest(t *testing.T) {
 		}
 	}
 	src := DirSource{Root: root}
-	ctx := context.Background()
+	ctx := t.Context()
 	old, err := src.Get(ctx, "svc@1.0.0")
 	if err != nil {
 		t.Fatal(err)
@@ -398,7 +397,7 @@ func TestDirSourceReportsLoadErrors(t *testing.T) {
 		}
 	}
 	src := DirSource{Root: root}
-	all, err := src.List(context.Background())
+	all, err := src.List(t.Context())
 	if err != nil || len(all) != 1 {
 		t.Fatalf("List: %d templates, %v", len(all), err)
 	}
@@ -408,7 +407,7 @@ func TestDirSourceReportsLoadErrors(t *testing.T) {
 		{"bad", "must be semver"},
 		{"good@9.9.9", "available: good@1.0.0"},
 	} {
-		_, err := src.Get(context.Background(), tc.ref)
+		_, err := src.Get(t.Context(), tc.ref)
 		if !errors.Is(err, ErrTemplateNotFound) || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: want not found mentioning %q, got %v", tc.ref, tc.want, err)
 		}
@@ -499,7 +498,7 @@ func TestDirSourceRejectsSymlinks(t *testing.T) {
 		if err := os.Symlink(tc.link, filepath.Join(dir, FilesDir, tc.name)); err != nil {
 			t.Fatal(err)
 		}
-		_, err := DirSource{Root: root}.Get(context.Background(), "svc")
+		_, err := DirSource{Root: root}.Get(t.Context(), "svc")
 		if err == nil || !strings.Contains(err.Error(), "symlinks are not allowed") {
 			t.Errorf("%s: want symlink error, got %v", tc.name, err)
 		}
@@ -512,7 +511,7 @@ func TestDirSourceSnapshot(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "svc")
 	writeTemplate(t, dir, "original\n")
-	tpl, err := DirSource{Root: root}.Get(context.Background(), "svc")
+	tpl, err := DirSource{Root: root}.Get(t.Context(), "svc")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,7 +1,6 @@
 package catalog
 
 import (
-	"context"
 	"fmt"
 	"reflect"
 	"slices"
@@ -155,25 +154,25 @@ func TestMemoryStoreObserveIsAtomic(t *testing.T) {
 	s := NewMemoryStore()
 	s.Now = func() time.Time { return t0 }
 	expires := t0.Add(time.Hour)
-	if err := s.PutProject(context.Background(), Project{
+	if err := s.PutProject(t.Context(), Project{
 		ID: "prj_draft", Name: "ledger", Source: SourceFeanor,
 		State: StateClient, DraftExpiresAt: &expires,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	before, err := s.Claims(context.Background(), "prj_draft")
+	before, err := s.Claims(t.Context(), "prj_draft")
 	if err != nil || len(before) == 0 {
 		t.Fatalf("draft claims = %+v, %v", before, err)
 	}
 	// Past the draft's expiry, so a page that went through would delete it.
-	_, err = s.Observe(context.Background(), []Observation{repo(t, "R_1", "api", false), {}}, expires.Add(time.Minute))
+	_, err = s.Observe(t.Context(), []Observation{repo(t, "R_1", "api", false), {}}, expires.Add(time.Minute))
 	if err == nil {
 		t.Fatal("a page with a broken observation was recorded")
 	}
-	if all, _ := s.ListProjects(context.Background(), Filter{IncludeGone: true}); len(all) != 1 || all[0].ID != "prj_draft" {
+	if all, _ := s.ListProjects(t.Context(), Filter{IncludeGone: true}); len(all) != 1 || all[0].ID != "prj_draft" {
 		t.Errorf("a failed page changed the store: %+v", all)
 	}
-	if after, err := s.Claims(context.Background(), "prj_draft"); err != nil || !reflect.DeepEqual(after, before) {
+	if after, err := s.Claims(t.Context(), "prj_draft"); err != nil || !reflect.DeepEqual(after, before) {
 		t.Errorf("a failed page changed the draft's claims: %+v, want %+v (%v)", after, before, err)
 	}
 }
@@ -182,7 +181,7 @@ func TestMemoryStoreObserveIsAtomic(t *testing.T) {
 // store: one expired by then, though not by the store's clock, is deleted
 // rather than left listed beside the project that takes its name.
 func TestMemoryStoreObserveExpiresDraftsByPageTime(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s := NewMemoryStore()
 	s.Now = func() time.Time { return t0 }
 	expires := t0.Add(time.Hour)

@@ -17,7 +17,7 @@ import (
 
 func openStore(t *testing.T, dbURL string) *postgres.Store {
 	t.Helper()
-	s, err := postgres.Open(context.Background(), dbURL)
+	s, err := postgres.Open(t.Context(), dbURL)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -39,7 +39,7 @@ func project(id, name, owner, tmpl, ver string, age time.Duration) catalog.Proje
 // migratedVersion returns the latest goose version applied to the database.
 func migratedVersion(t *testing.T, dbURL string) int64 {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	conn, err := pgx.Connect(ctx, dbURL)
 	if err != nil {
 		t.Fatal(err)
@@ -72,7 +72,7 @@ func TestPostgresConcurrentMigrate(t *testing.T) {
 	errs := make(chan error, replicas)
 	for range replicas {
 		go func() {
-			s, err := postgres.Open(context.Background(), dbURL)
+			s, err := postgres.Open(t.Context(), dbURL)
 			if err == nil {
 				s.Close()
 			}
@@ -89,7 +89,7 @@ func TestPostgresConcurrentMigrate(t *testing.T) {
 // Databases created before goose (by the old startup schema.sql) have the
 // tables but no goose_db_version; migration 1 must adopt them.
 func TestPostgresAdoptsPreGooseDatabase(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dbURL := newDB(t)
 	conn, err := pgx.Connect(ctx, dbURL)
 	if err != nil {
@@ -121,7 +121,7 @@ func TestPostgresAdoptsPreGooseDatabase(t *testing.T) {
 }
 
 func TestPostgresRoundTrip(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s := openStore(t, newDB(t))
 	want := project("p1", "svc", "platform", "go-service", "0.1.0", 0)
 	if err := s.PutProject(ctx, want); err != nil {
@@ -148,7 +148,7 @@ func TestPostgresRoundTrip(t *testing.T) {
 }
 
 func TestPostgresNameConflict(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s := openStore(t, newDB(t))
 	if err := s.PutProject(ctx, project("p1", "my-svc", "a", "", "", 0)); err != nil {
 		t.Fatal(err)
@@ -161,7 +161,7 @@ func TestPostgresNameConflict(t *testing.T) {
 }
 
 func TestPostgresListFilters(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s := openStore(t, newDB(t))
 	for _, p := range []catalog.Project{
 		project("1", "billing-api", "payments", "go-service", "0.1.0", 3*time.Hour),
@@ -208,7 +208,7 @@ func TestPostgresListFilters(t *testing.T) {
 }
 
 func TestPostgresAppendAudit(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dbURL := newDB(t)
 	s := openStore(t, dbURL)
 	if err := s.AppendAudit(ctx, catalog.AuditEvent{
@@ -285,7 +285,7 @@ func observed(t *testing.T, id, name, owner, description, language string, topic
 // query and language filter alike in both stores: every word somewhere in
 // the name, description, language, owner or a topic.
 func TestListQuery(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	page := []catalog.Observation{
 		observed(t, "R_1", "ledger", "payments", "Double-entry ledger for card payments", "Go", "kafka", "postgres"),
 		observed(t, "R_2", "checkout-web", "storefront", "Checkout pages", "TypeScript", "web"),

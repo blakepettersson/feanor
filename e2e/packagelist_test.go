@@ -1,7 +1,6 @@
 package e2e
 
 import (
-	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -24,7 +23,7 @@ func TestPostgresPackageList(t *testing.T) {
 // Each write records a packages.changed audit event, and both tables refuse
 // changes from anyone connected, as audit_log does.
 func TestPostgresPackageListAppendOnly(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dbURL := newDB(t)
 	pl := openStore(t, dbURL).PackageList()
 	r, err := pl.Write(ctx, packagelist.Write{

@@ -1,7 +1,6 @@
 package catalog
 
 import (
-	"context"
 	"testing"
 	"time"
 )
@@ -9,7 +8,7 @@ import (
 // MemoryStore records Feanor's claims as Postgres does (e2e covers that
 // one): on create, on a link, and gone with an expired draft.
 func TestMemoryStoreClaims(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	now := t0
 	s := NewMemoryStore()
 	s.Now = func() time.Time { return now }

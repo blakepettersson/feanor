@@ -92,7 +92,7 @@ func newService(t *testing.T) (*Service, *mapSource, *catalog.MemoryStore, strin
 var who = principal.Principal{Subject: "dev"}
 
 func TestPreviewThenCreate(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	svc, _, store, out := newService(t)
 
 	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "billing", "owner": "team-pay"}, PreviewOptions{})
@@ -143,7 +143,7 @@ func TestPreviewThenCreate(t *testing.T) {
 }
 
 func TestCreateRefusesChangedTemplate(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	svc, src, _, _ := newService(t)
 	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"}, PreviewOptions{})
 	if err != nil {
@@ -158,7 +158,7 @@ func TestCreateRefusesChangedTemplate(t *testing.T) {
 // A preview ID is caller-supplied: one whose digest is missing or is really a
 // version must not resolve to whatever the source serves for it.
 func TestCreateRefusesForgedDigest(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	svc, _, _, out := newService(t)
 	for _, tc := range []struct {
 		digest string
@@ -184,7 +184,7 @@ func TestCreateRefusesForgedDigest(t *testing.T) {
 // A new build of the same version must not stop a preview of the old build
 // from being created, as long as the source still has it.
 func TestCreateUsesPreviewedBuild(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	svc, src, _, out := newService(t)
 	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"}, PreviewOptions{})
 	if err != nil {
@@ -223,7 +223,7 @@ func (l looseSource) Get(ctx context.Context, ref string) (*templates.Template, 
 // Create checks the digest itself, so a Source that hands back a different
 // build for a digest ref cannot get it created.
 func TestCreateRefusesLooselyResolvedDigest(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	svc, src, _, out := newService(t)
 	svc.Templates = looseSource{src}
 	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"}, PreviewOptions{})
@@ -245,10 +245,10 @@ func TestCreateRefusesLooselyResolvedDigest(t *testing.T) {
 func TestAllowList(t *testing.T) {
 	svc, _, _, _ := newService(t)
 	svc.Allowed = []string{"other"}
-	if _, err := svc.Preview(context.Background(), who, "svc", nil, PreviewOptions{}); !errors.Is(err, ErrNotAllowed) {
+	if _, err := svc.Preview(t.Context(), who, "svc", nil, PreviewOptions{}); !errors.Is(err, ErrNotAllowed) {
 		t.Fatalf("want ErrNotAllowed, got %v", err)
 	}
-	list, _ := svc.ListTemplates(context.Background())
+	list, _ := svc.ListTemplates(t.Context())
 	if len(list) != 0 {
 		t.Errorf("allow-list not applied to ListTemplates: %v", list)
 	}
@@ -257,14 +257,14 @@ func TestAllowList(t *testing.T) {
 func TestBadPreviewID(t *testing.T) {
 	svc, _, _, _ := newService(t)
 	for _, id := range []string{"", "nope", "pv1_!!!", "pv1_e30"} {
-		if _, err := svc.Create(context.Background(), who, id); !errors.Is(err, ErrBadPreview) {
+		if _, err := svc.Create(t.Context(), who, id); !errors.Is(err, ErrBadPreview) {
 			t.Errorf("%q: want ErrBadPreview, got %v", id, err)
 		}
 	}
 }
 
 func TestCreateAuditRecordsThePackage(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	for _, tc := range []struct {
 		name   string
 		origin templates.Origin
@@ -336,7 +336,7 @@ type failPut struct{ catalog.Store }
 func (failPut) PutProject(context.Context, catalog.Project) error { return errors.New("catalog down") }
 
 func TestProviders(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	svc, _, store, _ := newService(t)
 	local, gh := &fakeProvider{kind: "local"}, &fakeProvider{kind: "github"}
 	svc.Providers = map[string]gitprovider.Provider{"disk": local, "work": gh}
@@ -449,7 +449,7 @@ func TestOldPreviewIDsAreRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"pv1_" + base64.RawURLEncoding.EncodeToString(old), "pv2_" + base64.RawURLEncoding.EncodeToString(old)} {
-		if _, err := svc.Create(context.Background(), who, id); !errors.Is(err, ErrBadPreview) {
+		if _, err := svc.Create(t.Context(), who, id); !errors.Is(err, ErrBadPreview) {
 			t.Errorf("%.8s…: want ErrBadPreview, got %v", id, err)
 		}
 	}
@@ -479,7 +479,7 @@ func (*downloadProvider) Describe() gitprovider.Description {
 }
 
 func TestCreateHandsBackADownload(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	svc, src, store, _ := newService(t)
 	src.origin = templates.Origin{Repository: "reg.test/acme/svc", ManifestDigest: "sha256:ccc", Signer: "https://github.com/acme/ci"}
 	dp := &downloadProvider{}
@@ -570,7 +570,7 @@ func (r *readerProvider) ReadFile(_ context.Context, _, path string) ([]byte, er
 }
 
 func TestLinkRepo(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC)
 	draftService := func(t *testing.T) (*Service, *catalog.MemoryStore, *readerProvider, catalog.Project) {
 		t.Helper()
@@ -702,7 +702,7 @@ func TestCreateLogsAnUnrecordedAudit(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
-	ctx := context.Background()
+	ctx := t.Context()
 	svc, _, store, _ := newService(t)
 	svc.Catalog = auditFails{store}
 	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "team-pay"}, PreviewOptions{})
