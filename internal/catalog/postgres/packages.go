@@ -161,6 +161,16 @@ func (p PackageList) History(ctx context.Context, limit int) ([]packagelist.Revi
 	return out, err
 }
 
+func (p PackageList) Since(ctx context.Context, n int64) ([]packagelist.Revision, error) {
+	var out []packagelist.Revision
+	err := pgx.BeginFunc(ctx, p.s.pool, func(tx pgx.Tx) error {
+		var err error
+		out, err = revisions(ctx, tx, `WHERE revision >= $1 ORDER BY revision LIMIT $2`, n, packagelist.MaxSince+1)
+		return err
+	})
+	return out, err
+}
+
 // revisions reads the revisions that where (a WHERE, ORDER BY and LIMIT
 // clause over package_revisions) selects, in its order, each with its
 // entries: two queries whatever the count.

@@ -39,6 +39,7 @@ import (
 	"net/http"
 	"path"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -109,6 +110,10 @@ type reference struct {
 	pinned     bool
 	name       string // the template name the package must declare: the repository's last segment
 	parseErr   error  // set if raw isn't a usable reference
+	// def marks the version agents get for a bare template name. Every
+	// reference is its template's default when templates are listed once
+	// (a packages file, --template-ref).
+	def bool
 }
 
 // key identifies a reference's entry. The name comes from raw, so raw alone
@@ -153,7 +158,20 @@ type Source struct {
 	builds    map[digest.Digest]*build // by manifest digest
 	view      []*templates.Template    // the last refresh's builds, sorted
 	viewErrs  []error                  // the last refresh's refs with no build
-	published bool                     // view has been set at least once
+	// defaults is each template's default build, for a bare name, and
+	// defaultErrs why a default failed to load.
+	defaults    map[string]*templates.Template
+	defaultErrs map[string]error
+	// refsRevision is the revision of refs (SetPackagesAt), and
+	// publishedRevision that of the list view was made from.
+	refsRevision      int64
+	publishedRevision int64
+	// publishedDefaults is each template's default reference (its key) in
+	// the list view was made from, so Get can tell whether defaultErrs
+	// describes the default listed now. Per template, not per list: a list
+	// that changes only other packages leaves a failed default failed.
+	publishedDefaults map[string]string
+	published         bool // view has been set at least once
 	// installed is the configured template names as of the last refresh,
 	// for revoke and GetBuild.
 	installed map[string]bool
@@ -211,27 +229,92 @@ func New(o Options) (*Source, error) {
 	return s, nil
 }
 
-// SetRefs replaces the references to serve and wakes Run. A reference that
-// doesn't parse is kept, as an error that List and Get report, and also
-// returned; the others take effect either way.
+// SetRefs replaces the references to serve and wakes Run. A reference is
+// its template's default when it is the template's only one; of several
+// (--template-ref repeated with two versions), a bare name gets the latest,
+// as templates.Find picks, rather than whichever was listed last. A
+// reference that doesn't parse is kept, as an error that List and Get
+// report, and also returned; the others take effect either way.
 func (s *Source) SetRefs(refs []string) error {
-	parsed := make([]reference, 0, len(refs))
-	var errs []error
+	count := map[string]int{}
 	for _, r := range refs {
-		pr := parseRef(r)
+		count[parseRef(r).name]++
+	}
+	pkgs := make([]Package, len(refs))
+	for i, r := range refs {
+		pkgs[i] = Package{Ref: r, Default: count[parseRef(r).name] == 1}
+	}
+	return s.SetPackages(pkgs)
+}
+
+// Package is one version of a template to serve.
+type Package struct {
+	Ref string
+	// Default marks the version a bare template name gets.
+	Default bool
+}
+
+// SetPackages replaces the packages to serve and wakes Run, as SetRefs
+// does, with which version of each template is its default: a template may
+// list several (the package list in a database).
+func (s *Source) SetPackages(pkgs []Package) error { return s.SetPackagesAt(0, pkgs) }
+
+// SetPackagesAt is SetPackages for the list its caller numbers revision,
+// which PublishedRevision reports once List and Get serve it.
+func (s *Source) SetPackagesAt(revision int64, pkgs []Package) error {
+	parsed := make([]reference, 0, len(pkgs))
+	var errs []error
+	for _, p := range pkgs {
+		pr := parseRef(p.Ref)
+		pr.def = p.Default
 		if pr.parseErr != nil {
 			errs = append(errs, pr.parseErr)
 		}
 		parsed = append(parsed, pr)
 	}
 	s.mu.Lock()
-	s.refs, s.refsKnown = parsed, true
+	s.refs, s.refsKnown, s.refsRevision = parsed, true, revision
 	s.mu.Unlock()
+	s.publishNow()
 	select {
 	case s.kick <- struct{}{}:
 	default: // a wake-up is already pending
 	}
 	return errors.Join(errs...)
+}
+
+// publishNow makes a change of references visible at once, as far as it can
+// without a registry: a removed package stops being served, and its builds
+// revoked, before the request that changed the list reads it. Only when no
+// refresh is running, so a request never waits on one that is calling a
+// registry; that refresh reads the new references when it next runs, which
+// the kick makes immediate. Not before the first refresh, which waitReady
+// waits for. It publishes the latest list, read under refreshMu, so a set
+// that raced a newer one can't publish over it.
+func (s *Source) publishNow() {
+	select {
+	case <-s.ready:
+	default:
+		return
+	}
+	if !s.refreshMu.TryLock() {
+		return
+	}
+	defer s.refreshMu.Unlock()
+	s.mu.Lock()
+	refs, revision := slices.Clone(s.refs), s.refsRevision
+	s.mu.Unlock()
+	s.revoke(refs)
+	s.publish(refs, revision)
+}
+
+// PublishedRevision is the revision (as SetPackagesAt numbered it) of the
+// list List and Get serve now, which can lag the latest set while a refresh
+// that started before it runs: what a preview made now was made under.
+func (s *Source) PublishedRevision() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.publishedRevision
 }
 
 // RefTemplate is the template a package reference names, its repository's
@@ -348,8 +431,60 @@ func (s *Source) Get(ctx context.Context, ref string) (*templates.Template, erro
 	}
 	s.mu.Lock()
 	current, errs := slices.Clone(s.view), slices.Clone(s.viewErrs)
+	name, _, versioned := strings.Cut(ref, "@")
+	def, hasDef := s.defaults[name]
+	// The published failure only describes the default listed now when
+	// the published list had that same default; otherwise the default has
+	// moved to a version still loading.
+	listed, listedDefault := defaultKey(s.refs, name)
+	var defErr error
+	if p, ok := s.publishedDefaults[name]; ok && p == listed {
+		defErr = s.defaultErrs[name]
+	}
 	s.mu.Unlock()
+	if !versioned && listedDefault {
+		// The listed default, never the latest version instead: until it
+		// loads, the template isn't served by a bare name.
+		if hasDef {
+			return def, nil
+		}
+		if defErr != nil {
+			// errs holds why; this says what to do, rather than to wait.
+			hint := fmt.Errorf("%s's default version failed to load", name)
+			if slices.ContainsFunc(current, func(t *templates.Template) bool { return t.Manifest.Name == name }) {
+				hint = fmt.Errorf("%s's default version failed to load; name another version (list_templates lists them)", name)
+			}
+			return templates.Find(nil, ref, append(errs, hint))
+		}
+		return templates.Find(nil, ref, append(errs, fmt.Errorf("%s: its default version is still loading; try again shortly", name)))
+	}
 	return templates.Find(current, ref, errs)
+}
+
+// defaultKey is the key of the reference refs list as name's default, if
+// one does.
+func defaultKey(refs []reference, name string) (string, bool) {
+	i := slices.IndexFunc(refs, func(r reference) bool { return r.def && r.parseErr == nil && r.name == name })
+	if i < 0 {
+		return "", false
+	}
+	return refs[i].key(), true
+}
+
+// IsDefault reports whether t is the build a bare name of its template gets.
+func (s *Source) IsDefault(t *templates.Template) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	name := t.Manifest.Name
+	if d := s.defaults[name]; d != nil {
+		return d.Digest == t.Digest
+	}
+	if _, ok := defaultKey(s.refs, name); ok {
+		return false // its listed default is still loading
+	}
+	// No listed default: a bare name gets what Get gives it.
+	d, err := templates.Find(s.view, name, nil)
+	return err == nil && d.Digest == t.Digest
 }
 
 // GetBuild returns the build o names, the exact package a stored preview
@@ -439,7 +574,7 @@ func (s *Source) refresh(ctx context.Context) time.Time {
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
 	s.mu.Lock()
-	refs, known := slices.Clone(s.refs), s.refsKnown
+	refs, known, revision := slices.Clone(s.refs), s.refsKnown, s.refsRevision
 	s.mu.Unlock()
 	// Until refs are given there is nothing to load, and publishing an empty
 	// view would let waitReady answer "no templates" as if it were complete.
@@ -451,7 +586,7 @@ func (s *Source) refresh(ctx context.Context) time.Time {
 		// build now rather than after the first fetch, which can take a
 		// while. Only then: a package that merely moves to a new ref keeps
 		// serving its current build until the new one has loaded.
-		s.publish(refs)
+		s.publish(refs, revision)
 	}
 	now := s.now()
 	keep := map[string]bool{}
@@ -479,7 +614,7 @@ func (s *Source) refresh(ctx context.Context) time.Time {
 		case noteServingCached:
 			slog.Warn("registry unreachable; serving the build the disk cache has for it", "ref", r.raw, "build", e.tpl.Ref(), "err", err)
 		}
-		s.publish(refs)
+		s.publish(refs, revision)
 	}
 	// A reference that was removed stops pinning its build in the cache.
 	for k := range s.current {
@@ -487,7 +622,7 @@ func (s *Source) refresh(ctx context.Context) time.Time {
 			delete(s.current, k)
 		}
 	}
-	s.publish(refs)
+	s.publish(refs, revision)
 	s.mu.Lock()
 	s.evict()
 	s.mu.Unlock()
@@ -523,11 +658,18 @@ func (s *Source) revoke(refs []reference) bool {
 
 // publish makes the builds refs currently resolve to visible to List and
 // Get (see view). Called with s.refreshMu held.
-func (s *Source) publish(refs []reference) {
+func (s *Source) publish(refs []reference, revision int64) {
 	p := view(refs, s.current, s.previous)
 	s.previous = p.previous
+	defs := map[string]string{}
+	for _, r := range refs {
+		if _, seen := defs[r.name]; !seen && r.def && r.parseErr == nil {
+			defs[r.name] = r.key() // the first, as defaultKey picks
+		}
+	}
 	s.mu.Lock()
-	s.view, s.viewErrs = p.view, p.errs
+	s.view, s.viewErrs, s.defaults, s.defaultErrs = p.view, p.errs, p.defaults, p.defaultErrs
+	s.publishedRevision, s.publishedDefaults = revision, defs
 	s.published = true
 	s.mu.Unlock()
 }

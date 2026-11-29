@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/blakepettersson/feanor/internal/gitprovider"
@@ -200,5 +202,137 @@ func TestPV2PreviewWhileCurrent(t *testing.T) {
 	}
 	if _, err := svc.Create(ctx, who, id); err != nil {
 		t.Errorf("create from a current pv2_ ID: %v", err)
+	}
+}
+
+// fakePackages is a database follower serving revision rev, refusing
+// previews revoke says.
+type fakePackages struct {
+	rev    int64
+	revoke func(preview.Record) error
+}
+
+func (f fakePackages) Revision() int64 { return f.rev }
+
+func (f fakePackages) CheckPreview(_ context.Context, rec preview.Record) error {
+	if f.revoke != nil {
+		return f.revoke(rec)
+	}
+	return nil
+}
+
+// In database mode a preview records the revision served, and create asks
+// the package list whether a remove revoked it since.
+func TestPreviewsInDatabaseMode(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _, _ := newService(t)
+	store := preview.NewMemoryStore()
+	svc.Previews = store
+	var seen preview.Record
+	svc.Packages = fakePackages{rev: 7, revoke: func(r preview.Record) error { seen = r; return nil }}
+	pv, err := svc.Preview(ctx, who, "svc", in2("billing"), PreviewOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := store.GetPreview(ctx, pv.PreviewID, svc.Now()); err != nil || rec.Revision != 7 {
+		t.Fatalf("stored preview = %+v, %v; want revision 7", rec, err)
+	}
+	if _, err := svc.Create(ctx, who, pv.PreviewID); err != nil || seen.ID != pv.PreviewID {
+		t.Fatalf("create = %v, checked %+v; want the preview checked", err, seen)
+	}
+
+	pv2, err := svc.Preview(ctx, who, "svc", in2("ledger"), PreviewOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Packages = fakePackages{rev: 8, revoke: func(preview.Record) error {
+		return fmt.Errorf("%w: svc@1.0.0 was removed from the package list", templates.ErrTemplateNotFound)
+	}}
+	if _, err := svc.Create(ctx, who, pv2.PreviewID); !errors.Is(err, ErrTemplateChanged) || !strings.Contains(err.Error(), "removed") {
+		t.Errorf("create once revoked: %v; want ErrTemplateChanged saying it was removed", err)
+	}
+}
+
+// list_templates marks each template's default and lists it first: as the
+// source says when it lists one, else the latest stable version.
+func TestListTemplatesDefaults(t *testing.T) {
+	ctx := context.Background()
+	svc, src, _, _ := newService(t)
+	older := newFS()
+	older["feanor.json"] = &fstest.MapFile{Data: []byte(strings.Replace(string(older["feanor.json"].Data), `"version": "1.0.0"`, `"version": "0.9.0"`, 1))}
+	src.builds = append([]fstest.MapFS{older}, src.builds...)
+	list, err := svc.ListTemplates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].Version != "1.0.0" || !list[0].Default || list[1].Default {
+		t.Fatalf("list = %+v; want 1.0.0 first as the default, 0.9.0 after", list)
+	}
+	svc.Templates = defaultingSource{mapSource: src, def: "0.9.0"}
+	list, err = svc.ListTemplates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].Version != "0.9.0" || !list[0].Default || list[1].Default {
+		t.Errorf("list = %+v; want the source's default 0.9.0 first", list)
+	}
+}
+
+// defaultingSource is a mapSource that names def as each template's default.
+type defaultingSource struct {
+	*mapSource
+	def string
+}
+
+func (d defaultingSource) IsDefault(t *templates.Template) bool { return t.Manifest.Version == d.def }
+
+// movingPackages serves a revision that a read through movingSource
+// advances, as a list published while a preview renders.
+type movingPackages struct{ rev int64 }
+
+func (m *movingPackages) Revision() int64 { return m.rev }
+
+func (m *movingPackages) CheckPreview(context.Context, preview.Record) error { return nil }
+
+type movingSource struct {
+	*mapSource
+	p   *movingPackages
+	set int64 // the revision a Get publishes
+}
+
+func (m movingSource) Get(ctx context.Context, ref string) (*templates.Template, error) {
+	t, err := m.mapSource.Get(ctx, ref)
+	m.p.rev = m.set
+	return t, err
+}
+
+// A preview records the revision served before the template was read, so a
+// list published after it (a remove, say) is still in the history checked
+// from there; with none served before, the revision the read made current.
+func TestPreviewRecordsRevisionBeforeTheTemplate(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name            string
+		before, publish int64
+		want            int64
+	}{
+		{"published during the read", 4, 5, 4},
+		{"none served before", 0, 3, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, src, _, _ := newService(t)
+			store := preview.NewMemoryStore()
+			svc.Previews = store
+			p := &movingPackages{rev: tc.before}
+			svc.Packages = p
+			svc.Templates = movingSource{mapSource: src, p: p, set: tc.publish}
+			pv, err := svc.Preview(ctx, who, "svc", in2("billing"), PreviewOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rec, err := store.GetPreview(ctx, pv.PreviewID, svc.Now()); err != nil || rec.Revision != tc.want {
+				t.Errorf("stored preview = %+v, %v; want revision %d", rec, err, tc.want)
+			}
+		})
 	}
 }

@@ -101,20 +101,27 @@ func nextWake(refs []reference, current map[string]*entry) time.Time {
 type published struct {
 	view []*templates.Template // the builds served, sorted, each once
 	errs []error               // why a reference has no build
-	// previous is the build each template name served, for the next publish.
+	// previous is the build each template's default served, for the next
+	// publish.
 	previous map[string]*templates.Template
+	// defaults is the build each template's default serves now, and
+	// defaultErrs why a template's default has none.
+	defaults    map[string]*templates.Template
+	defaultErrs map[string]error
 }
 
 // view decides what refs serve, given what each one's entry holds and the
 // build each template served before (which it doesn't change).
 //
-// A template whose new ref hasn't loaded yet keeps serving its previous
-// build, so a promotion doesn't hide the template while it loads. A new ref
-// that failed is reported as failed, and its previous build is forgotten, so
-// moving the ref again can't bring it back. References to the same files are
-// listed once.
+// A template whose new default ref hasn't loaded yet keeps serving its
+// previous default build, so a promotion doesn't hide the template while it
+// loads. A new default ref that failed is reported as failed, and the
+// previous build is forgotten, so moving the ref again can't bring it back.
+// A ref that isn't its template's default has no previous build: until it
+// loads, it is reported as loading. References to the same files are listed
+// once.
 func view(refs []reference, current map[string]*entry, previous map[string]*templates.Template) published {
-	p := published{previous: maps.Clone(previous)}
+	p := published{previous: maps.Clone(previous), defaults: map[string]*templates.Template{}, defaultErrs: map[string]error{}}
 	if p.previous == nil { // maps.Clone keeps nil, and view writes to it
 		p.previous = map[string]*templates.Template{}
 	}
@@ -128,13 +135,21 @@ func view(refs []reference, current map[string]*entry, previous map[string]*temp
 		if e := current[r.key()]; e != nil {
 			tpl, err = e.tpl, e.err
 		}
-		switch prev, ok := p.previous[r.name]; {
-		case tpl != nil:
-			p.previous[r.name] = tpl
-		case err != nil:
-			delete(p.previous, r.name)
-		case ok:
-			tpl = prev
+		if r.def {
+			switch prev, ok := p.previous[r.name]; {
+			case tpl != nil:
+				p.previous[r.name] = tpl
+			case err != nil:
+				delete(p.previous, r.name)
+			case ok:
+				tpl = prev
+			}
+			switch {
+			case tpl != nil:
+				p.defaults[r.name] = tpl
+			case err != nil:
+				p.defaultErrs[r.name] = err
+			}
 		}
 		switch {
 		case tpl == nil && err == nil:

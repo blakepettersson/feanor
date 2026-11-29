@@ -29,6 +29,7 @@ import (
 	"github.com/blakepettersson/feanor/internal/scaffold"
 	"github.com/blakepettersson/feanor/internal/templates"
 	"github.com/blakepettersson/feanor/internal/templates/oci"
+	"github.com/blakepettersson/feanor/internal/templates/packagelist"
 )
 
 type serveOptions struct {
@@ -128,13 +129,13 @@ create_project returns a single-use link (under --public-url, served at
 	f := cmd.Flags()
 	f.StringVar(&o.transport, "transport", "stdio", "stdio or http")
 	f.StringVar(&o.addr, "addr", "127.0.0.1:8080", "listen address for --transport http (use :8080 to listen on all interfaces, e.g. in a container; a template directory or local providers then need --allow-local-on-network)")
-	f.StringVar(&o.templatesDir, "templates", "./templates", "directory of templates (one per subdirectory): a local, unsigned dev mode, for stdio or a loopback --addr; a server others reach serves packages")
+	f.StringVar(&o.templatesDir, "templates", "./templates", "directory of templates (one per subdirectory): a local, unsigned dev mode, for stdio or a loopback --addr; a server others reach serves packages. The default without DATABASE_URL; with it, and no source flag, templates come from the package list in the database")
 	f.StringVar(&o.packagesFile, "packages", "", "packages file listing the OCI template packages to serve instead of --templates (packages: [{ref: ...}]); re-read when it changes")
 	f.StringArrayVar(&o.templateRefs, "template-ref", nil, "OCI template package to serve instead of --templates, e.g. ghcr.io/acme/templates/go-service:1.0 (repeat for more; pin with @sha256:…)")
-	f.StringVar(&o.trustPolicy, "trust-policy", "", "YAML file of signers whose Sigstore signatures template packages (--packages or --template-ref) must carry")
-	f.BoolVar(&o.allowUnsigned, "allow-unsigned", false, "serve template packages (--packages or --template-ref) without checking signatures (instead of --trust-policy)")
-	f.DurationVar(&o.resolveInterval, "template-resolve-interval", oci.DefaultResolveInterval, "how often template package tags (--packages or --template-ref) are re-resolved")
-	f.StringVar(&o.cacheDir, "cache-dir", "", "where template packages (--packages or --template-ref) are cached on disk, in its feanor subdirectory (default: the user cache directory, else the temp directory); a restart starts warm, and a registry outage serves what was cached")
+	f.StringVar(&o.trustPolicy, "trust-policy", "", "YAML file of signers whose Sigstore signatures template packages (the database's package list, --packages or --template-ref) must carry")
+	f.BoolVar(&o.allowUnsigned, "allow-unsigned", false, "serve template packages (the database's package list, --packages or --template-ref) without checking signatures (instead of --trust-policy)")
+	f.DurationVar(&o.resolveInterval, "template-resolve-interval", oci.DefaultResolveInterval, "how often template package tags (the database's package list, --packages or --template-ref) are re-resolved")
+	f.StringVar(&o.cacheDir, "cache-dir", "", "where template packages (the database's package list, --packages or --template-ref) are cached on disk, in its feanor subdirectory (default: the user cache directory, else the temp directory); a restart starts warm, and a registry outage serves what was cached")
 	f.BoolVar(&o.noCache, "no-cache", false, "keep template packages in memory only, not on disk")
 	f.StringSliceVar(&o.allowed, "allow", nil, "template allow-list, comma-separated or repeated (empty allows all)")
 	f.StringArrayVar(&o.providers, "provider", []string{"local"}, "where projects can be created, as [name=]kind[,key=value...]: local, or github (settings org, api, token-env). Repeat for more; the first is the default. E.g. --provider local --provider work=github,org=acme")
@@ -154,6 +155,12 @@ create_project returns a single-use link (under --public-url, served at
 	return cmd
 }
 
+// databaseMode reports whether templates come from the package list in the
+// database: DATABASE_URL is set and no source flag chose another.
+func (o *serveOptions) databaseMode() bool {
+	return o.env("DATABASE_URL") != "" && !o.templatesSet && len(o.templateRefs) == 0 && o.packagesFile == ""
+}
+
 // validate checks flags before anything connects, so a typo fails fast.
 func (o *serveOptions) validate() error {
 	sources := 0
@@ -165,15 +172,18 @@ func (o *serveOptions) validate() error {
 	if sources > 1 {
 		return errors.New("choose one template source: --templates, --packages or --template-ref, not more")
 	}
-	packages := len(o.templateRefs) > 0 || o.packagesFile != ""
+	packages := len(o.templateRefs) > 0 || o.packagesFile != "" || o.databaseMode()
 	if !packages && (o.trustPolicy != "" || o.allowUnsigned) {
-		return errors.New("--trust-policy and --allow-unsigned apply only to --packages or --template-ref")
+		return errors.New("--trust-policy and --allow-unsigned apply only to template packages: the database's package list (DATABASE_URL and no source flag), --packages or --template-ref")
 	}
 	if packages && (o.trustPolicy == "") == !o.allowUnsigned {
+		if o.databaseMode() {
+			return errors.New("with DATABASE_URL and no source flag, templates come from the package list in the database, which needs one of --trust-policy (verify Sigstore signatures) or --allow-unsigned (serve packages unverified); pass --templates DIR to serve a directory instead")
+		}
 		return errors.New("template packages need one of --trust-policy (verify Sigstore signatures) or --allow-unsigned (serve packages unverified)")
 	}
 	if !packages && (o.cacheDir != "" || o.noCache) {
-		return errors.New("--cache-dir and --no-cache apply only to --packages or --template-ref")
+		return errors.New("--cache-dir and --no-cache apply only to template packages: the database's package list, --packages or --template-ref")
 	}
 	if o.cacheDir != "" && o.noCache {
 		return errors.New("choose one: --cache-dir or --no-cache")
@@ -292,9 +302,11 @@ func (o *serveOptions) run(ctx context.Context) error {
 	var deliveries delivery.Store
 	var scans discovery.Store
 	var previews preview.Store
-	if url := os.Getenv("DATABASE_URL"); url != "" {
-		pg, err := postgres.Open(ctx, url)
-		if err != nil {
+	var pg *postgres.Store
+	// o.env, as databaseMode reads it, so the two can't disagree.
+	if url := o.env("DATABASE_URL"); url != "" {
+		var err error
+		if pg, err = postgres.Open(ctx, url); err != nil {
 			return err
 		}
 		defer pg.Close()
@@ -319,7 +331,8 @@ func (o *serveOptions) run(ctx context.Context) error {
 	}
 
 	var src templates.Source = templates.DirSource{Root: o.templatesDir}
-	if len(o.templateRefs) > 0 || o.packagesFile != "" {
+	var packageList *packagelist.Follower
+	if len(o.templateRefs) > 0 || o.packagesFile != "" || o.databaseMode() {
 		opts := oci.Options{
 			Refs: o.templateRefs, AllowUnsigned: o.allowUnsigned, ResolveInterval: o.resolveInterval,
 		}
@@ -364,17 +377,35 @@ func (o *serveOptions) run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if o.packagesFile != "" {
+		// Registry calls happen here, in the background, until shutdown.
+		go s.Run(ctx)
+		src = s
+		switch {
+		case o.packagesFile != "":
 			// ParsePackages has checked every ref, so this can't fail.
 			if err := s.SetRefs(listed); err != nil {
 				return err
 			}
 			log.Info("templates: packages file", "path", o.packagesFile, "packages", len(listed))
-			go oci.FollowPackages(ctx, o.packagesFile, listedBytes, oci.DefaultPackagesPoll, s.SetRefs)
+			f := oci.NewFileFollower(o.packagesFile, s, listedBytes)
+			src = oci.Synced{Source: s, Sync: f.Sync}
+		case o.databaseMode():
+			packageList = &packagelist.Follower{Store: pg.PackageList(), Source: s}
+			// Read now, so a fresh database (no revision yet) answers at
+			// once that there is nothing to serve, rather than wait.
+			packageList.Sync(ctx)
+			switch {
+			case !packageList.Read():
+				log.Warn("templates: the package list in the database can't be read yet; none are served until it can")
+			// Latest, not Revision: the Source publishes the list only once
+			// Run's first refresh has loaded it.
+			case packageList.Latest() == 0:
+				log.Warn("templates: the package list in the database is empty; none are served until one is imported (feanor packages import)")
+			default:
+				log.Info("templates: the package list in the database", "revision", packageList.Latest())
+			}
+			src = oci.Synced{Source: s, Sync: packageList.Sync}
 		}
-		// Registry calls happen here, in the background, until shutdown.
-		go s.Run(ctx)
-		src = s
 	} else {
 		log.Info("templates: directory", "dir", o.templatesDir)
 	}
@@ -390,6 +421,9 @@ func (o *serveOptions) run(ctx context.Context) error {
 		Allowed:  o.allowed,
 		DraftTTL: o.draftTTL,
 		Previews: previews,
+	}
+	if packageList != nil {
+		svc.Packages = packageList
 	}
 
 	// Discovery starts once the catalog, providers and templates are set

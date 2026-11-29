@@ -61,6 +61,10 @@ type Service struct {
 	// so a preview made on one can be created on another; nil means an
 	// in-process store, enough for one process.
 	Previews preview.Store
+	// Packages is the package list in a database (database mode), which a
+	// preview records the revision of and create checks for a later remove;
+	// nil in other modes, where the source itself revokes.
+	Packages PackageList
 	// MaxPreviews bounds the previews made within preview.Lifetime; 0 or
 	// less means preview.DefaultMax.
 	MaxPreviews int
@@ -68,6 +72,15 @@ type Service struct {
 
 	localOnce sync.Once
 	local     preview.Store
+}
+
+// revision is the package list revision served now; 0 outside database
+// mode.
+func (s *Service) revision() int64 {
+	if s.Packages == nil {
+		return 0
+	}
+	return s.Packages.Revision()
 }
 
 // maxPreviews is n, or preview.DefaultMax when n isn't positive.
@@ -86,6 +99,20 @@ func (s *Service) previews() preview.Store {
 	return s.local
 }
 
+// PackageList is the package list as a database follower serves it.
+type PackageList interface {
+	// Revision is the revision served now.
+	Revision() int64
+	// CheckPreview refuses a preview whose version was revoked since.
+	CheckPreview(ctx context.Context, rec preview.Record) error
+}
+
+// defaultSource is a templates.Source that says which build of a template a
+// bare name gets (oci.Source, whose list names one per template).
+type defaultSource interface {
+	IsDefault(t *templates.Template) bool
+}
+
 // buildSource is a templates.Source that can fetch a build it served before
 // by its origin, even one its references have moved off (oci.Source).
 type buildSource interface {
@@ -100,6 +127,9 @@ type TemplateInfo struct {
 	Description string            `json:"description,omitempty"`
 	Digest      string            `json:"digest"`
 	Inputs      []templates.Input `json:"inputs"`
+	// Default marks the version a bare template name gets; a template's
+	// default is listed first.
+	Default bool `json:"default"`
 }
 
 // FileInfo summarises a rendered file in a preview.
@@ -221,9 +251,34 @@ func (s *Service) ListTemplates(ctx context.Context) ([]TemplateInfo, error) {
 		out = append(out, TemplateInfo{
 			Name: m.Name, Version: m.Version, Title: m.Title,
 			Description: m.Description, Digest: t.Digest, Inputs: inputs,
+			Default: s.isDefault(all, t),
 		})
 	}
+	// Each template's default first, otherwise in the source's order.
+	slices.SortStableFunc(out, func(a, b TemplateInfo) int {
+		if c := strings.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		switch {
+		case a.Default == b.Default:
+			return 0
+		case a.Default:
+			return -1
+		}
+		return 1
+	})
 	return out, nil
+}
+
+// isDefault reports whether t is what a bare name of its template gets: as
+// the source says when it lists one, else the build templates.Find picks
+// (the latest, preferring stable releases).
+func (s *Service) isDefault(all []*templates.Template, t *templates.Template) bool {
+	if ds, ok := s.Templates.(defaultSource); ok {
+		return ds.IsDefault(t)
+	}
+	d, err := templates.Find(all, t.Manifest.Name, nil)
+	return err == nil && d.Digest == t.Digest
 }
 
 func (s *Service) template(ctx context.Context, ref string) (*templates.Template, error) {
@@ -301,9 +356,17 @@ func (s *Service) Preview(ctx context.Context, _ principal.Principal, ref string
 	if err != nil {
 		return nil, err
 	}
+	// Read before the template: the revision served only grows, so the list
+	// the template comes from is this one or a later one, and CheckPreview,
+	// reading the history from here, can't miss a remove after it. 0 is none
+	// served yet, which the read's sync can change.
+	revision := s.revision()
 	t, err := s.template(ctx, ref)
 	if err != nil {
 		return nil, err
+	}
+	if revision == 0 {
+		revision = s.revision()
 	}
 	r, err := templates.Render(t, inputs, s.Funcs)
 	if err != nil {
@@ -321,6 +384,7 @@ func (s *Service) Preview(ctx context.Context, _ principal.Principal, ref string
 		ID: preview.NewID(), Template: r.Template, Version: r.Version,
 		Repository: t.Origin.Repository, ManifestDigest: t.Origin.ManifestDigest, ContentDigest: r.Digest,
 		Inputs: r.Inputs, Provider: providerName, Directory: opts.Directory,
+		Revision: revision,
 	}, now)
 	if err := s.previews().PutPreview(ctx, rec, now, maxPreviews(s.MaxPreviews)); err != nil {
 		return nil, err
@@ -429,6 +493,11 @@ func (s *Service) lookup(ctx context.Context, previewID string, download bool) (
 func (s *Service) build(ctx context.Context, rec preview.Record) (*templates.Template, error) {
 	if !s.allowed(rec.Template) {
 		return nil, fmt.Errorf("%w: %s", ErrNotAllowed, rec.Template)
+	}
+	if s.Packages != nil {
+		if err := s.Packages.CheckPreview(ctx, rec); err != nil {
+			return nil, err
+		}
 	}
 	if bs, ok := s.Templates.(buildSource); ok && rec.ManifestDigest != "" {
 		return bs.GetBuild(ctx, templates.Origin{Repository: rec.Repository, ManifestDigest: rec.ManifestDigest})

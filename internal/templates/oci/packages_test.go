@@ -1,7 +1,6 @@
 package oci
 
 import (
-	"context"
 	"fmt"
 	"io/fs"
 	"os"
@@ -172,48 +171,43 @@ func TestReadPackages(t *testing.T) {
 	}
 }
 
-// FollowPackages sets each new valid version of the file, skips a broken one
-// (keeping what was set), and picks up the fix.
-func TestFollowPackages(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "packages.yaml")
+// A FileFollower reads the file when a request syncs it, at most once per
+// Every, and sets the Source's references when it changed.
+func TestFileFollower(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "packages.yaml")
 	first := "packages:\n  - ref: " + goRef + "\n"
 	writeFile(t, path, first)
-	sets := make(chan []string, 10)
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		FollowPackages(ctx, path, []byte(first), time.Millisecond, func(refs []string) error {
-			sets <- refs
-			return nil
-		})
-	}()
-	next := func() []string {
-		t.Helper()
-		select {
-		case got := <-sets:
-			return got
-		case <-time.After(5 * time.Second):
-			t.Fatal("no set within 5s")
-			return nil
+	clk := newClock()
+	src := mustNew(t, Options{Refs: []string{goRef}, Open: (&registryFake{}).open, Now: clk.now})
+	f := NewFileFollower(path, src.Source, []byte(first))
+	f.Now, f.Every = clk.now, time.Minute
+	refs := func() []string {
+		src.mu.Lock()
+		defer src.mu.Unlock()
+		var out []string
+		for _, r := range src.refs {
+			out = append(out, r.raw)
 		}
+		return out
 	}
 
+	f.Sync(t.Context()) // unchanged: nothing set
 	writeFile(t, path, "packages:\n  - ref: "+goRef+"\n  - ref: "+pyRef+"\n")
-	if got := next(); !slices.Equal(got, []string{goRef, pyRef}) {
-		t.Errorf("after adding python-service: %v", got)
+	f.Sync(t.Context()) // within Every: the last read is reused
+	if got := refs(); !slices.Equal(got, []string{goRef}) {
+		t.Errorf("synced within Every: %v; want the first read's", got)
 	}
-	// Broken, missing and restored files are TestFollowNext's; here, that
-	// a change is read and set, and the loop ends with its context.
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("FollowPackages didn't return when its context ended")
+	clk.advance(time.Minute)
+	f.Sync(t.Context())
+	if got := refs(); !slices.Equal(got, []string{goRef, pyRef}) {
+		t.Errorf("after Every: %v; want python-service added", got)
 	}
-	if len(sets) != 0 {
-		t.Errorf("unchanged contents were set again: %v", <-sets)
+	// A broken edit keeps the last good set (the rest is TestFollowNext's).
+	writeFile(t, path, "packages: [")
+	clk.advance(time.Minute)
+	f.Sync(t.Context())
+	if got := refs(); !slices.Equal(got, []string{goRef, pyRef}) {
+		t.Errorf("after a broken edit: %v; want the last good set", got)
 	}
 }
 

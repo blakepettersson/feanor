@@ -2,22 +2,23 @@ package oci
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
+	"sync"
 	"time"
 )
 
-// DefaultPackagesPoll is how often a packages file is checked for changes.
-// Polling rather than file notifications: a mounted ConfigMap changes by
-// swapping a symlink, which notifications on the file itself miss, and the
-// kubelet takes up to a minute to propagate it anyway.
-const DefaultPackagesPoll = 10 * time.Second
+// DefaultCheckEvery is how long a check of the package list (a packages
+// file, or the latest revision in a database) is reused: requests in a burst
+// read it once, and a change reaches every replica within this.
+const DefaultCheckEvery = 3 * time.Second
 
 // ReadPackages reads and parses the packages file at path, returning its
-// bytes too, so FollowPackages can tell when it changes.
+// bytes too, so a FileFollower can tell when it changes.
 func ReadPackages(path string) ([]string, []byte, error) {
 	b, err := readBounded(path)
 	if err != nil {
@@ -46,38 +47,62 @@ func readBounded(path string) ([]byte, error) {
 	return b, nil
 }
 
-// FollowPackages checks the packages file at path every interval until ctx
-// ends, and calls set with its references whenever its contents differ from
-// last (what was read before). What each check means is follow.next; this
-// is the shell that reads, logs and sets.
-func FollowPackages(ctx context.Context, path string, last []byte, every time.Duration, set func([]string) error) {
-	ticker := time.NewTicker(every)
-	defer ticker.Stop()
-	st := follow{path: path, last: last}
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-		b, err := readBounded(path)
-		var step followStep
-		st, step = st.next(b, err)
-		switch {
-		case step.recovered:
-			slog.Info("packages file is back as it was", "path", path)
-		case step.problem != nil:
-			slog.Error("packages file unusable; still serving the packages it listed before", "path", path, "err", step.problem)
-		case step.set:
-			slog.Info("packages file changed", "path", path, "packages", len(step.refs))
-			if err := set(step.refs); err != nil {
-				slog.Warn("packages file has unusable references", "path", path, "err", err)
-			}
+// FileFollower keeps a Source serving what a packages file lists, reading
+// the file when a request needs templates (Sync) rather than on a timer: a
+// mounted ConfigMap changes by swapping a symlink, which file notifications
+// miss, and an idle server has nothing to keep current. What each read
+// means is follow.next; this is the shell that reads, logs and sets.
+type FileFollower struct {
+	Path   string
+	Source *Source
+	// Every is how long a read is reused; 0 means DefaultCheckEvery.
+	Every time.Duration
+	// Now is the clock; nil means time.Now.
+	Now func() time.Time
+
+	mu      sync.Mutex
+	st      follow
+	checked time.Time
+}
+
+// NewFileFollower follows path, whose contents last (as ReadPackages
+// returned them) the Source already serves.
+func NewFileFollower(path string, src *Source, last []byte) *FileFollower {
+	return &FileFollower{Path: path, Source: src, st: follow{path: path, last: last}}
+}
+
+// Sync reads the file, unless it was read within Every, and sets the
+// Source's references when its contents changed. A file that can't be read
+// or doesn't parse is logged and leaves the last good set serving, so it
+// never fails the request.
+func (f *FileFollower) Sync(context.Context) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := time.Now()
+	if f.Now != nil {
+		now = f.Now()
+	}
+	if !f.checked.IsZero() && now.Sub(f.checked) < cmp.Or(f.Every, DefaultCheckEvery) {
+		return
+	}
+	f.checked = now
+	b, err := readBounded(f.Path)
+	var step followStep
+	f.st, step = f.st.next(b, err)
+	switch {
+	case step.recovered:
+		slog.Info("packages file is back as it was", "path", f.Path)
+	case step.problem != nil:
+		slog.Error("packages file unusable; still serving the packages it listed before", "path", f.Path, "err", step.problem)
+	case step.set:
+		slog.Info("packages file changed", "path", f.Path, "packages", len(step.refs))
+		if err := f.Source.SetRefs(step.refs); err != nil {
+			slog.Warn("packages file has unusable references", "path", f.Path, "err", err)
 		}
 	}
 }
 
-// follow is what FollowPackages remembers between checks: the contents last
+// follow is what a FileFollower remembers between reads: the contents last
 // set, and the problem last logged, so it isn't repeated each tick.
 type follow struct {
 	path    string

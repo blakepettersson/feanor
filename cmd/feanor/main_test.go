@@ -541,6 +541,13 @@ func TestInitReportPathsOnly(t *testing.T) {
 
 func TestTemplateSourceFlags(t *testing.T) {
 	ref := []string{"ghcr.io/acme/templates/svc:1"}
+	noDB := func(string) string { return "" }
+	withDB := func(k string) string {
+		if k == "DATABASE_URL" {
+			return "postgres://db/feanor"
+		}
+		return ""
+	}
 	for _, tc := range []struct {
 		name string
 		o    serveOptions
@@ -553,8 +560,17 @@ func TestTemplateSourceFlags(t *testing.T) {
 		{"file needs a mode", serveOptions{packagesFile: "packages.yaml", resolveInterval: time.Minute}, "need one of --trust-policy"},
 		{"file with --allow-unsigned", serveOptions{packagesFile: "packages.yaml", allowUnsigned: true, resolveInterval: time.Minute}, ""},
 		{"file with --trust-policy", serveOptions{packagesFile: "packages.yaml", trustPolicy: "trust.yaml", resolveInterval: time.Minute}, ""},
-		{"trust policy alone", serveOptions{trustPolicy: "trust.yaml"}, "apply only to --packages or --template-ref"},
-		{"allow-unsigned alone", serveOptions{allowUnsigned: true}, "apply only to --packages or --template-ref"},
+		{"trust policy alone", serveOptions{trustPolicy: "trust.yaml"}, "apply only to template packages"},
+		{"allow-unsigned alone", serveOptions{allowUnsigned: true}, "apply only to template packages"},
+		// With DATABASE_URL and no source flag, the package list in the
+		// database is the source, a package source like the others.
+		{"database mode needs a mode", serveOptions{getenv: withDB, resolveInterval: time.Minute}, "package list in the database, which needs one of --trust-policy"},
+		{"database mode with --allow-unsigned", serveOptions{getenv: withDB, allowUnsigned: true, resolveInterval: time.Minute}, ""},
+		{"database mode with --trust-policy", serveOptions{getenv: withDB, trustPolicy: "trust.yaml", resolveInterval: time.Minute}, ""},
+		{"database mode interval must be positive", serveOptions{getenv: withDB, allowUnsigned: true}, "must be positive"},
+		{"a directory despite DATABASE_URL", serveOptions{getenv: withDB, templatesSet: true}, ""},
+		{"a directory with a trust flag despite DATABASE_URL", serveOptions{getenv: withDB, templatesSet: true, allowUnsigned: true}, "apply only to template packages"},
+		{"a file despite DATABASE_URL", serveOptions{getenv: withDB, packagesFile: "packages.yaml", allowUnsigned: true, resolveInterval: time.Minute}, ""},
 		{"cache dir without packages", serveOptions{cacheDir: "/cache"}, "--cache-dir and --no-cache apply only"},
 		{"no-cache without packages", serveOptions{noCache: true}, "--cache-dir and --no-cache apply only"},
 		{"cache dir and no-cache", serveOptions{packagesFile: "packages.yaml", allowUnsigned: true, resolveInterval: time.Minute, cacheDir: "/cache", noCache: true}, "choose one: --cache-dir or --no-cache"},
@@ -567,6 +583,9 @@ func TestTemplateSourceFlags(t *testing.T) {
 		{"file interval must be positive", serveOptions{packagesFile: "packages.yaml", allowUnsigned: true}, "must be positive"},
 	} {
 		tc.o.transport, tc.o.providers = "stdio", []string{"local"}
+		if tc.o.getenv == nil {
+			tc.o.getenv = noDB // not the developer's DATABASE_URL
+		}
 		err := tc.o.validate()
 		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
 			t.Errorf("%s: err = %v, want %q", tc.name, err, tc.want)

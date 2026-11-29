@@ -19,12 +19,14 @@ func tpl(name, version, contentDigest string) *templates.Template {
 	return &templates.Template{Manifest: &templates.Manifest{Name: name, Version: version}, Digest: contentDigest}
 }
 
+// ref is raw parsed as its template's default, as SetRefs marks every ref.
 func ref(t *testing.T, raw string) reference {
 	t.Helper()
 	r := parseRef(raw)
 	if r.parseErr != nil {
 		t.Fatal(r.parseErr)
 	}
+	r.def = true
 	return r
 }
 
@@ -182,6 +184,35 @@ func TestView(t *testing.T) {
 	p = view([]reference{pyTag}, current, nil)
 	if p.previous["python-service"] != py {
 		t.Errorf("from nil previous: %v", p.previous)
+	}
+}
+
+// A template listing several versions: only the default keeps a previous
+// build while it loads, and defaults says which build a bare name gets.
+func TestViewVersions(t *testing.T) {
+	v1, v2 := tpl("svc", "1.0.0", "sha256:one"), tpl("svc", "2.0.0", "sha256:two")
+	old, cur := ref(t, "r.example/svc:1.0.0"), ref(t, "r.example/svc:2.0.0")
+	old.def = false
+	current := map[string]*entry{old.key(): {tpl: v1}, cur.key(): {tpl: v2}}
+	p := view([]reference{old, cur}, current, nil)
+	if !slices.Equal(p.view, []*templates.Template{v2, v1}) || p.defaults["svc"] != v2 {
+		t.Errorf("view %v, defaults %v; want both versions, 2.0.0 the default", p.view, p.defaults)
+	}
+	// A new non-default version that hasn't loaded is reported loading, and
+	// doesn't take the default's previous build.
+	extra := ref(t, "r.example/svc:3.0.0")
+	extra.def = false
+	p = view([]reference{old, cur, extra}, current, p.previous)
+	if len(p.view) != 2 || len(p.errs) != 1 || !strings.Contains(p.errs[0].Error(), "3.0.0: still loading") || p.defaults["svc"] != v2 {
+		t.Errorf("unloaded extra version: view %v, errs %v, defaults %v", p.view, p.errs, p.defaults)
+	}
+	// The default moves to a version not loaded yet: the previous default
+	// is still what a bare name gets.
+	next := ref(t, "r.example/svc:4.0.0")
+	cur.def = false
+	p = view([]reference{old, cur, next}, current, p.previous)
+	if p.defaults["svc"] != v2 {
+		t.Errorf("default moving to an unloaded version: defaults %v; want the previous 2.0.0", p.defaults)
 	}
 }
 
