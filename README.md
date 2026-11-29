@@ -162,7 +162,7 @@ Pushing a version tag on `main` (`git tag v0.4.0 && git push origin v0.4.0`) run
 
 A tag with a suffix (`v0.4.0-rc.1`) makes a pre-release; the template versions it publishes are released like any other, so a later fix needs another version bump. GHCR makes a new package private: after a template's first release, make it public once in its package settings, so servers can pull it without credentials. Protect `v*` tags with a repository ruleset too: the trust policy `deploy/k8s` ships accepts whatever `release.yml` signs on any `v*` tag, so whoever can push one can sign packages servers trust.
 
-To install the bundled templates in a cluster, verified against the trust policy `deploy/k8s` ships (only this repository's release workflow may sign them), from a checkout of the same tag (its `deploy/k8s` holds the trust policy that release expects), edit `deploy/k8s/feanor.yaml` first (image, `DATABASE_URL`, `--github-org`), and load `packages.yaml` into the `feanor-packages` ConfigMap. Verifying needs egress to the public Sigstore TUF repository:
+To install the bundled templates in a cluster, verified against the trust policy `deploy/k8s` ships (only this repository's release workflow may sign them), work from a checkout of the same tag (its `deploy/k8s` holds the trust policy that release expects). Download and check the release's `packages.yaml`, then edit `deploy/k8s/feanor.yaml`: the image (the Deployment's and the `feanor-packages-import` Job's), `DATABASE_URL` and `--github-org`, and paste `packages.yaml` in as the `feanor-packages` ConfigMap's `packages.yaml`. Then apply it once. The server serves the package list in the database, and the `feanor-packages-import` Job seeds that list from the ConfigMap (`feanor packages import --if-empty`) unless the database already has one. The server verifies each package's signature, which needs egress to the public Sigstore TUF repository:
 
 ```sh
 v=v0.4.0; base=https://github.com/blakepettersson/feanor/releases/download/$v
@@ -170,9 +170,21 @@ curl -fsSL -O "$base/packages.yaml" -O "$base/packages.yaml.sigstore.json"
 cosign verify-blob packages.yaml --bundle packages.yaml.sigstore.json \
   --certificate-identity-regexp '^https://github\.com/blakepettersson/feanor/\.github/workflows/release\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
+# edit deploy/k8s/feanor.yaml, pasting packages.yaml into the feanor-packages ConfigMap
 kubectl apply -f deploy/k8s/feanor.yaml
-kubectl create configmap feanor-packages --from-file=packages.yaml --dry-run=client -o yaml | kubectl apply -f -
+kubectl wait --for=condition=complete job/feanor-packages-import --timeout=5m
+kubectl logs job/feanor-packages-import   # revision 1 (import), and what it lists
 ```
+
+A ConfigMap listing nothing seeds nothing, so if you applied it before pasting, paste and run the Job again (`kubectl delete job feanor-packages-import`, then apply). The Job's pod template can't change in place, so applying a new image within the hour a finished Job is kept fails for the Job alone; delete it first. An install from before the database served the list (the server given `--packages`) moves to it the same way: paste the list it serves into the ConfigMap before applying, or the server comes up serving no templates (or keep `--packages` and the mount, as the ConfigMap's comment says). Once the database has a list, editing the ConfigMap changes nothing. Change the list with `feanor packages` (or `feanor templates push --publish`) wherever `DATABASE_URL` reaches the database, for instance in a server pod, which has it and egress to the registries. There is no `USER` there, so say who you are with `--as`:
+
+```sh
+kubectl exec deploy/feanor -- /feanor packages add ghcr.io/acme/feanor-templates/web:1.2.0 --as alice --reason "web 1.2: faster CI"
+kubectl exec deploy/feanor -- /feanor packages history
+kubectl exec deploy/feanor -- /feanor packages rollback 1 --as alice --reason "web 1.2 broke CI"
+```
+
+Each change is a revision that every replica serves within seconds of its next request. To keep the list in Git instead (a packages file promoted by GitOps), see the comment on the `feanor-packages` ConfigMap in `deploy/k8s/feanor.yaml`.
 
 To install the binary and check it:
 
@@ -192,7 +204,7 @@ chmod +x "feanor_${v}_${os}_${arch}" && mv "feanor_${v}_${os}_${arch}" ~/bin/fea
 `make dev` (`tilt up`, needs [Tilt](https://tilt.dev)) runs Feanor the way it runs in a cluster, but as local processes and without Docker:
 
 - **An in-memory OCI registry** on `localhost:5001` holds the bundled templates as packages tagged `dev`, and any you push yourself (`feanor templates push DIR localhost:5001/feanor/NAME:dev --packages .dev/packages.yaml`, which lists it too).
-- **Feanor** runs as a local binary with `--packages .dev/packages.yaml` and `--allow-unsigned`, serving MCP at `http://127.0.0.1:8090/mcp` with the client provider (download links, as a server on another machine gives). The catalog is in memory unless `FEANOR_DEV_DB` says otherwise (below).
+- **Feanor** runs as a local binary with `--packages .dev/packages.yaml` (or the database's package list, with `FEANOR_DEV_LIST=database`) and `--allow-unsigned`, serving MCP at `http://127.0.0.1:8090/mcp` with the client provider (download links, as a server on another machine gives). The catalog is in memory unless `FEANOR_DEV_DB` says otherwise (below).
 
 Editing Go code rebuilds and restarts Feanor; editing a template re-pushes it, and Feanor serves the new build within seconds. Point an MCP client at it with `claude mcp add --transport http feanor-dev http://127.0.0.1:8090/mcp`. `FEANOR_DEV_ADDR` and `FEANOR_DEV_REGISTRY_PORT` move the ports. Other switches:
 
@@ -202,6 +214,7 @@ Editing Go code rebuilds and restarts Feanor; editing a template re-pushes it, a
 | `FEANOR_DEV_PACKAGES=release` | serve a release's `packages.yaml` (`FEANOR_DEV_RELEASE=v0.1.2`, default the latest; downloaded with `gh`): the published packages on GHCR, pulled anonymously as a cluster does |
 | `FEANOR_DEV_DB=container` | keep the catalog in Postgres in Docker (`127.0.0.1:5433`, `FEANOR_DEV_DB_PORT` to move it; user, password and database `feanor`), the version the e2e tests use. Its data lives in the `feanor-dev-pgdata` volume, so it survives restarts; the manual `db-reset` resource empties it and restarts Feanor. `docker volume rm feanor-dev-pgdata` after `make dev-down` removes it |
 | `FEANOR_DEV_DB=host` | keep the catalog in your own Postgres at `DATABASE_URL` (the default when that is set). Feanor verifies TLS unless the URL says otherwise, so a local one without TLS needs `?sslmode=disable` |
+| `FEANOR_DEV_LIST=database` | serve the package list in the catalog's database instead of `.dev/packages.yaml`, as a cluster does; needs `FEANOR_DEV_DB=container` or `host`. The dev templates are pushed with `--publish` (a revision whenever a template's build changes), a release's `packages.yaml` is imported, and `db-reset` lists them again. `DATABASE_URL=… feanor packages history` shows the revisions |
 | `FEANOR_DEV_VERIFY=1` | with `release`: check `packages.yaml` with cosign and serve with `deploy/k8s`'s trust policy, so Feanor verifies every package's signature, as in-cluster (unsigned ones, your own included, are refused) |
  `make dev-down` stops it.
 

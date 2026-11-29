@@ -115,13 +115,14 @@ rollback drops stay creatable for up to an hour.`,
 --packages" reads one): each becomes its template's only version, and its
 default. The file is refused whole on any problem. An identical list writes
 nothing, so running it twice is harmless. With --if-empty it writes only when
-the database has no list yet, so a Job can seed a new database.`,
+the database has no list yet, and the file lists something, so a Job can seed
+a new database.`,
 		Args: cobra.ExactArgs(1),
 	}
 	importCmd.RunE = func(cmd *cobra.Command, args []string) error {
 		return run(func(ctx context.Context, p packageCLI) error { return p.importFile(ctx, args[0], ifEmpty) })(cmd, args)
 	}
-	importCmd.Flags().BoolVar(&ifEmpty, "if-empty", false, "write only when the database has no list yet")
+	importCmd.Flags().BoolVar(&ifEmpty, "if-empty", false, "write only when the database has no list yet and the file lists something")
 
 	addCmd := &cobra.Command{
 		Annotations: map[string]string{writesAnnotation: "true"},
@@ -303,6 +304,13 @@ func (p packageCLI) importFile(ctx context.Context, path string, ifEmpty bool) e
 		}
 		if n > 0 {
 			_, _ = fmt.Fprintf(p.out, "the database already has a package list (revision %d); nothing imported\n", n)
+			return nil
+		}
+		// An empty first revision serves no more than none, but would make
+		// every later seed a no-op: a ConfigMap applied before it was filled
+		// in would stop the real list from ever being imported.
+		if len(refs) == 0 {
+			_, _ = fmt.Fprintf(p.out, "%s lists no packages; nothing imported\n", path)
 			return nil
 		}
 	}

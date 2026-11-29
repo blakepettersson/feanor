@@ -23,6 +23,14 @@
 #   deploy/k8s/feanor.yaml installs, as it does in-cluster, refusing
 #   unsigned ones (your own pushes too).
 #
+# FEANOR_DEV_LIST picks where feanor reads that list from:
+# - file (the default): .dev/packages.yaml, re-read as it changes.
+# - database: the package list in the catalog's database, as a cluster
+#   serves it, so it needs FEANOR_DEV_DB=container or host. dev pushes each
+#   template with --publish, writing a revision whenever its build changes;
+#   release imports the release's packages.yaml (replacing the list).
+#   `feanor packages history` (with the DATABASE_URL below) shows them.
+#
 # FEANOR_DEV_PROVIDER picks where projects go: client (the default) hands
 # the caller a download link, as a server on another machine must; local
 # writes them to .dev/out.
@@ -49,6 +57,9 @@ templates = ['go-service', 'python-service']
 packages = os.getenv('FEANOR_DEV_PACKAGES', 'dev')
 if packages not in ['dev', 'release']:
     fail('FEANOR_DEV_PACKAGES is %r; use dev or release' % packages)
+list_from = os.getenv('FEANOR_DEV_LIST', 'file')
+if list_from not in ['file', 'database']:
+    fail('FEANOR_DEV_LIST is %r; use file or database' % list_from)
 provider = os.getenv('FEANOR_DEV_PROVIDER', 'client')
 if provider not in ['client', 'local']:
     fail('FEANOR_DEV_PROVIDER is %r; use client or local' % provider)
@@ -67,10 +78,48 @@ elif db == 'host':
         print('DATABASE_URL has no sslmode: feanor will require verified TLS; add ?sslmode=disable for a local Postgres without it')
 else:
     database_url = ''
+    if list_from == 'database':
+        fail('FEANOR_DEV_LIST=database needs a database: set FEANOR_DEV_DB=container (or host, with DATABASE_URL)')
 release = os.getenv('FEANOR_DEV_RELEASE', '')  # empty: the latest release
 verify = os.getenv('FEANOR_DEV_VERIFY', '') == '1'
 if verify and packages != 'release':
     fail('FEANOR_DEV_VERIFY=1 needs FEANOR_DEV_PACKAGES=release: the dev packages are unsigned')
+
+# --- database ---------------------------------------------------------------
+
+db_deps = []
+if db == 'container':
+    local_resource(
+        'postgres',
+        # A container left behind by a crash would hold the name.
+        serve_cmd='docker rm -f %s >/dev/null 2>&1; exec docker run --rm --name %s -p 127.0.0.1:%s:5432 -e POSTGRES_USER=feanor -e POSTGRES_PASSWORD=feanor -e POSTGRES_DB=feanor -v feanor-dev-pgdata:/var/lib/postgresql/data postgres:17-alpine' % (
+            db_container, db_container, db_port),
+        # Over TCP: while the image initialises a new volume, its server
+        # listens only on a socket, then restarts.
+        readiness_probe=probe(period_secs=2, exec=exec_action(['docker', 'exec', db_container, 'pg_isready', '-h', '127.0.0.1', '-U', 'feanor', '-d', 'feanor'])),
+        links=[link('postgres://feanor:feanor@127.0.0.1:%s/feanor' % db_port, 'psql')],
+        labels=['database'],
+    )
+    # Drops the database (disconnecting feanor) and makes it again, then
+    # restarts feanor, which migrates the empty one on start. With
+    # FEANOR_DEV_LIST=database the package list went with it, so the
+    # packages are listed again first.
+    tilt_port = os.getenv('TILT_PORT', '10350')  # this session's Tilt, which listens on TILT_PORT when set
+    local_resource(
+        'db-reset',
+        cmd=' && '.join([
+            'docker exec %s psql -v ON_ERROR_STOP=1 -U feanor -d postgres -c "DROP DATABASE IF EXISTS feanor WITH (FORCE)" -c "CREATE DATABASE feanor"' % db_container,
+        ] + ([
+            'tilt trigger %s --port %s' % ('templates-dev' if packages == 'dev' else 'packages-release', tilt_port),
+        ] if list_from == 'database' else []) + [
+            'tilt trigger feanor --port ' + tilt_port,
+        ]),
+        trigger_mode=TRIGGER_MODE_MANUAL,
+        auto_init=False,
+        resource_deps=['postgres'],
+        labels=['database'],
+    )
+    db_deps = ['postgres']
 
 # --- packages ---------------------------------------------------------------
 
@@ -95,14 +144,21 @@ if packages == 'dev':
     # Each bundled template is pushed as an unsigned package tagged dev, and
     # push sets its entry in the packages file; a re-push moves the tag. One
     # resource, so the pushes run one at a time instead of racing to edit
-    # the file, and entries you added yourself are kept.
+    # the file, and entries you added yourself are kept. In the database,
+    # each push is pinned by digest, so a revision is written only when a
+    # template's build changes.
+    if list_from == 'database':
+        list_flags = '--publish --as tilt --reason ' + shlex.quote('tilt: templates-dev')
+    else:
+        list_flags = '--packages %s --tag-only' % packages_file
     local_resource(
         'templates-dev',
         cmd=' && '.join(['mkdir -p .dev'] + [
-            './bin/feanor templates push templates/%s %s/feanor/%s:dev --packages %s --tag-only' % (name, registry, name, packages_file)
+            './bin/feanor templates push templates/%s %s/feanor/%s:dev %s' % (name, registry, name, list_flags)
             for name in templates]),
+        env={'DATABASE_URL': database_url} if list_from == 'database' else {},
         deps=['templates/' + name for name in templates],
-        resource_deps=['build', 'registry'],
+        resource_deps=['build', 'registry'] + (db_deps if list_from == 'database' else []),
         labels=['packages'],
     )
     package_deps = ['templates-dev']
@@ -127,43 +183,21 @@ else:
         ] if verify else []) + [
             # Releases before packages files shipped Package resources.
             "if grep -q '^kind: Package' .dev/release/packages.yaml; then echo 'this release predates packages files (its packages.yaml holds Package resources); set FEANOR_DEV_RELEASE to a newer one' >&2; exit 1; fi",
+        ] + ([
+            # Replaces the list; an unchanged one writes nothing.
+            './bin/feanor packages import .dev/release/packages.yaml --as tilt --reason ' + shlex.quote('tilt: packages-release ' + (release or 'latest')),
+        ] if list_from == 'database' else [
             'cp .dev/release/packages.yaml ' + packages_file,
-        ]),
+        ])),
+        env=dict({
+            # Read anonymously, as feanor pulls them (below).
+            'DOCKER_CONFIG': '.dev/docker-anonymous',
+        }, **({'DATABASE_URL': database_url} if list_from == 'database' else {})),
         deps=['deploy/k8s/feanor.yaml'],
+        resource_deps=(['build'] + db_deps) if list_from == 'database' else [],
         labels=['packages'],
     )
     package_deps = ['packages-release']
-
-# --- database ---------------------------------------------------------------
-
-db_deps = []
-if db == 'container':
-    local_resource(
-        'postgres',
-        # A container left behind by a crash would hold the name.
-        serve_cmd='docker rm -f %s >/dev/null 2>&1; exec docker run --rm --name %s -p 127.0.0.1:%s:5432 -e POSTGRES_USER=feanor -e POSTGRES_PASSWORD=feanor -e POSTGRES_DB=feanor -v feanor-dev-pgdata:/var/lib/postgresql/data postgres:17-alpine' % (
-            db_container, db_container, db_port),
-        # Over TCP: while the image initialises a new volume, its server
-        # listens only on a socket, then restarts.
-        readiness_probe=probe(period_secs=2, exec=exec_action(['docker', 'exec', db_container, 'pg_isready', '-h', '127.0.0.1', '-U', 'feanor', '-d', 'feanor'])),
-        links=[link('postgres://feanor:feanor@127.0.0.1:%s/feanor' % db_port, 'psql')],
-        labels=['database'],
-    )
-    # Drops the database (disconnecting feanor) and makes it again, then
-    # restarts feanor, which migrates the empty one on start.
-    local_resource(
-        'db-reset',
-        cmd=' && '.join([
-            'docker exec %s psql -v ON_ERROR_STOP=1 -U feanor -d postgres -c "DROP DATABASE IF EXISTS feanor WITH (FORCE)" -c "CREATE DATABASE feanor"' % db_container,
-            # This session's Tilt, which listens on TILT_PORT when set.
-            'tilt trigger feanor --port ' + os.getenv('TILT_PORT', '10350'),
-        ]),
-        trigger_mode=TRIGGER_MODE_MANUAL,
-        auto_init=False,
-        resource_deps=['postgres'],
-        labels=['database'],
-    )
-    db_deps = ['postgres']
 
 # --- feanor -----------------------------------------------------------------
 
@@ -171,7 +205,9 @@ local_resource(
     'feanor',
     serve_cmd=' '.join([
         './bin/feanor serve --transport http --addr ' + addr,
+    ] + ([] if list_from == 'database' else [
         '--packages ' + packages_file,
+    ]) + [
         # Re-pushes move dev tags; pick them up quickly.
         '--template-resolve-interval 5s',
         '--trust-policy .dev/trust.yaml' if verify else '--allow-unsigned',

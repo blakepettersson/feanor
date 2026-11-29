@@ -35,12 +35,19 @@ data:
       - issuer: https://token.actions.githubusercontent.com
         subjectRegExp: ^https://github\.com/blakepettersson/feanor/\.github/workflows/release\.yml@refs/tags/v
 ---
-# The template packages this server serves, each verified against the trust
-# policy above. Put a release's packages.yaml here to serve the bundled
-# templates, and add your own with `feanor templates push --packages`. The
-# server re-reads it as it changes: the kubelet updates the mounted file
-# within about a minute, and a broken edit is logged while the last good set
-# keeps serving.
+# The first package list: the feanor-packages-import Job below copies it into
+# the database, which is what the server serves, each package verified
+# against the trust policy above. Put a release's packages.yaml here before
+# the first apply to serve the bundled templates. Once the database has a
+# list, editing this changes nothing: change the list with `feanor packages`
+# (add, remove, default, rollback; see README, Releases) or `feanor templates
+# push --publish`, each a revision recording who made it and why.
+#
+# To keep the list in Git instead (file mode, promoted by GitOps), give the
+# server `--packages /etc/feanor/packages/packages.yaml` and mount this
+# ConfigMap's directory at /etc/feanor/packages (whole, never subPath, which
+# the kubelet doesn't update); the server then re-reads the file as it
+# changes, and the Job isn't needed.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -73,7 +80,8 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: ["ALL"] }
-          # Serves the packages listed in feanor-packages, verified against
+          # Serves the package list in the database (DATABASE_URL and no
+          # --packages, --template-ref or --templates), verified against
           # feanor-trust. A template directory (--templates) is a local,
           # unsigned dev mode, refused here.
           # --allowed-host: the names callers reach this server by: the
@@ -82,17 +90,12 @@ spec:
           # which stops DNS rebinding.
           args: ["serve", "--transport", "http", "--addr", ":8080",
                  "--allowed-host", "feanor",
-                 "--packages", "/etc/feanor/packages/packages.yaml",
                  "--trust-policy", "/etc/feanor/trust/trust.yaml",
                  "--cache-dir", "/var/cache/feanor",
                  "--provider", "github", "--github-org", "your-org",
                  "--discover", "github,org=your-org"]
-          # Whole directories, never subPath: a subPath mount is a copy the
-          # kubelet doesn't update, so a changed packages file would never
-          # reach the server.
           volumeMounts:
             - { name: trust, mountPath: /etc/feanor/trust, readOnly: true }
-            - { name: packages, mountPath: /etc/feanor/packages, readOnly: true }
             - { name: db-ca, mountPath: /etc/feanor/db-ca, readOnly: true }
             - { name: cache, mountPath: /var/cache/feanor }
           envFrom:
@@ -114,12 +117,82 @@ spec:
           emptyDir: { sizeLimit: 2Gi }
         - name: trust
           configMap: { name: feanor-trust }
-        - name: packages
-          configMap: { name: feanor-packages }
         # The CA that signed the database's certificate (CloudNativePG
         # creates <cluster>-ca), so verify-full can check it. Optional, so a
         # database whose certificate the system already trusts (a managed
         # Postgres) needs no secret; DATABASE_URL then drops sslrootcert.
+        - name: db-ca
+          secret:
+            secretName: feanor-db-ca
+            optional: true
+            items: [{ key: ca.crt, path: ca.crt }]
+---
+# Seeds the database's package list from feanor-packages. --if-empty writes
+# only while the database has no list and the file lists something, so the
+# Job is harmless on every apply and a list changed with `feanor packages`
+# is never overwritten. Until it lands, the server serves no templates and
+# list_templates says so; it picks the list up on the next request.
+# A Job that ran while feanor-packages was still empty finishes without
+# writing, as does one that ran out of retries, and an apply doesn't rerun
+# it while it exists: after filling in the ConfigMap's packages.yaml (or
+# fixing what failed), delete the Job (or wait for it to expire, below) and
+# apply again. Under restartPolicy OnFailure the pod is removed when the
+# retries run out, so read why it failed (kubectl logs
+# job/feanor-packages-import) while it is still retrying.
+#
+# A Job's pod template can't change in place, so it is deleted an hour after
+# it finishes, letting a later apply with a new image create it again. Under
+# Argo CD, make it a Sync hook instead (annotations
+# argocd.argoproj.io/hook: Sync and
+# argocd.argoproj.io/hook-delete-policy: BeforeHookCreation).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: feanor-packages-import
+spec:
+  ttlSecondsAfterFinished: 3600
+  # Retried with back-off while the database or the registry comes up.
+  backoffLimit: 6
+  template:
+    metadata:
+      # Not app: feanor, which would put it behind the Service; the
+      # feanor-db NetworkPolicy admits this label.
+      labels: { app: feanor-packages-import, feanor-db-client: "true" }
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: import
+          # The same image as the Deployment's: edit both.
+          image: feanor:dev
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          # Reads each package from its registry (for its version and
+          # digest), anonymously: the image has no Docker config.
+          args: ["packages", "import", "/etc/feanor/packages/packages.yaml", "--if-empty",
+                 "--as", "deploy/k8s feanor-packages-import",
+                 "--reason", "seeded from the feanor-packages ConfigMap"]
+          volumeMounts:
+            - { name: packages, mountPath: /etc/feanor/packages, readOnly: true }
+            - { name: db-ca, mountPath: /etc/feanor/db-ca, readOnly: true }
+          # Only the database: none of the server's tokens.
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: { name: feanor, key: DATABASE_URL }
+          # Each package is read into memory (up to a 16 MiB layer
+          # unpacking to 64 MiB), so the limit matches the server's.
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 256Mi }
+      volumes:
+        - name: packages
+          configMap: { name: feanor-packages }
         - name: db-ca
           secret:
             secretName: feanor-db-ca
@@ -177,16 +250,41 @@ spec:
     # FQDN policies (Cilium, Calico Enterprise) can narrow it to
     # api.github.com, ghcr.io and the Sigstore hosts. A registry or GitHub
     # Enterprise on another port (a local registry on 5000) needs its port
-    # added here, e.g. - { port: 5000, protocol: TCP }.
+    # added here, e.g. - { port: 5000, protocol: TCP }, and in the
+    # feanor-packages-import policy below.
     - ports:
         - { port: 443, protocol: TCP }
 ---
-# Only Feanor, the cluster's own instances (replication) and the
-# CloudNativePG operator (in cnpg-system; change it if yours runs
-# elsewhere) reach the catalog's database. Anything else that needs it
-# needs a rule: a `feanor discover` CronJob can carry app: feanor, and a
-# Prometheus scraping CloudNativePG's metrics needs port 9187 from its
-# namespace.
+# The import Job holds DATABASE_URL, so it gets the server's egress: DNS,
+# the catalog and HTTPS (the registries). It takes no connections. A
+# registry on another port needs it added here too, as in the feanor
+# policy above, or the Job can't read the packages it seeds.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: feanor-packages-import
+spec:
+  podSelector:
+    matchLabels: { app: feanor-packages-import }
+  policyTypes: [Ingress, Egress]
+  egress:
+    - ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+    - to:
+        - podSelector:
+            matchLabels: { cnpg.io/cluster: feanor-db }
+      ports:
+        - { port: 5432, protocol: TCP }
+    - ports:
+        - { port: 443, protocol: TCP }
+---
+# Only Feanor, its jobs (pods labelled feanor-db-client: "true": the
+# packages import above, and a `feanor discover` CronJob can carry it too),
+# the cluster's own instances (replication) and the CloudNativePG operator
+# (in cnpg-system; change it if yours runs elsewhere) reach the catalog's
+# database. Anything else that needs it needs a rule: a Prometheus scraping
+# CloudNativePG's metrics needs port 9187 from its namespace.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -199,6 +297,8 @@ spec:
     - from:
         - podSelector:
             matchLabels: { app: feanor }
+        - podSelector:
+            matchLabels: { feanor-db-client: "true" }
       ports:
         - { port: 5432, protocol: TCP }
     - from:
