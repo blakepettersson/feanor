@@ -1501,3 +1501,26 @@ func TestUnmovedDefaultStaysFailedUntilPublished(t *testing.T) {
 		t.Errorf("Get(svc) with the same default before the new list is published: %v; want its default failed", err)
 	}
 }
+
+func TestInspect(t *testing.T) {
+	reg := &registryFake{}
+	desc := reg.push(t, repo, templateFS("1.2.0", "x\n"), "1.2")
+	got, err := Inspect(t.Context(), repo+":1.2", reg.open)
+	if err != nil || got.Template != "svc" || got.Version != "1.2.0" || got.Digest != desc.Digest || got.Ref != repo+":1.2" {
+		t.Fatalf("Inspect = %+v, %v", got, err)
+	}
+	reg.push(t, "registry.test/acme/impostor", templateFS("1.0.0", "x\n"), "1")
+	if _, err := Inspect(t.Context(), "registry.test/acme/impostor:1", reg.open); err == nil || !strings.Contains(err.Error(), `declares template "svc"`) {
+		t.Errorf("Inspect of a misnamed package: %v", err)
+	}
+	if _, err := Inspect(t.Context(), repo+":9.9", reg.open); err == nil {
+		t.Error("Inspect of a missing tag succeeded")
+	}
+	b, err := FormatPackages([]string{repo + ":1.2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refs, err := ParsePackages(b); err != nil || len(refs) != 1 || refs[0] != repo+":1.2" {
+		t.Errorf("FormatPackages doesn't round-trip: %q → %v, %v", b, refs, err)
+	}
+}

@@ -376,4 +376,47 @@ func TestDiff(t *testing.T) {
 	if d := packagelist.Diff(cur, cur); len(d) != 0 {
 		t.Errorf("Diff(same) = %+v", d)
 	}
+	// The digests stand beside the refs whatever the change.
+	for _, c := range got {
+		if c.From != "" && c.FromDigest == "" || c.To != "" && c.ToDigest == "" {
+			t.Errorf("%s@%s %s: digests %q -> %q; want one beside each ref", c.Template, c.Version, c.Op, c.FromDigest, c.ToDigest)
+		}
+	}
+	if got[0].FromDigest == got[0].ToDigest {
+		t.Errorf("a moved build's digests are both %s", got[0].FromDigest)
+	}
+}
+
+func TestCanAdd(t *testing.T) {
+	var cur []packagelist.Entry
+	for i := range packagelist.MaxVersions {
+		x := e("web", "1."+strconv.Itoa(i)+".0", i == 0)
+		cur = append(cur, x)
+	}
+	if err := packagelist.CanAdd(cur, "web", "2.0.0"); err == nil || !strings.Contains(err.Error(), "already lists 10 versions") {
+		t.Errorf("an 11th version: %v", err)
+	}
+	if err := packagelist.CanAdd(cur, "web", "v1.3"); err != nil {
+		t.Errorf("replacing a listed version: %v", err)
+	}
+	if err := packagelist.CanAdd(cur, "api", "1.0.0"); err != nil {
+		t.Errorf("another template: %v", err)
+	}
+	if err := packagelist.CanAdd(nil, "web", "latest"); err == nil {
+		t.Error("a version that isn't semver was accepted")
+	}
+	long := "1.0.0-" + strings.Repeat("a", packagelist.MaxVersionBytes)
+	if err := packagelist.CanAdd(nil, "web", long); err == nil || !strings.Contains(err.Error(), "bytes") {
+		t.Errorf("a version over the limit: %v", err)
+	}
+	full := make([]packagelist.Entry, packagelist.MaxEntries)
+	for i := range full {
+		full[i] = e("t"+strconv.Itoa(i), "1.0.0", true)
+	}
+	if err := packagelist.CanAdd(full, "web", "1.0.0"); err == nil || !strings.Contains(err.Error(), "entries") {
+		t.Errorf("an entry past MaxEntries: %v", err)
+	}
+	if err := packagelist.CanAdd(full, "t0", "1.0"); err != nil {
+		t.Errorf("replacing an entry in a full list: %v", err)
+	}
 }

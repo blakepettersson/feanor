@@ -98,7 +98,13 @@ feanor templates render DIR --set k=v    # render one with inputs
 feanor templates render DIR --set k=v --compare SRC  # check it reproduces SRC, the project it came from
 feanor templates init SRC OUT --name N --replace VALUE=INPUT  # make a template from an existing project
 feanor templates schema                  # JSON Schema for feanor.yaml (editor completion)
-feanor templates push DIR REF            # publish one as an OCI template package
+feanor templates push DIR REF            # publish one as an OCI template package (--publish: add it to the database's package list)
+feanor packages import FILE [--if-empty] # replace the package list in Postgres (DATABASE_URL) with a packages file's
+feanor packages add REF                  # add a version of a template, as its default
+feanor packages remove NAME[@VERSION]    # revoke a version, or a whole template, at once
+feanor packages default NAME VERSION     # point a template's default at another listed version
+feanor packages list|history|export      # the list now (or --revision N), its revisions, or it as a packages file
+feanor packages rollback N               # write a revision restoring revision N's list
 feanor version
 ```
 
@@ -132,7 +138,7 @@ feanor version
 | `--discover` | | git host to discover existing repositories in (repeatable): `[name=]github,org=ORG[,org=...]`, with settings `api` (GitHub Enterprise's REST URL, `https`), `token-env` (default `FEANOR_DISCOVERY_TOKEN`), `forks` (default `false`) and `private` (default `true`) |
 | `--discover-interval` | `30m` | how often `--discover` scans (at least `1m`), or `once` for one scan at startup; a scan that outlasts it stops, and the next one starts with the orgs scanned least recently |
 
-Environment: `DATABASE_URL` (Postgres catalog, and with no source flag the template package list; unset keeps the catalog in memory; verified TLS unless it or `PGSSLMODE` sets `sslmode`, or a pg service is named, whose file should then set it), `GITHUB_TOKEN` (for `--provider github`), `FEANOR_DISCOVERY_TOKEN` (read-only, for `--discover` and `feanor discover`) and `DOCKER_CONFIG` (where registry credentials for template packages, from the database's package list, `--packages` or `--template-ref`, are read; default `~/.docker`).
+Environment: `DATABASE_URL` (Postgres catalog, and with no source flag the template package list, which `feanor packages` and `templates push --publish` write; unset keeps the catalog in memory; verified TLS unless it or `PGSSLMODE` sets `sslmode`, or a pg service is named, whose file should then set it), `GITHUB_TOKEN` (for `--provider github`), `FEANOR_DISCOVERY_TOKEN` (read-only, for `--discover` and `feanor discover`), `USER` (who a `feanor packages` write is recorded as, unless `--as` says) and `DOCKER_CONFIG` (where registry credentials for template packages, from the database's package list, `--packages` or `--template-ref`, are read; default `~/.docker`).
 
 ## Development
 

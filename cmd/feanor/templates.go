@@ -6,15 +6,18 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/mod/semver"
 
+	"github.com/blakepettersson/feanor/internal/catalog/postgres"
 	"github.com/blakepettersson/feanor/internal/gitprovider"
 	"github.com/blakepettersson/feanor/internal/templates"
 	"github.com/blakepettersson/feanor/internal/templates/oci"
+	"github.com/blakepettersson/feanor/internal/templates/packagelist"
 )
 
 func newTemplatesCmd() *cobra.Command {
@@ -255,8 +258,8 @@ It exits non-zero when either check fails.`,
 }
 
 func newTemplatesPushCmd() *cobra.Command {
-	var packagesFile string
-	var tagOnly, force bool
+	var packagesFile, reason, as string
+	var tagOnly, force, publish bool
 	cmd := &cobra.Command{
 		Use:   "push DIR REF",
 		Short: "Validate a template and publish it as an OCI template package",
@@ -278,6 +281,10 @@ With --packages FILE, it also sets the template's entry in that packages file
 template's existing entry is replaced, or one is added, and a missing file is
 created. Commit it to the repository your deployment reads it from.
 
+With --publish, it also adds the pushed version to the package list in the
+database (DATABASE_URL), pinned to the digest it pushed, as its template's
+default: an add revision, as "feanor packages add" writes.
+
 Registry credentials come from the Docker config ("docker login" or
 "oras login"). Registries on localhost are reached over plain HTTP.
 
@@ -285,11 +292,35 @@ The package is not signed; sign it with cosign separately, before a server
 with a trust policy is given it.`,
 		Example: `  feanor templates push templates/go-service ghcr.io/acme/feanor-templates/go-service
   feanor templates push templates/go-service ghcr.io/acme/feanor-templates/go-service --packages deploy/packages.yaml
+  feanor templates push templates/go-service ghcr.io/acme/feanor-templates/go-service --publish --reason "1.3: faster CI"
   feanor templates push templates/go-service localhost:5000/templates/go-service:0.1`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if tagOnly && packagesFile == "" {
 				return errors.New("--tag-only needs --packages")
+			}
+			if !publish && (reason != "" || as != "") {
+				return errors.New("--reason and --as need --publish")
+			}
+			// Opened before pushing, so a database that can't be reached
+			// doesn't leave a pushed package unpublished.
+			var list packagelist.Store
+			var who string
+			if publish {
+				var err error
+				if who, err = recordedAs(as, reason); err != nil {
+					return err
+				}
+				dbURL := os.Getenv("DATABASE_URL")
+				if dbURL == "" {
+					return errors.New("--publish adds to the package list in Postgres: set DATABASE_URL")
+				}
+				pg, err := postgres.Open(cmd.Context(), dbURL)
+				if err != nil {
+					return err
+				}
+				defer pg.Close()
+				list = pg.PackageList()
 			}
 			// Before pushing, so a file that can't be updated doesn't leave a
 			// pushed package missing from it.
@@ -306,6 +337,20 @@ with a trust policy is given it.`,
 			}
 			if err := templates.Check(t, templates.Funcs()); err != nil {
 				return fmt.Errorf("%s does not validate:\n%w", args[0], err)
+			}
+			if publish {
+				// The list's bounds, before pushing: a push the list would
+				// then refuse would be left unpublished.
+				cur, err := list.Latest(cmd.Context())
+				if err != nil && !errors.Is(err, packagelist.ErrNoRevision) {
+					return err
+				}
+				if err := packagelist.CanAdd(cur.Entries, t.Manifest.Name, t.Manifest.Version); err != nil {
+					return fmt.Errorf("--publish: %w", err)
+				}
+				if n := pinnedRefLen(args[1], t.Manifest.Version); n > packagelist.MaxRefBytes {
+					return fmt.Errorf("--publish: %s pinned by digest is %d bytes; the package list's limit is %d", args[1], n, packagelist.MaxRefBytes)
+				}
 			}
 			if packagesFile != "" {
 				// A missing directory is made, as for a new deployment
@@ -325,28 +370,52 @@ with a trust policy is given it.`,
 			}
 			out := cmd.OutOrStdout()
 			_, _ = fmt.Fprintf(out, "pushed %s  %s\n%s\n", t.Ref(), t.Digest, pushed.Ref)
-			if packagesFile == "" {
-				return nil
+			// The file first: a publish that fails then still leaves the
+			// package listed somewhere.
+			if packagesFile != "" {
+				ref := pushed.Ref
+				if tagOnly {
+					ref = pushed.Repository + ":" + pushed.Tag
+				}
+				b, err := oci.SetPackage(listed, ref)
+				if err != nil {
+					return fmt.Errorf("pushed, but updating %s failed: %w", packagesFile, err)
+				}
+				if err := os.WriteFile(packagesFile, b, 0o644); err != nil { //nolint:gosec // G306: a config file for a deployment repository, meant to be read
+					return fmt.Errorf("pushed, but updating %s failed: %w", packagesFile, err)
+				}
+				_, _ = fmt.Fprintf(out, "wrote %s\n", packagesFile)
 			}
-			ref := pushed.Ref
-			if tagOnly {
-				ref = pushed.Repository + ":" + pushed.Tag
+			if publish {
+				p := packageCLI{store: list, out: out, errOut: cmd.ErrOrStderr(), who: who, reason: reason}
+				e := packagelist.Entry{Template: t.Manifest.Name, Version: t.Manifest.Version, Ref: pushed.Ref, Digest: pushed.Digest}
+				if err := p.publish(cmd.Context(), e); err != nil {
+					return fmt.Errorf("pushed, but publishing to the package list failed: %w", err)
+				}
 			}
-			b, err := oci.SetPackage(listed, ref)
-			if err != nil {
-				return fmt.Errorf("pushed, but updating %s failed: %w", packagesFile, err)
-			}
-			if err := os.WriteFile(packagesFile, b, 0o644); err != nil { //nolint:gosec // G306: a config file for a deployment repository, meant to be read
-				return fmt.Errorf("pushed, but updating %s failed: %w", packagesFile, err)
-			}
-			_, _ = fmt.Fprintf(out, "wrote %s\n", packagesFile)
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&packagesFile, "packages", "", "also set the template's entry in this packages file (created if missing), pinned to the pushed digest")
 	cmd.Flags().BoolVar(&tagOnly, "tag-only", false, "with --packages, reference the tag alone, so the server follows it")
 	cmd.Flags().BoolVar(&force, "force", false, "move the version tag even if it already names a different build")
+	cmd.Flags().BoolVar(&publish, "publish", false, "also add the pushed version to the package list in the database (DATABASE_URL) as its template's default")
+	cmd.Flags().StringVar(&reason, "reason", "", "with --publish: why, recorded with the revision")
+	cmd.Flags().StringVar(&as, "as", "", "with --publish: who to record the change as (default $USER)")
 	return cmd
+}
+
+// sha256HexLen is the length of a sha256 digest's hex encoding.
+const sha256HexLen = 64
+
+// pinnedRefLen is how long the ref push records for raw is
+// (raw[:tag]@sha256:…, oci.Pushed.Ref), the tag defaulting to version.
+func pinnedRefLen(raw, version string) int {
+	n := len(raw) + len("@"+templates.DigestPrefix) + sha256HexLen
+	if !strings.Contains(path.Base(raw), ":") {
+		n += len(":" + version)
+	}
+	return n
 }
 
 // readPackagesFile reads the packages file push is to update: empty if it
