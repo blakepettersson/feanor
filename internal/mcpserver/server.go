@@ -71,8 +71,9 @@ func New(d Deps) *mcp.Server {
 		Name:  "preview_project",
 		Title: "Preview a new project",
 		Description: "Render a template with inputs and return the repo settings, file list and key files. " +
-			"Writes nothing. Returns a preview_id to pass to create_project after the user confirms.",
-		Annotations: readOnly,
+			"Creates nothing; the preview is kept for an hour. Returns a preview_id to pass to create_project after the user confirms.",
+		// Not read-only: it records the preview create_project names.
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: &notDestructive},
 	}, h.previewProject)
 
 	mcp.AddTool(s, &mcp.Tool{

@@ -5,19 +5,18 @@
 // can't change between resolving and reading. Tags are re-resolved after
 // ResolveInterval; a reference pinned with @sha256: never is. Builds are
 // cached by manifest digest, so a tag that moves back costs no download.
-// Only the builds references currently point at are served, except that a
-// build they moved off stays creatable by digest for RetireAfter (see
-// retire): replicas re-resolve tags on their own timers, so another may
-// still preview it for a while, and a download link re-renders its preview
-// when used.
+// List and Get serve only the builds references currently point at.
+// GetBuild fetches one exact build, by manifest digest, for a stored preview
+// made of it: on another replica, before a tag moved, or since evicted.
 //
 // With a Verifier, a package is used only once a Sigstore bundle attached
 // to its manifest digest verifies against the trust policy, and a tag it
 // follows must be the package's version (see followedTag); otherwise
 // unsigned packages must be allowed explicitly.
 //
-// Registry calls happen only in Run, in the background: List and Get read
-// what the last refresh loaded, so a tool call never waits on a registry.
+// Registry calls happen in Run, in the background: List and Get read what
+// the last refresh loaded, so a preview never waits on a registry. Only
+// GetBuild, for a create, fetches a build it doesn't have.
 // The set of references can change while running (SetRefs), as a packages
 // file is edited.
 //
@@ -38,7 +37,6 @@ import (
 	"net"
 	"path"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -46,6 +44,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
+	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry"
 	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
@@ -90,12 +89,6 @@ type Options struct {
 	// ResolveInterval is how often tags are re-resolved; 0 means
 	// DefaultResolveInterval.
 	ResolveInterval time.Duration
-	// RetireAfter is how long a build references moved off stays
-	// creatable by digest; 0 means twice ResolveInterval, the longest
-	// another replica may still preview it while its own re-resolve comes
-	// due. A server issuing download links that re-render later sets at
-	// least their lifetime.
-	RetireAfter time.Duration
 	// Open opens repositories; nil means Remote.
 	Open Opener
 	// Now is the clock; nil means time.Now.
@@ -133,9 +126,7 @@ type Source struct {
 	open     Opener
 	verifier *Verifier // nil: unsigned packages are allowed
 	interval time.Duration
-	// retireAfter is Options.RetireAfter, defaulted.
-	retireAfter time.Duration
-	now         func() time.Time
+	now      func() time.Time
 
 	// refreshMu serializes refreshes, and so registry calls, and guards current.
 	refreshMu sync.Mutex
@@ -155,12 +146,13 @@ type Source struct {
 	view      []*templates.Template    // the last refresh's builds, sorted
 	viewErrs  []error                  // the last refresh's refs with no build
 	published bool                     // view has been set at least once
-	// retired are builds the view served and no longer does, by when they
-	// left it; Get still finds them by digest for retireAfter (see retire).
-	retired map[*templates.Template]time.Time
 	// installed is the configured template names as of the last refresh,
-	// for revoke.
+	// for revoke and GetBuild.
 	installed map[string]bool
+	// repositories is the configured references' repositories as of the
+	// last refresh, for GetBuild: a template moved to another repository
+	// no longer serves builds from the old one.
+	repositories map[string]bool
 
 	ready     chan struct{} // closed after the first refresh with refs known
 	readyOnce sync.Once
@@ -177,21 +169,20 @@ func New(o Options) (*Source, error) {
 	if (o.Verifier == nil) == !o.AllowUnsigned {
 		return nil, errors.New("choose one: a trust policy to verify template packages, or allow unsigned packages")
 	}
-	if o.ResolveInterval < 0 || o.RetireAfter < 0 {
-		return nil, fmt.Errorf("resolve interval %s and retire-after %s must not be negative", o.ResolveInterval, o.RetireAfter)
+	if o.ResolveInterval < 0 {
+		return nil, fmt.Errorf("resolve interval %s must not be negative", o.ResolveInterval)
 	}
 	s := &Source{
-		open:        o.Open,
-		verifier:    o.Verifier,
-		interval:    cmp.Or(o.ResolveInterval, DefaultResolveInterval),
-		retireAfter: cmp.Or(o.RetireAfter, 2*cmp.Or(o.ResolveInterval, DefaultResolveInterval)),
-		now:         o.Now,
-		current:     map[string]*entry{},
-		previous:    map[string]*templates.Template{},
-		builds:      map[digest.Digest]*build{},
-		ready:       make(chan struct{}),
-		kick:        make(chan struct{}, 1),
-		readyWait:   maxReadyWait,
+		open:      o.Open,
+		verifier:  o.Verifier,
+		interval:  cmp.Or(o.ResolveInterval, DefaultResolveInterval),
+		now:       o.Now,
+		current:   map[string]*entry{},
+		previous:  map[string]*templates.Template{},
+		builds:    map[digest.Digest]*build{},
+		ready:     make(chan struct{}),
+		kick:      make(chan struct{}, 1),
+		readyWait: maxReadyWait,
 	}
 	if s.open == nil {
 		var err error
@@ -339,23 +330,91 @@ func (s *Source) List(ctx context.Context) ([]*templates.Template, error) {
 }
 
 // Get resolves ref as templates.Source documents, among the builds
-// references currently point at. A digest ref also finds a build they moved
-// off within retireAfter (see retire), so a preview made on a replica that
-// hadn't re-resolved yet, or a download link, still works; after that, a
-// moved-off build (a bad release) can't be created, and the preview is made
-// again.
+// references currently point at: a digest ref too, so repeated previews by
+// digest can't keep a build a reference moved off (a bad release) alive. A
+// stored preview reaches such a build through GetBuild instead.
 func (s *Source) Get(ctx context.Context, ref string) (*templates.Template, error) {
 	if err := s.waitReady(ctx); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
 	current, errs := slices.Clone(s.view), slices.Clone(s.viewErrs)
-	if _, v, _ := strings.Cut(ref, "@"); strings.HasPrefix(v, templates.DigestPrefix) {
-		current = append(current, recent(s.retired, s.now(), s.retireAfter)...)
-		templates.Sort(current)
-	}
 	s.mu.Unlock()
 	return templates.Find(current, ref, errs)
+}
+
+// GetBuild returns the build o names, the exact package a stored preview
+// rendered, from the cache or else fetched by its manifest digest and
+// verified as a refresh would. It is refused once o's template is no longer
+// configured from o's repository: removing a package, or moving it to
+// another repository, revokes the previews made of it at once.
+func (s *Source) GetBuild(ctx context.Context, o templates.Origin) (*templates.Template, error) {
+	if err := s.waitReady(ctx); err != nil {
+		return nil, err
+	}
+	d, err := digest.Parse(o.ManifestDigest)
+	if err != nil {
+		return nil, fmt.Errorf("%w: build %q: %w", templates.ErrTemplateNotFound, o.ManifestDigest, err)
+	}
+	r := parseRef(o.Repository + "@" + d.String())
+	if r.parseErr != nil {
+		return nil, fmt.Errorf("%w: %w", templates.ErrTemplateNotFound, r.parseErr)
+	}
+	now := s.now()
+	s.mu.Lock()
+	served := s.serves(r)
+	b := s.builds[d]
+	if served && b != nil {
+		b.used = now
+	}
+	s.mu.Unlock()
+	if !served {
+		return nil, fmt.Errorf("%w: template %q is no longer served", templates.ErrTemplateNotFound, r.name)
+	}
+	if b != nil {
+		return fromRepository(b.tpl, r.repository), nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, registryTimeout)
+	defer cancel()
+	target, err := s.open(r.repository)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", r.raw, err)
+	}
+	desc, err := target.Resolve(ctx, r.ref)
+	if errors.Is(err, errdef.ErrNotFound) {
+		// Deleted from the registry: no retry brings it back, so the caller
+		// is told to preview again.
+		return nil, fmt.Errorf("%w: %s: %w", templates.ErrTemplateNotFound, r.raw, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: resolve: %w", r.raw, err)
+	}
+	if desc.Digest != d {
+		return nil, fmt.Errorf("%s: the registry returned %s", r.raw, desc.Digest)
+	}
+	b, err = s.loadBuild(ctx, target, desc, r)
+	if errors.Is(err, errdef.ErrNotFound) {
+		// Its blobs deleted from the registry: as above.
+		return nil, fmt.Errorf("%w: %w", templates.ErrTemplateNotFound, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if _, err := admit(r, b.tpl, s.verifier != nil); err != nil {
+		return nil, fmt.Errorf("%s: %w", r.raw, err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Removed while it loaded: revoked all the same.
+	if !s.serves(r) {
+		return nil, fmt.Errorf("%w: template %q is no longer served", templates.ErrTemplateNotFound, r.name)
+	}
+	// Left for the next refresh to evict, which holds the locks eviction
+	// needs; until then the cache can be over its bound by the builds
+	// creates fetched, which are builds the server served.
+	b.used = now
+	s.builds[d] = b
+	return b.tpl, nil
 }
 
 // refresh resolves the references that are due and publishes each one's
@@ -438,6 +497,12 @@ func (s *Source) revoke(refs []reference) bool {
 		}
 	}
 	s.installed = installed
+	s.repositories = map[string]bool{}
+	for _, r := range refs {
+		if r.parseErr == nil {
+			s.repositories[r.repository] = true
+		}
+	}
 	return len(gone) > 0
 }
 
@@ -447,7 +512,6 @@ func (s *Source) publish(refs []reference) {
 	p := view(refs, s.current, s.previous)
 	s.previous = p.previous
 	s.mu.Lock()
-	s.retired = retire(s.view, p.view, s.retired, s.installed, s.now(), s.retireAfter)
 	s.view, s.viewErrs = p.view, p.errs
 	s.published = true
 	s.mu.Unlock()
@@ -471,22 +535,9 @@ func (s *Source) fetch(ctx context.Context, r reference, now time.Time) (*templa
 	b := s.builds[desc.Digest]
 	s.mu.Unlock()
 	if b == nil {
-		// Verify before downloading the layer: an unsigned package's
-		// contents are never read. A cached build was verified when loaded,
-		// and the signature covers the digest, wherever it was found.
-		var signer string
-		if s.verifier != nil {
-			if signer, err = s.verifier.verify(ctx, target, desc); err != nil {
-				return nil, fmt.Errorf("%s (%s): %w", r.raw, desc.Digest, err)
-			}
-			slog.Info("verified template package", "ref", r.raw, "digest", desc.Digest, "signer", signer)
+		if b, err = s.loadBuild(ctx, target, desc, r); err != nil {
+			return nil, err
 		}
-		tpl, err := load(ctx, target, desc)
-		if err != nil {
-			return nil, fmt.Errorf("%s (%s): %w", r.raw, desc.Digest, err)
-		}
-		tpl.Origin = templates.Origin{Repository: r.repository, ManifestDigest: desc.Digest.String(), Signer: signer}
-		b = &build{tpl: tpl}
 	}
 	cache, err := admit(r, b.tpl, s.verifier != nil)
 	if cache {
@@ -498,7 +549,48 @@ func (s *Source) fetch(ctx context.Context, r reference, now time.Time) (*templa
 	if err != nil {
 		return nil, fmt.Errorf("%s (%s): %w", r.raw, desc.Digest, err)
 	}
-	return b.tpl, nil
+	// Named for r's repository, so a preview made of it records a repository
+	// that serves it, even when the build was first loaded from another.
+	return fromRepository(b.tpl, r.repository), nil
+}
+
+// fromRepository is t as served from repository: the same manifest copied
+// into another repository is the same build, cached once, but a create's
+// audit event names the repository its preview recorded.
+func fromRepository(t *templates.Template, repository string) *templates.Template {
+	if t.Origin.Repository == repository {
+		return t
+	}
+	c := *t
+	c.Origin.Repository = repository
+	return &c
+}
+
+// serves reports whether r's template is still configured, from r's
+// repository. Called with s.mu held.
+func (s *Source) serves(r reference) bool {
+	return s.installed[r.name] && s.repositories[r.repository]
+}
+
+// loadBuild verifies and loads the package desc names, reached through r.
+// It verifies before downloading the layer, so an unsigned package's
+// contents are never read; a cached build was verified when loaded, and the
+// signature covers the digest, wherever it was found.
+func (s *Source) loadBuild(ctx context.Context, target oras.ReadOnlyTarget, desc ocispec.Descriptor, r reference) (*build, error) {
+	var signer string
+	if s.verifier != nil {
+		var err error
+		if signer, err = s.verifier.verify(ctx, target, desc); err != nil {
+			return nil, fmt.Errorf("%s (%s): %w", r.raw, desc.Digest, err)
+		}
+		slog.Info("verified template package", "ref", r.raw, "digest", desc.Digest, "signer", signer)
+	}
+	tpl, err := load(ctx, target, desc)
+	if err != nil {
+		return nil, fmt.Errorf("%s (%s): %w", r.raw, desc.Digest, err)
+	}
+	tpl.Origin = templates.Origin{Repository: r.repository, ManifestDigest: desc.Digest.String(), Signer: signer}
+	return &build{tpl: tpl}, nil
 }
 
 // load reads and validates the package desc names.

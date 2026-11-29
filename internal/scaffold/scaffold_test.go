@@ -2,6 +2,7 @@ package scaffold
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -418,13 +419,12 @@ func TestProviders(t *testing.T) {
 	if _, err := svc.Preview(ctx, who, "svc", in("x"), PreviewOptions{Directory: "/" + strings.Repeat("a", maxDirectory)}); err == nil {
 		t.Error("an oversized directory was accepted")
 	}
-	// ... including in a preview ID the caller made itself, which Preview never saw.
-	tok, err := decodePreview(pv.PreviewID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tok.Directory = "/" + strings.Repeat("b", maxDirectory)
-	forged, err := encodePreview(tok)
+	// ... including in a pv2_ preview ID the caller made itself, which
+	// Preview never saw.
+	forged, err := encodePreview(previewToken{
+		V: previewVersion, Template: pv.Template, Version: pv.Version, Digest: pv.Digest, Inputs: pv.Inputs,
+		Provider: "disk", Directory: "/" + strings.Repeat("b", maxDirectory),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -451,7 +451,10 @@ func TestOldPreviewIDsAreRefused(t *testing.T) {
 
 // downloadProvider stands in for the client provider: it creates nothing
 // and returns a download, and its plan carries an archive digest.
-type downloadProvider struct{ created []gitprovider.Options }
+type downloadProvider struct {
+	created []gitprovider.Options
+	expires time.Time // when links expire; zero means an hour after the test clock's start
+}
 
 func (*downloadProvider) Plan(_ context.Context, spec templates.RepoSpec, files []templates.File, _ gitprovider.Options) (gitprovider.Destination, error) {
 	return gitprovider.Destination{Location: spec.Name + " on your machine", ArchiveDigest: fmt.Sprintf("sha256:%d-files", len(files))}, nil
@@ -461,7 +464,7 @@ func (d *downloadProvider) CreateRepository(_ context.Context, _ templates.RepoS
 	d.created = append(d.created, opts)
 	return gitprovider.Repository{Download: &gitprovider.Download{
 		URL: "https://feanor.example/deliveries/x", Digest: fmt.Sprintf("sha256:%d-files", len(files)),
-		Command: "( true )", ExpiresAt: time.Date(2026, 11, 22, 1, 0, 0, 0, time.UTC),
+		Command: "( true )", ExpiresAt: cmp.Or(d.expires, time.Date(2026, 11, 22, 1, 0, 0, 0, time.UTC)),
 	}}, nil
 }
 

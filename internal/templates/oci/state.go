@@ -151,9 +151,13 @@ func evictions(builds map[digest.Digest]*build, current map[string]*entry, limit
 	if len(builds) <= limit {
 		return nil
 	}
-	inUse := map[*templates.Template]bool{}
+	// By manifest digest, not pointer: an entry holds a copy of its build
+	// when it names another repository (fromRepository).
+	inUse := map[string]bool{}
 	for _, e := range current {
-		inUse[e.tpl] = true
+		if e.tpl != nil {
+			inUse[e.tpl.Origin.ManifestDigest] = true
+		}
 	}
 	keys := slices.SortedFunc(maps.Keys(builds), func(a, b digest.Digest) int {
 		return builds[a].used.Compare(builds[b].used)
@@ -163,7 +167,7 @@ func evictions(builds map[digest.Digest]*build, current map[string]*entry, limit
 		if len(builds)-len(drop) <= limit {
 			break
 		}
-		if !inUse[builds[k].tpl] {
+		if !inUse[k.String()] {
 			drop = append(drop, k)
 		}
 	}
@@ -189,41 +193,4 @@ func followedTag(tag, version string) error {
 		return fmt.Errorf("tag %q names a package of version %q; with a trust policy, a version tag must name that version's build", tag, version)
 	}
 	return nil
-}
-
-// retire returns retired updated for the view going from before to after
-// at now: a build that left it is added, one back in it removed, and one
-// that left grace or more ago dropped. Only builds of a template name still
-// configured (names) are kept, so removing a package revokes its builds at
-// once. A build already retired keeps the time it first left; one that
-// comes back is served again, and its grace starts over when it next
-// leaves.
-func retire(before, after []*templates.Template, retired map[*templates.Template]time.Time, names map[string]bool, now time.Time, grace time.Duration) map[*templates.Template]time.Time {
-	out := map[*templates.Template]time.Time{}
-	for t, at := range retired {
-		if now.Sub(at) < grace && names[t.Manifest.Name] {
-			out[t] = at
-		}
-	}
-	for _, t := range before {
-		if _, ok := out[t]; !ok && names[t.Manifest.Name] {
-			out[t] = now
-		}
-	}
-	for _, t := range after {
-		delete(out, t)
-	}
-	return out
-}
-
-// recent are the retired builds still within grace at now, sorted.
-func recent(retired map[*templates.Template]time.Time, now time.Time, grace time.Duration) []*templates.Template {
-	var out []*templates.Template
-	for t, at := range retired {
-		if now.Sub(at) < grace {
-			out = append(out, t)
-		}
-	}
-	templates.Sort(out)
-	return out
 }

@@ -55,8 +55,9 @@ type Template struct {
 
 // Origin identifies the registry package a template was loaded from.
 type Origin struct {
-	// Repository is registry/path, as first loaded: the same manifest in
-	// another repository is the same build, so it isn't loaded twice.
+	// Repository is registry/path, the repository the build was served
+	// from: the same manifest in another repository is the same build,
+	// loaded once, but named for each repository that serves it.
 	Repository string
 	// ManifestDigest is what a signature covers and what fetches the exact
 	// package again, unlike the content digest.
