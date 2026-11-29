@@ -64,8 +64,10 @@ func TestObserveProject(t *testing.T) {
 
 	// A row with no claims (written by a release before claims): its fields
 	// are Feanor's record, kept rather than cleared, and claimed from now on.
-	legacy := Project{ID: "prj_2", Name: "ledger", Owner: "payments", TemplateName: "go-service", TemplateVersion: "1.0.0",
-		RepoURL: "https://github.com/acme/ledger", Source: SourceFeanor, CreatedAt: t0}
+	legacy := Project{
+		ID: "prj_2", Name: "ledger", Owner: "payments", TemplateName: "go-service", TemplateVersion: "1.0.0",
+		RepoURL: "https://github.com/acme/ledger", Source: SourceFeanor, CreatedAt: t0,
+	}
 	p, cs, err = ObserveProject(&legacy, nil, repo(t, "R_3", "ledger", false), "unused", t1)
 	if err != nil || p.Owner != "payments" || p.TemplateName != "go-service" || p.TemplateVersion != "1.0.0" {
 		t.Errorf("claimless row: %+v, %v", p, err)

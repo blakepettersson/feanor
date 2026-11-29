@@ -118,14 +118,16 @@ func TestContextPathOwnersAndConflicts(t *testing.T) {
 		return c
 	}
 	rules := []catalog.CodeownersRule{{Pattern: "*", Owners: []string{"ledger-team"}}, {Pattern: "/billing/", Owners: []string{"payments", "@alice"}}, {Pattern: "/vendor/"}}
-	if _, err := store.Observe(ctx, []catalog.Observation{{ExternalID: "github.com:R_1", Namespace: "acme",
+	if _, err := store.Observe(ctx, []catalog.Observation{{
+		ExternalID: "github.com:R_1", Namespace: "acme",
 		Sources: []string{catalog.FromGitHubRepo, catalog.FromGitHubCodeowners}, Claims: []catalog.Claim{
 			cl(catalog.FromGitHubRepo, catalog.AttrName, "ledger"),
 			cl(catalog.FromGitHubRepo, catalog.AttrRepoURL, "https://github.com/acme/ledger"),
 			cl(catalog.FromGitHubRepo, catalog.AttrTopics, []string{"kafka"}),
 			cl(catalog.FromGitHubCodeowners, catalog.AttrOwner, "ledger-team"),
 			cl(catalog.FromGitHubCodeowners, catalog.AttrOwnersByPath, rules),
-		}}}, time.Now()); err != nil {
+		},
+	}}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	h := &handlers{d: Deps{Catalog: store}}

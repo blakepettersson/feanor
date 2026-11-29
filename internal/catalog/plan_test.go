@@ -60,43 +60,63 @@ func TestPlanObserve(t *testing.T) {
 		linked  string
 		confirm string
 	}{
-		{name: "a new repository",
+		{
+			name:   "a new repository",
 			page:   []Observation{repo(t, "R_1", "api", false)},
-			writes: "prj_new1=api[github.repo]"},
-		{name: "Feanor's project, by URL; seeded claims written too",
+			writes: "prj_new1=api[github.repo]",
+		},
+		{
+			name:  "Feanor's project, by URL; seeded claims written too",
 			found: []Project{mine}, claims: map[string][]Claim{},
 			page:   []Observation{repo(t, "R_1", "billing", false)},
-			writes: "prj_mine=billing[github.repo,feanor]"},
-		{name: "Feanor's project with claims: only the observation's source",
+			writes: "prj_mine=billing[github.repo,feanor]",
+		},
+		{
+			name:  "Feanor's project with claims: only the observation's source",
 			found: []Project{mine}, claims: map[string][]Claim{"prj_mine": feanor(mine)},
 			page:   []Observation{repo(t, "R_1", "billing", false)},
-			writes: "prj_mine=billing[github.repo]"},
-		{name: "a known repository, by external ID, renamed",
+			writes: "prj_mine=billing[github.repo]",
+		},
+		{
+			name:  "a known repository, by external ID, renamed",
 			found: []Project{known}, claims: map[string][]Claim{"prj_known": knownClaims},
 			page:   []Observation{repo(t, "R_9", "new-name", false)},
-			writes: "prj_known=new-name[github.repo]"},
-		{name: "a draft claimed by its answers",
+			writes: "prj_known=new-name[github.repo]",
+		},
+		{
+			name:  "a draft claimed by its answers",
 			found: []Project{draft}, claims: map[string][]Claim{"prj_draft": feanor(draft)},
 			page:   []Observation{pushed("R_1", "ledger")},
-			writes: "prj_draft=ledger[github.repo,github.answers]", linked: "prj_draft"},
-		{name: "a draft's name without its answers: skipped",
+			writes: "prj_draft=ledger[github.repo,github.answers]", linked: "prj_draft",
+		},
+		{
+			name:  "a draft's name without its answers: skipped",
 			found: []Project{draft}, claims: map[string][]Claim{"prj_draft": feanor(draft)},
 			page:    []Observation{repo(t, "R_1", "ledger", false)},
-			skipped: "ledger"},
-		{name: "an expired draft holds nothing",
+			skipped: "ledger",
+		},
+		{
+			name:  "an expired draft holds nothing",
 			found: []Project{{ID: "prj_old", Name: "ledger", State: StateClient, DraftExpiresAt: &t0}},
-			page:  []Observation{repo(t, "R_1", "ledger", false)}, writes: "prj_new1=ledger[github.repo]"},
-		{name: "a known repository renamed onto a taken name: skipped, its claims confirmed",
+			page:  []Observation{repo(t, "R_1", "ledger", false)}, writes: "prj_new1=ledger[github.repo]",
+		},
+		{
+			name:  "a known repository renamed onto a taken name: skipped, its claims confirmed",
 			found: []Project{known, mine}, claims: map[string][]Claim{"prj_known": knownClaims, "prj_mine": feanor(mine)},
 			page:    []Observation{repo(t, "R_9", "billing", false)},
-			skipped: "billing", confirm: "prj_known[github.repo]"},
-		{name: "a rename frees its old name for a later observation",
+			skipped: "billing", confirm: "prj_known[github.repo]",
+		},
+		{
+			name:  "a rename frees its old name for a later observation",
 			found: []Project{known}, claims: map[string][]Claim{"prj_known": knownClaims},
 			page:   []Observation{repo(t, "R_9", "new-name", false), repo(t, "R_1", "old-name", false)},
-			writes: "prj_known=new-name[github.repo] prj_new1=old-name[github.repo]"},
-		{name: "a name taken earlier in the page",
+			writes: "prj_known=new-name[github.repo] prj_new1=old-name[github.repo]",
+		},
+		{
+			name:   "a name taken earlier in the page",
 			page:   []Observation{repo(t, "R_1", "api", false), repo(t, "R_2", "API", false)},
-			writes: "prj_new1=api[github.repo]", skipped: "API"},
+			writes: "prj_new1=api[github.repo]", skipped: "API",
+		},
 	} {
 		claimsBefore := fmt.Sprint(tc.claims)
 		foundBefore := fmt.Sprint(tc.found)
@@ -135,8 +155,10 @@ func TestMemoryStoreObserveIsAtomic(t *testing.T) {
 	s := NewMemoryStore()
 	s.Now = func() time.Time { return t0 }
 	expires := t0.Add(time.Hour)
-	if err := s.PutProject(context.Background(), Project{ID: "prj_draft", Name: "ledger", Source: SourceFeanor,
-		State: StateClient, DraftExpiresAt: &expires}); err != nil {
+	if err := s.PutProject(context.Background(), Project{
+		ID: "prj_draft", Name: "ledger", Source: SourceFeanor,
+		State: StateClient, DraftExpiresAt: &expires,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	before, err := s.Claims(context.Background(), "prj_draft")
@@ -164,8 +186,10 @@ func TestMemoryStoreObserveExpiresDraftsByPageTime(t *testing.T) {
 	s := NewMemoryStore()
 	s.Now = func() time.Time { return t0 }
 	expires := t0.Add(time.Hour)
-	if err := s.PutProject(ctx, Project{ID: "prj_draft", Name: "ledger", Owner: "payments", Source: SourceFeanor,
-		State: StateClient, DraftExpiresAt: &expires}); err != nil {
+	if err := s.PutProject(ctx, Project{
+		ID: "prj_draft", Name: "ledger", Owner: "payments", Source: SourceFeanor,
+		State: StateClient, DraftExpiresAt: &expires,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	res, err := s.Observe(ctx, []Observation{repo(t, "R_1", "ledger", false)}, expires.Add(time.Minute))

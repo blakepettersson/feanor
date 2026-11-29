@@ -517,7 +517,7 @@ func TestTUFTransportRetriesStalledAttempts(t *testing.T) {
 			defer srv.Close()
 			tr := tufTransport(attemptTimeout)
 			tr.WaitMin, tr.WaitMax = time.Millisecond, time.Millisecond
-			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, http.NoBody)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -553,7 +553,7 @@ func TestTUFTransportCheckRetryStopsWhenContextDone(t *testing.T) {
 		{"live context retries a timeout", t.Context(), true},
 		{"done context does not", done, false},
 	} {
-		req, err := http.NewRequestWithContext(c.ctx, http.MethodGet, "http://example.invalid/", nil)
+		req, err := http.NewRequestWithContext(c.ctx, http.MethodGet, "http://example.invalid/", http.NoBody)
 		if err != nil {
 			t.Fatal(err)
 		}

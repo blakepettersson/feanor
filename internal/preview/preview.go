@@ -78,9 +78,9 @@ type Record struct {
 // Store keeps previews.
 type Store interface {
 	// PutPreview records r, first deleting previews whose SweepAfter has
-	// passed at now. It refuses with ErrTooMany when max previews were
+	// passed at now. It refuses with ErrTooMany when limit previews were
 	// already made within Lifetime of now.
-	PutPreview(ctx context.Context, r Record, now time.Time, max int) error
+	PutPreview(ctx context.Context, r Record, now time.Time, limit int) error
 	// GetPreview is the preview id names, or ErrNotFound, including once its
 	// SweepAfter has passed at now.
 	GetPreview(ctx context.Context, id string, now time.Time) (Record, error)

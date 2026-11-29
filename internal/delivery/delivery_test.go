@@ -128,7 +128,7 @@ func (s *server) create(dir, preview string) *gitprovider.Download {
 
 func get(t *testing.T, url string) (int, string) {
 	t.Helper()
-	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, url, http.NoBody)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -178,7 +178,7 @@ func TestRegisterFailureStillDelivers(t *testing.T) {
 func TestHeadDoesNotUseTheLink(t *testing.T) {
 	s := newServer(t)
 	d := s.create("/code", "pv2_head")
-	req, _ := http.NewRequestWithContext(t.Context(), http.MethodHead, d.URL, nil)
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodHead, d.URL, http.NoBody)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -516,7 +516,7 @@ func TestConcurrentDownloadsSendOnce(t *testing.T) {
 	// waiting.
 	first := make(chan int, 1)
 	go func() {
-		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, link.URL, nil)
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, link.URL, http.NoBody)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			first <- 0

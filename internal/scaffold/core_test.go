@@ -121,8 +121,10 @@ func TestCreateFailed(t *testing.T) {
 
 func TestAuditDetails(t *testing.T) {
 	tpl := &templates.Template{Manifest: &templates.Manifest{Name: "svc", Version: "1.0.0"}, Digest: "sha256:abc"}
-	signed := &templates.Template{Manifest: tpl.Manifest, Digest: tpl.Digest,
-		Origin: templates.Origin{Repository: "ghcr.io/acme/svc", ManifestDigest: "sha256:man", Signer: "ci@acme"}}
+	signed := &templates.Template{
+		Manifest: tpl.Manifest, Digest: tpl.Digest,
+		Origin: templates.Origin{Repository: "ghcr.io/acme/svc", ManifestDigest: "sha256:man", Signer: "ci@acme"},
+	}
 	p := newProject("prj_1", rendered(nil), "https://github.com/acme/ledger", "dev", coreNow)
 
 	d := createdDetails(p, tpl, "work", nil)

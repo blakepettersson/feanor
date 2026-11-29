@@ -117,7 +117,7 @@ func startHTTPWith(t *testing.T, dbURL, outDir string, extra func(addr string) [
 
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/healthz", nil)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/healthz", http.NoBody)
 		if err != nil {
 			t.Fatal(err)
 		}

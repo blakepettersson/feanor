@@ -271,10 +271,16 @@ func TestCreateAuditRecordsThePackage(t *testing.T) {
 		want   map[string]any // keys absent from want must be absent
 	}{
 		{"directory", templates.Origin{}, map[string]any{}},
-		{"unsigned package", templates.Origin{Repository: "reg.test/acme/svc", ManifestDigest: "sha256:aaa"},
-			map[string]any{"package_repository": "reg.test/acme/svc", "manifest_digest": "sha256:aaa"}},
-		{"signed package", templates.Origin{Repository: "reg.test/acme/svc", ManifestDigest: "sha256:bbb", Signer: "https://github.com/acme/ci"},
-			map[string]any{"package_repository": "reg.test/acme/svc", "manifest_digest": "sha256:bbb", "signer": "https://github.com/acme/ci"}},
+		{
+			"unsigned package",
+			templates.Origin{Repository: "reg.test/acme/svc", ManifestDigest: "sha256:aaa"},
+			map[string]any{"package_repository": "reg.test/acme/svc", "manifest_digest": "sha256:aaa"},
+		},
+		{
+			"signed package",
+			templates.Origin{Repository: "reg.test/acme/svc", ManifestDigest: "sha256:bbb", Signer: "https://github.com/acme/ci"},
+			map[string]any{"package_repository": "reg.test/acme/svc", "manifest_digest": "sha256:bbb", "signer": "https://github.com/acme/ci"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, src, store, _ := newService(t)
@@ -555,6 +561,7 @@ type readerProvider struct {
 func (r *readerProvider) Owns(repoURL string) bool {
 	return strings.HasPrefix(repoURL, "https://"+r.host+"/")
 }
+
 func (r *readerProvider) ReadFile(_ context.Context, _, path string) ([]byte, error) {
 	if path != templates.AnswersPath {
 		return nil, fmt.Errorf("unexpected path %s", path)

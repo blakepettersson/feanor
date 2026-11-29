@@ -429,13 +429,15 @@ func TestParseInputName(t *testing.T) {
 // manifest has it, the checks render with its value, nothing is replaced.
 func TestPlanInitInputs(t *testing.T) {
 	src := &Source{Files: map[string]File{"README.md": {Content: []byte("# guestbook\n")}}}
-	opts := InitOptions{Name: "guestbook",
+	opts := InitOptions{
+		Name:         "guestbook",
 		Replacements: []Replacement{{Value: "guestbook", Input: "name", Type: templates.TypeString}},
 		Inputs: []Replacement{
 			{Value: "platform-team", Input: "owner", Type: templates.TypeString},
 			{Value: "true", Input: "with_docker", Type: templates.TypeBool},
 			{Value: "3", Input: "replicas", Type: templates.TypeInt},
-		}}
+		},
+	}
 	plan, err := PlanInit(src, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -528,7 +530,8 @@ func TestPlanInitLiterals(t *testing.T) {
 		"kargo/kargo.akuity.io.md": {Content: []byte("# docs\n")},
 		"braces.txt":               {Content: []byte("x {{akuity}} y, akuity\n")},
 	}}
-	opts := InitOptions{Name: "kargo-simple",
+	opts := InitOptions{
+		Name: "kargo-simple",
 		Replacements: []Replacement{
 			{Value: "kargo-simple", Input: "name", Type: templates.TypeString},
 			{Value: "akuity", Input: "github_org", Type: templates.TypeString},

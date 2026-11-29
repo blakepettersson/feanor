@@ -125,8 +125,10 @@ func TestGitHubAPIMustBeHTTPS(t *testing.T) {
 		{"ftp://api.github.com", false},
 		{"api.github.com", false},
 	} {
-		o := serveOptions{getenv: tokens, transport: "http", addr: ":8080", providers: []string{"github"}, githubAPI: tc.api,
-			templateRefs: []string{"registry.test/acme/svc:1"}, allowUnsigned: true, resolveInterval: time.Minute}
+		o := serveOptions{
+			getenv: tokens, transport: "http", addr: ":8080", providers: []string{"github"}, githubAPI: tc.api,
+			templateRefs: []string{"registry.test/acme/svc:1"}, allowUnsigned: true, resolveInterval: time.Minute,
+		}
 		if err := o.validate(); (err == nil) != tc.ok {
 			t.Errorf("%s: err = %v, want ok=%v", tc.api, err, tc.ok)
 		}
@@ -664,14 +666,24 @@ func TestProviderSpecs(t *testing.T) {
 		wantErr string
 	}{
 		{"default", []string{"local"}, "", []providerSpec{{name: "local", kind: "local"}}, ""},
-		{"old single github flags still work", []string{"github"}, "acme",
-			[]providerSpec{{name: "github", kind: "github", org: "acme", api: "https://api.github.com", tokenEnv: "GITHUB_TOKEN"}}, ""},
-		{"several, named", []string{"local", "work=github,org=acme-internal,token-env=WORK_TOKEN", "github,org=acme"}, "",
+		{
+			"old single github flags still work",
+			[]string{"github"},
+			"acme",
+			[]providerSpec{{name: "github", kind: "github", org: "acme", api: "https://api.github.com", tokenEnv: "GITHUB_TOKEN"}},
+			"",
+		},
+		{
+			"several, named",
+			[]string{"local", "work=github,org=acme-internal,token-env=WORK_TOKEN", "github,org=acme"},
+			"",
 			[]providerSpec{
 				{name: "local", kind: "local"},
 				{name: "work", kind: "github", org: "acme-internal", api: "https://api.github.com", tokenEnv: "WORK_TOKEN"},
 				{name: "github", kind: "github", org: "acme", api: "https://api.github.com", tokenEnv: "GITHUB_TOKEN"},
-			}, ""},
+			},
+			"",
+		},
 		{"unknown kind", []string{"gitlab"}, "", nil, `unknown kind "gitlab"`},
 		{"bad name", []string{"Work=github"}, "", nil, "lowercase letters"},
 		{"duplicate name", []string{"github", "github,org=x"}, "", nil, "used twice"},
@@ -679,8 +691,13 @@ func TestProviderSpecs(t *testing.T) {
 		{"local takes no settings", []string{"local,root=/x"}, "", nil, "takes no settings"},
 		{"missing token", []string{"github,token-env=EMPTY_TOKEN"}, "", nil, "needs EMPTY_TOKEN set"},
 		{"plain http to a remote API", []string{"github,api=http://ghe.example.com"}, "", nil, "must be https"},
-		{"plain http on loopback is fine", []string{"github,api=http://127.0.0.1:9000"}, "",
-			[]providerSpec{{name: "github", kind: "github", api: "http://127.0.0.1:9000", tokenEnv: "GITHUB_TOKEN"}}, ""},
+		{
+			"plain http on loopback is fine",
+			[]string{"github,api=http://127.0.0.1:9000"},
+			"",
+			[]providerSpec{{name: "github", kind: "github", api: "http://127.0.0.1:9000", tokenEnv: "GITHUB_TOKEN"}},
+			"",
+		},
 	} {
 		o := serveOptions{getenv: tokens, providers: tc.flags, githubOrg: tc.org, githubAPI: "https://api.github.com"}
 		got, err := o.providerSpecs()
@@ -734,8 +751,10 @@ func TestLocalProviderOnlyOnLoopback(t *testing.T) {
 	} {
 		// Packages, so only the providers decide (a template directory has
 		// its own rule: TestTemplateDirectoryOnlyOnLoopback).
-		o := serveOptions{getenv: tokens, transport: tc.transport, addr: tc.addr, providers: tc.providers, allowNetLocal: tc.allow, githubAPI: "https://api.github.com",
-			templateRefs: []string{"registry.test/acme/svc:1"}, allowUnsigned: true, resolveInterval: time.Minute}
+		o := serveOptions{
+			getenv: tokens, transport: tc.transport, addr: tc.addr, providers: tc.providers, allowNetLocal: tc.allow, githubAPI: "https://api.github.com",
+			templateRefs: []string{"registry.test/acme/svc:1"}, allowUnsigned: true, resolveInterval: time.Minute,
+		}
 		err := o.validate()
 		if (err == nil) != tc.ok {
 			t.Errorf("%s %s %v allow=%v: err = %v, want ok=%v", tc.transport, tc.addr, tc.providers, tc.allow, err, tc.ok)
@@ -769,8 +788,10 @@ func TestTemplateDirectoryOnlyOnLoopback(t *testing.T) {
 		{"http", ":8080", true, false, true},   // packages: any address
 		{"stdio", ":8080", false, true, false}, // the flag is only for http
 	} {
-		o := serveOptions{getenv: tokens, transport: tc.transport, addr: tc.addr, providers: []string{"github"}, allowNetLocal: tc.allow,
-			githubAPI: "https://api.github.com", templatesDir: "./templates", resolveInterval: time.Minute}
+		o := serveOptions{
+			getenv: tokens, transport: tc.transport, addr: tc.addr, providers: []string{"github"}, allowNetLocal: tc.allow,
+			githubAPI: "https://api.github.com", templatesDir: "./templates", resolveInterval: time.Minute,
+		}
 		if tc.packages {
 			o.templateRefs, o.allowUnsigned = []string{"registry.test/acme/svc:1"}, true
 		}
@@ -791,8 +812,10 @@ func TestTemplateDirectoryOnlyOnLoopback(t *testing.T) {
 // rather than one the caller chose.
 func TestTemplateDirectoryRefusalNamesDefault(t *testing.T) {
 	for _, set := range []bool{false, true} {
-		o := serveOptions{getenv: tokens, transport: "http", addr: ":8080", providers: []string{"github"}, githubAPI: "https://api.github.com",
-			templatesDir: "./tpl", templatesSet: set}
+		o := serveOptions{
+			getenv: tokens, transport: "http", addr: ":8080", providers: []string{"github"}, githubAPI: "https://api.github.com",
+			templatesDir: "./tpl", templatesSet: set,
+		}
 		err := o.validate()
 		if err == nil {
 			t.Fatalf("set=%v: want refused", set)
@@ -818,8 +841,10 @@ func TestAddrMustBeHostPort(t *testing.T) {
 		{"http", ":8080", []string{"github"}, true},
 		{"stdio", "8080", []string{"local"}, true},
 	} {
-		o := serveOptions{getenv: tokens, transport: tc.transport, addr: tc.addr, providers: tc.providers, githubAPI: "https://api.github.com",
-			templateRefs: []string{"registry.test/acme/svc:1"}, allowUnsigned: true, resolveInterval: time.Minute}
+		o := serveOptions{
+			getenv: tokens, transport: tc.transport, addr: tc.addr, providers: tc.providers, githubAPI: "https://api.github.com",
+			templateRefs: []string{"registry.test/acme/svc:1"}, allowUnsigned: true, resolveInterval: time.Minute,
+		}
 		err := o.validate()
 		if (err == nil) != tc.ok {
 			t.Errorf("%s %s %v: err = %v, want ok=%v", tc.transport, tc.addr, tc.providers, err, tc.ok)
@@ -855,9 +880,11 @@ func TestClientProviderFlags(t *testing.T) {
 		{"client takes no settings", "http", []string{"client,ttl=1h"}, "https://feanor.corp.example", false, "--public-url, --delivery-ttl"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			o := serveOptions{transport: tc.transport, addr: "127.0.0.1:8080", providers: tc.providers, publicURL: tc.publicURL,
+			o := serveOptions{
+				transport: tc.transport, addr: "127.0.0.1:8080", providers: tc.providers, publicURL: tc.publicURL,
 				insecurePublic: tc.insecure, deliveryTTL: time.Hour, maxDeliveries: 10, draftTTL: time.Hour, githubAPI: "https://api.github.com",
-				deliverySet: tc.name == "delivery flags without a client provider"}
+				deliverySet: tc.name == "delivery flags without a client provider",
+			}
 			err := o.validate()
 			switch {
 			case tc.want == "" && err != nil:
@@ -1140,8 +1167,10 @@ func TestServeAllowedHost(t *testing.T) {
 		{"http", []string{"feanor:8080"}, false},
 		{"stdio", []string{"feanor"}, false},
 	} {
-		o := serveOptions{getenv: tokens, transport: tc.transport, addr: "127.0.0.1:8080", providers: []string{"github"}, allowedHosts: tc.hosts,
-			githubAPI: "https://api.github.com", templatesDir: "./templates", resolveInterval: time.Minute}
+		o := serveOptions{
+			getenv: tokens, transport: tc.transport, addr: "127.0.0.1:8080", providers: []string{"github"}, allowedHosts: tc.hosts,
+			githubAPI: "https://api.github.com", templatesDir: "./templates", resolveInterval: time.Minute,
+		}
 		if err := o.validate(); (err == nil) != tc.ok {
 			t.Errorf("%s %v: err = %v, want ok=%v", tc.transport, tc.hosts, err, tc.ok)
 		}

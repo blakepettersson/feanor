@@ -276,8 +276,10 @@ func observed(t *testing.T, id, name, owner, description, language string, topic
 	if len(topics) > 0 {
 		cs = append(cs, cl(catalog.FromGitHubRepo, catalog.AttrTopics, topics))
 	}
-	return catalog.Observation{ExternalID: "github.com:" + id, Namespace: "acme",
-		Sources: []string{catalog.FromGitHubRepo, catalog.FromGitHubCodeowners}, Claims: cs}
+	return catalog.Observation{
+		ExternalID: "github.com:" + id, Namespace: "acme",
+		Sources: []string{catalog.FromGitHubRepo, catalog.FromGitHubCodeowners}, Claims: cs,
+	}
 }
 
 // query and language filter alike in both stores: every word somewhere in

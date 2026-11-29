@@ -45,7 +45,7 @@ Dependency direction: `mcpserver` → `scaffold` → `templates`, `catalog`, `gi
 go mod tidy                 # first run: resolves and verifies deps, writes go.sum
 make test                   # go test ./... (hermetic: no Docker, network or Postgres)
 make test-e2e               # needs Docker: Postgres store tests and the full create flow through bin/feanor
-make lint                   # golangci-lint (.golangci.yml) over both modules; `make fmt` applies gofmt + goimports
+make lint                   # golangci-lint (.golangci.yml) over both modules; `make fmt` applies gofumpt + goimports
 make schema                 # regenerate templates/feanor.schema.json from templates.Manifest
 make secret-rules           # refresh internal/templatise/gitleaks.json from a gitleaks release (GITLEAKS_VERSION; needs Python 3.11+)
 make release-snapshot       # goreleaser (tools/go.mod, .goreleaser.yaml) into dist/ without publishing or signing; refuses an existing dist/. A v* tag releases (.github/workflows/release.yml): the bundled templates as signed packages plus packages.yaml, then the binaries

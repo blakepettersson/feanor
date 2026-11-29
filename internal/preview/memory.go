@@ -19,7 +19,7 @@ var _ Store = (*MemoryStore)(nil)
 // NewMemoryStore returns an empty store.
 func NewMemoryStore() *MemoryStore { return &MemoryStore{recs: map[string]Record{}} }
 
-func (m *MemoryStore) PutPreview(_ context.Context, r Record, now time.Time, max int) error {
+func (m *MemoryStore) PutPreview(_ context.Context, r Record, now time.Time, limit int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	recent := 0
@@ -31,7 +31,7 @@ func (m *MemoryStore) PutPreview(_ context.Context, r Record, now time.Time, max
 			recent++
 		}
 	}
-	if recent >= max {
+	if recent >= limit {
 		return ErrTooMany
 	}
 	r.Inputs = maps.Clone(r.Inputs)

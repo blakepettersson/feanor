@@ -110,6 +110,7 @@ type clock struct{ t time.Time }
 func (c *clock) now() time.Time          { return c.t }
 func (c *clock) advance(d time.Duration) { c.t = c.t.Add(d) }
 func newClock() *clock                   { return &clock{t: time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC)} }
+
 func mustNew(t *testing.T, o Options) testSource {
 	t.Helper()
 	o.AllowUnsigned = true

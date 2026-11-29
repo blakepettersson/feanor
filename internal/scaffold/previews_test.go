@@ -35,8 +35,10 @@ func TestStoredPreviewOnAnotherReplica(t *testing.T) {
 	if !preview.ValidID(pv.PreviewID) {
 		t.Fatalf("preview ID %q isn't a stored preview's", pv.PreviewID)
 	}
-	b := &Service{Templates: src, Catalog: store, Providers: map[string]gitprovider.Provider{"local": gitprovider.Local{Root: out}},
-		DefaultProvider: "local", Now: a.Now, Previews: shared}
+	b := &Service{
+		Templates: src, Catalog: store, Providers: map[string]gitprovider.Provider{"local": gitprovider.Local{Root: out}},
+		DefaultProvider: "local", Now: a.Now, Previews: shared,
+	}
 	if _, err := b.Create(ctx, who, pv.PreviewID); err != nil {
 		t.Fatalf("create on the other replica: %v", err)
 	}

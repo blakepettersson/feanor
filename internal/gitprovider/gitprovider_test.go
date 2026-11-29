@@ -45,7 +45,7 @@ func TestLocal(t *testing.T) {
 }
 
 // fakeGitHub records calls and answers the minimum the provider needs.
-func fakeGitHub(t *testing.T) (*httptest.Server, *[]string, *map[string]any) {
+func fakeGitHub(t *testing.T) (*httptest.Server, *[]string, *map[string]any) { //nolint:gocritic // ptrToRefParam: the handler assigns a new map, read through the pointer
 	t.Helper()
 	f := fakeGitHubWithGrants(t)
 	return f.srv, f.calls, f.tree
@@ -754,11 +754,13 @@ func TestLocalGitEnv(t *testing.T) {
 	in := []string{"PATH=/usr/bin", "GIT_DIR=/elsewhere.git", "GIT_EXEC_PATH=/opt/git", "GIT_CONFIG_PARAMETERS='core.hooksPath=/x'", "HOME=/home/dev", "GIT_ATTR_SOURCE=HEAD"}
 	before := slices.Clone(in)
 	env := localGitEnv(in)
-	want := []string{"PATH=/usr/bin", "HOME=/home/dev",
+	want := []string{
+		"PATH=/usr/bin", "HOME=/home/dev",
 		"GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_NOSYSTEM=1",
 		"GIT_AUTHOR_NAME=Feanor", "GIT_AUTHOR_EMAIL=feanor@localhost",
 		"GIT_COMMITTER_NAME=Feanor", "GIT_COMMITTER_EMAIL=feanor@localhost",
-		"GIT_ATTR_NOSYSTEM=1", "GIT_ATTR_SOURCE=" + emptyTree}
+		"GIT_ATTR_NOSYSTEM=1", "GIT_ATTR_SOURCE=" + emptyTree,
+	}
 	if !slices.Equal(env, want) {
 		t.Errorf("env = %q\nwant %q", env, want)
 	}
