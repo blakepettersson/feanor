@@ -207,14 +207,26 @@ func TestPV2PreviewWhileCurrent(t *testing.T) {
 	}
 }
 
-// fakePackages is a database follower serving revision rev, refusing
-// previews revoke says.
+// fakePackages is a database follower serving revision rev, having read
+// latest (rev when 0), refusing previews revoke says; unread when the
+// database couldn't be read.
 type fakePackages struct {
 	rev    int64
+	latest int64
+	unread bool
 	revoke func(preview.Record) error
 }
 
 func (f fakePackages) Revision() int64 { return f.rev }
+
+func (f fakePackages) Read() bool { return !f.unread }
+
+func (f fakePackages) Latest() int64 {
+	if f.latest != 0 {
+		return f.latest
+	}
+	return f.rev
+}
 
 func (f fakePackages) CheckPreview(_ context.Context, rec preview.Record) error {
 	if f.revoke != nil {
@@ -263,20 +275,64 @@ func TestListTemplatesDefaults(t *testing.T) {
 	older := newFS()
 	older["feanor.json"] = &fstest.MapFile{Data: []byte(strings.Replace(string(older["feanor.json"].Data), `"version": "1.0.0"`, `"version": "0.9.0"`, 1))}
 	src.builds = append([]fstest.MapFS{older}, src.builds...)
-	list, err := svc.ListTemplates(ctx)
+	l, err := svc.ListTemplates(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	list := l.Templates
 	if len(list) != 2 || list[0].Version != "1.0.0" || !list[0].Default || list[1].Default {
 		t.Fatalf("list = %+v; want 1.0.0 first as the default, 0.9.0 after", list)
 	}
 	svc.Templates = defaultingSource{mapSource: src, def: "0.9.0"}
-	list, err = svc.ListTemplates(ctx)
+	l, err = svc.ListTemplates(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list) != 2 || list[0].Version != "0.9.0" || !list[0].Default || list[1].Default {
+	if list = l.Templates; len(list) != 2 || list[0].Version != "0.9.0" || !list[0].Default || list[1].Default {
 		t.Errorf("list = %+v; want the source's default 0.9.0 first", list)
+	}
+}
+
+// list_templates reports the package list revision served in database mode,
+// and says why an empty list is empty there.
+func TestListTemplatesRevision(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name     string
+		packages PackageList
+		allowed  []string
+		revision int64
+		listed   int
+		note     string // a substring; "" wants no note
+		absent   string // a substring the note must not contain
+	}{
+		{name: "not database mode", listed: 1},
+		{name: "database mode", packages: fakePackages{rev: 7}, revision: 7, listed: 1},
+		{name: "no list yet", packages: fakePackages{}, allowed: []string{"other"}, note: "feanor packages import"},
+		{name: "database unreadable", packages: fakePackages{unread: true}, allowed: []string{"other"}, note: "can't read right now"},
+		{name: "nothing available", packages: fakePackages{rev: 3}, allowed: []string{"other"}, revision: 3, note: "Package list revision 3 is served, but none of its templates is available here: it may list none (feanor packages list"},
+		{name: "first list not yet published", packages: fakePackages{latest: 5}, allowed: []string{"other"}, note: "serves no package list yet and is taking up revision 5", absent: "feanor packages"},
+		{name: "refresh catching up", packages: fakePackages{rev: 3, latest: 6}, allowed: []string{"other"}, revision: 3, note: "serves package list revision 3 and is taking up revision 6", absent: "feanor packages"},
+		{name: "database unreadable, something listed", packages: fakePackages{unread: true}, listed: 1},
+		{name: "not database mode, nothing allowed", allowed: []string{"other"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _, _, _ := newService(t)
+			svc.Packages, svc.Allowed = tc.packages, tc.allowed
+			l, err := svc.ListTemplates(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if l.Revision != tc.revision || len(l.Templates) != tc.listed {
+				t.Errorf("revision %d with %d templates; want %d with %d", l.Revision, len(l.Templates), tc.revision, tc.listed)
+			}
+			if tc.note == "" && l.Note != "" || !strings.Contains(l.Note, tc.note) {
+				t.Errorf("note = %q; want one containing %q", l.Note, tc.note)
+			}
+			if tc.absent != "" && strings.Contains(l.Note, tc.absent) {
+				t.Errorf("note = %q; want one without %q", l.Note, tc.absent)
+			}
+		})
 	}
 }
 
@@ -295,6 +351,10 @@ type movingPackages struct{ rev int64 }
 func (m *movingPackages) Revision() int64 { return m.rev }
 
 func (m *movingPackages) CheckPreview(context.Context, preview.Record) error { return nil }
+
+func (m *movingPackages) Read() bool { return true }
+
+func (m *movingPackages) Latest() int64 { return m.rev }
 
 type movingSource struct {
 	*mapSource

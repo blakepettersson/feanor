@@ -103,6 +103,12 @@ func (s *Service) previews() preview.Store {
 type PackageList interface {
 	// Revision is the revision served now.
 	Revision() int64
+	// Read reports whether the database has been read: when not, a
+	// Latest of 0 means "unknown", not "no list".
+	Read() bool
+	// Latest is the latest revision read from the database, which Revision
+	// lags while the source's refresh catches up; 0 for no list.
+	Latest() int64
 	// CheckPreview refuses a preview whose version was revoked since.
 	CheckPreview(ctx context.Context, rec preview.Record) error
 }
@@ -232,11 +238,33 @@ func (s *Service) provider(name string) (string, gitprovider.Provider, error) {
 	return name, p, nil
 }
 
+// TemplateList is what ListTemplates returns.
+type TemplateList struct {
+	Templates []TemplateInfo
+	// Revision is the package list revision this replica serves, in
+	// database mode; 0 otherwise, while the database has no list, or until
+	// the source publishes its first list.
+	Revision int64
+	// Note says why database mode lists nothing, for the agent to pass on;
+	// "" whenever something is listed.
+	Note string
+}
+
 // ListTemplates returns the templates a user may choose from.
-func (s *Service) ListTemplates(ctx context.Context) ([]TemplateInfo, error) {
+func (s *Service) ListTemplates(ctx context.Context) (*TemplateList, error) {
 	all, err := s.Templates.List(ctx)
 	if err != nil {
 		return nil, err
+	}
+	// After the read, whose sync takes up the latest revision. It is read
+	// apart from the templates, so a revision published in between makes it
+	// newer than they are, until the next call; and the source publishes a
+	// revision before each of its builds has loaded. So it names the list
+	// being served, not a promise that each template shown is from it.
+	revision := s.revision()
+	read, latest := s.Packages == nil || s.Packages.Read(), revision
+	if s.Packages != nil {
+		latest = s.Packages.Latest()
 	}
 	out := make([]TemplateInfo, 0, len(all))
 	for _, t := range all {
@@ -267,7 +295,42 @@ func (s *Service) ListTemplates(ctx context.Context) ([]TemplateInfo, error) {
 		}
 		return 1
 	})
-	return out, nil
+	return &TemplateList{Templates: out, Revision: revision, Note: listNote(s.Packages != nil, read, revision, latest, len(out))}, nil
+}
+
+// listNote says why a database-mode list of listed templates is empty, or
+// "": an empty list alone reads as "no templates exist", when the list may
+// need seeding or still be loading. "No list" is judged from latest, the
+// revision read from the database, since revision (the one served) stays 0
+// until the source publishes the first list.
+func listNote(database, read bool, revision, latest int64, listed int) string {
+	switch {
+	case !database || listed > 0:
+		return ""
+	case !read:
+		return "This server serves the template package list in its database, which it can't read right now. " +
+			"Call list_templates again shortly; if it persists, tell the user the server's log says why."
+	case latest == 0:
+		return "This server serves the template package list in its database, which has no list yet. " +
+			"Tell the user an administrator must seed it (feanor packages import FILE) or add a template (feanor packages add REF)."
+	case revision < latest:
+		// Said apart from an empty list, so the numbers agree with
+		// package_list_revision and no one is sent to check a list that
+		// may well name templates.
+		served := "no package list yet"
+		if revision > 0 {
+			served = fmt.Sprintf("package list revision %d", revision)
+		}
+		return fmt.Sprintf("This server serves %s and is taking up revision %d, the latest. "+
+			"Call list_templates again once, shortly; if it is still empty, tell the user: none of its templates may be allowed on this server, or they failed to load (the server's log names packages that failed).", served, latest)
+	}
+	// A remove, or an import of an empty file, can leave a revision listing
+	// nothing, which the follower doesn't report, so that case is named
+	// alongside loading.
+	return fmt.Sprintf("Package list revision %d is served, but none of its templates is available here: "+
+		"it may list none (feanor packages list shows it; an administrator adds one with feanor packages add REF), "+
+		"or they may still be loading or have failed to load, or none is allowed on this server. "+
+		"Call list_templates again once, shortly; if it is still empty, tell the user (the server's log names packages that failed to load).", revision)
 }
 
 // isDefault reports whether t is what a bare name of its template gets: as

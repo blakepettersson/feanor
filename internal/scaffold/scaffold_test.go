@@ -248,9 +248,12 @@ func TestAllowList(t *testing.T) {
 	if _, err := svc.Preview(t.Context(), who, "svc", nil, PreviewOptions{}); !errors.Is(err, ErrNotAllowed) {
 		t.Fatalf("want ErrNotAllowed, got %v", err)
 	}
-	list, _ := svc.ListTemplates(t.Context())
-	if len(list) != 0 {
-		t.Errorf("allow-list not applied to ListTemplates: %v", list)
+	list, err := svc.ListTemplates(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Templates) != 0 || list.Note != "" {
+		t.Errorf("allow-list not applied to ListTemplates, or a note outside database mode: %+v", list)
 	}
 }
 
