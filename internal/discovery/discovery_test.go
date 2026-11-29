@@ -16,6 +16,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/blakepettersson/feanor/internal/catalog"
 )
 
@@ -182,9 +184,7 @@ func TestGitHubList(t *testing.T) {
 		all = append(all, obs...)
 		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	// Three pages of two; the fork and the node without an ID left out.
 	if got := fmt.Sprint(pages); got != "[[api] [secrets old] []]" || cost != 3 {
 		t.Errorf("pages = %s, cost %d", got, cost)
@@ -193,9 +193,7 @@ func TestGitHubList(t *testing.T) {
 		t.Errorf("Authorization = %q", f.auth[0])
 	}
 	p, _, err := catalog.ObserveProject(nil, nil, all[0], "prj_1", time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if p.ExternalID != "127.0.0.1:"+strings.Split(srv.URL, ":")[2]+":R_1" || p.Description != "The API" || p.Language != "Go" ||
 		!slices.Equal(p.Topics, []string{"payments"}) || p.Namespace != "acme" {
 		t.Errorf("api = %+v", p)
@@ -342,9 +340,7 @@ func (c stubConnector) List(_ context.Context, _ string, page func([]catalog.Obs
 func obs(t *testing.T, id, name string) catalog.Observation {
 	t.Helper()
 	o, err := observation("github.com", "acme", ghRepo{ID: id, Name: name, URL: "https://github.com/acme/" + name})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return o
 }
 

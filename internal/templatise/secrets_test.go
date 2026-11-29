@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // Fake credentials, put together at run time so this file never holds a
@@ -22,9 +24,7 @@ var (
 
 func TestSecretRulesCompile(t *testing.T) {
 	rs, err := rules()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if len(rs.Rules) < 200 {
 		t.Errorf("%d rules; the embedded gitleaks set has over 200", len(rs.Rules))
 	}
@@ -33,9 +33,7 @@ func TestSecretRulesCompile(t *testing.T) {
 func rulesFound(t *testing.T, files map[string]string) []string {
 	t.Helper()
 	found, err := FindSecrets(source(files))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var got []string
 	for _, s := range found {
 		got = append(got, s.Path+":"+s.Rule)
@@ -147,9 +145,7 @@ func TestAllowlists(t *testing.T) {
 			{Condition: "OR", Paths: []string{`^vendor/`}},
 		},
 	}}}
-	if err := rs.compile(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, rs.compile())
 	for _, tc := range []struct {
 		path, content string
 		found         bool
@@ -194,9 +190,7 @@ func TestBundledTemplatesHaveNoSecrets(t *testing.T) {
 	}
 	for _, dir := range matches {
 		src, err := Select(t.Context(), dir, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		found, err := FindSecrets(src)
 		if err != nil || len(found) > 0 {
 			t.Errorf("%s: %+v, %v", dir, found, err)

@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/blakepettersson/feanor/internal/catalog"
 )
 
@@ -99,9 +101,7 @@ func TestFilesQuery(t *testing.T) {
 func headClaim(t *testing.T, head string) catalog.Claim {
 	t.Helper()
 	c, err := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrHead, head)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return c
 }
 
@@ -171,9 +171,7 @@ func TestReadFilesSplitsOversizedBatch(t *testing.T) {
 	defer srv.Close()
 	gh := GitHub{ConnectorName: "github", API: srv.URL, Token: "tok", Orgs: []string{"acme"}, Sleep: noSleep}
 	got, err := gh.ReadFiles(t.Context(), "acme", repos)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	// 4 too large, then 2 read and 2 too large, then 1 read and 1 too large.
 	if f.fileRequests != 5 {
 		t.Errorf("%d requests, want 5 (no retries of an oversized response)", f.fileRequests)

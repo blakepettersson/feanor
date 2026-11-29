@@ -11,18 +11,16 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/blakepettersson/feanor/internal/templates"
 )
 
 func write(t *testing.T, dir, p, content string, mode os.FileMode) {
 	t.Helper()
 	full := filepath.Join(dir, p)
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(full, []byte(content), mode); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o755))
+	require.NoError(t, os.WriteFile(full, []byte(content), mode))
 }
 
 func gitIn(t *testing.T, dir string, args ...string) {
@@ -59,25 +57,17 @@ func TestSelectGit(t *testing.T) {
 	write(t, dir, "untracked.txt", "x", 0o644)
 	write(t, dir, ".feanor/answers.json", "{}", 0o644)
 	write(t, dir, "moved/x.txt", "x", 0o644)
-	if err := os.Symlink("main.go", filepath.Join(dir, "link.go")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Symlink("main.go", filepath.Join(dir, "link.go")))
 	gitIn(t, dir, "init", "-q")
 	gitIn(t, dir, "add", "main.go", "run.sh", "gone.txt", ".gitignore", "link.go", ".feanor/answers.json", "moved/x.txt")
-	if err := os.Remove(filepath.Join(dir, "gone.txt")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Remove(filepath.Join(dir, "gone.txt")))
 	// A tracked file whose directory is now a file can't be stat'ed: it is
 	// skipped with the error, not a reason to give up on the whole source.
-	if err := os.RemoveAll(filepath.Join(dir, "moved")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.RemoveAll(filepath.Join(dir, "moved")))
 	write(t, dir, "moved", "now a file", 0o644)
 
 	src, err := Select(t.Context(), dir, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if !src.Git {
 		t.Error("Git = false in a repository")
 	}
@@ -106,24 +96,18 @@ func TestSelectGit(t *testing.T) {
 	// A project inside a repository that tracks none of it is walked.
 	write(t, dir, "new/b.txt", "b", 0o644)
 	fresh, err := Select(t.Context(), filepath.Join(dir, "new"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if fresh.Git || !slices.Equal(paths(fresh), []string{"b.txt"}) {
 		t.Errorf("untracked subdirectory: git %v, %v", fresh.Git, paths(fresh))
 	}
 
 	// The index's mode, not the disk's, says whether a file is executable.
 	for p, mode := range map[string]os.FileMode{"run.sh": 0o644, "main.go": 0o755} {
-		if err := os.Remove(filepath.Join(dir, p)); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Remove(filepath.Join(dir, p)))
 		write(t, dir, p, string(src.Files[p].Content), mode)
 	}
 	again, err := Select(t.Context(), dir, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if !again.Files["run.sh"].Executable || again.Files["main.go"].Executable {
 		t.Errorf("index modes: run.sh %v, main.go %v", again.Files["run.sh"].Executable, again.Files["main.go"].Executable)
 	}
@@ -147,9 +131,7 @@ func TestSelectIgnoresRepoEnv(t *testing.T) {
 	t.Setenv("GIT_INDEX_FILE", filepath.Join(other, ".git", "index"))
 
 	src, err := Select(t.Context(), dir, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if !src.Git || !slices.Equal(paths(src), []string{"main.go"}) {
 		t.Errorf("git %v, files %v; want dir's own main.go", src.Git, paths(src))
 	}
@@ -164,9 +146,7 @@ func TestSelectWalk(t *testing.T) {
 	write(t, dir, ".DS_Store", "x", 0o644)
 	write(t, dir, ".feanor/answers.json", "{}", 0o644)
 	src, err := Select(t.Context(), dir, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if src.Git {
 		t.Error("Git = true outside a repository")
 	}
@@ -344,9 +324,7 @@ func TestPlan(t *testing.T) {
 		{path: "fifo", stat: stat{}},
 		{path: "under-a-file/x", mode: "100644", stat: stat{err: "lstat under-a-file/x: not a directory"}},
 	}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var read []string
 	for _, e := range p.read {
 		read = append(read, e.path+":"+strconv.FormatBool(e.stat.executable))
@@ -405,9 +383,7 @@ func TestPlanExclude(t *testing.T) {
 		{path: "scripts/download-cli.sh", stat: file},
 		{path: "scriptsfoo/keep.sh", stat: file},
 	}, []string{"personalize.sh", "docs/*.png", "docs/img", "scripts"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var read []string
 	for _, e := range p.read {
 		read = append(read, e.path)
@@ -450,9 +426,7 @@ func TestSelectWalkExcludedDir(t *testing.T) {
 	write(t, dir, "gen/deep/b.txt", "b", 0o644)
 	write(t, dir, "general.txt", "g", 0o644)
 	src, err := Select(t.Context(), dir, []string{"gen"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if got, want := paths(src), []string{"general.txt", "main.go"}; !slices.Equal(got, want) {
 		t.Errorf("files = %v, want %v", got, want)
 	}
@@ -471,9 +445,7 @@ func TestSelectExcludedAnswers(t *testing.T) {
 		want    bool
 	}{{nil, true}, {[]string{".feanor"}, false}} {
 		src, err := Select(t.Context(), dir, tc.exclude)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		if got := len(src.Answers) > 0; got != tc.want {
 			t.Errorf("exclude %v: answers read = %v, want %v", tc.exclude, got, tc.want)
 		}

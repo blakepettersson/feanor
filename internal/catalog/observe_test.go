@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // repo is GitHub's observation of one repository.
@@ -25,9 +27,7 @@ func TestObserveProject(t *testing.T) {
 	o := repo(t, "R_1", "billing", false, desc, topics)
 
 	p, cs, err := ObserveProject(nil, nil, o, "prj_new", t0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if p.ID != "prj_new" || p.Name != "billing" || p.Namespace != "acme" || p.ExternalID != "github.com:R_1" ||
 		p.Source != SourceDiscovered || p.Description != "Payments API" || strings.Join(p.Topics, ",") != "go,payments" ||
 		p.RepoURL != "https://github.com/acme/billing" || p.State != "" || !p.CreatedAt.Equal(t0) {
@@ -44,9 +44,7 @@ func TestObserveProject(t *testing.T) {
 	mine, _ = ReplaceClaims(nil, FromFeanor, mine, t0)
 	renamed := repo(t, "R_1", "billing-api", true)
 	p, cs, err = ObserveProject(&created, mine, renamed, "unused", t1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if p.ID != "prj_1" || p.Source != SourceFeanor || p.Owner != "payments" || p.Name != "billing-api" || p.State != StateArchived || p.Description != "" {
 		t.Errorf("matched project = %+v", p)
 	}
@@ -120,20 +118,14 @@ func TestMemoryStoreObserve(t *testing.T) {
 	ctx := t.Context()
 	s := NewMemoryStore()
 	s.Now = func() time.Time { return t0 }
-	if err := s.PutProject(ctx, Project{ID: "prj_mine", Name: "billing", Owner: "payments", RepoURL: "https://github.com/acme/Billing/", Source: SourceFeanor}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.PutProject(ctx, Project{ID: "prj_mine", Name: "billing", Owner: "payments", RepoURL: "https://github.com/acme/Billing/", Source: SourceFeanor}))
 	expires := t0.Add(time.Hour)
-	if err := s.PutProject(ctx, Project{ID: "prj_draft", Name: "ledger", Owner: "payments", State: StateClient, DraftExpiresAt: &expires}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.PutProject(ctx, Project{ID: "prj_draft", Name: "ledger", Owner: "payments", State: StateClient, DraftExpiresAt: &expires}))
 	scan := func(start time.Time, complete bool, page ...Observation) []Skipped {
 		t.Helper()
 		res, err := s.Observe(ctx, page, start)
 		skipped := res.Skipped
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		if _, err := s.FinishScan(ctx, Scan{Connector: "github", Namespace: "acme", Source: FromGitHubRepo, StartedAt: start, FinishedAt: start, Complete: complete}); err != nil {
 			t.Fatal(err)
 		}
@@ -181,9 +173,7 @@ func TestMemoryStoreGoneScope(t *testing.T) {
 	finish := func(start time.Time, prefix string) int {
 		t.Helper()
 		n, err := s.FinishScan(ctx, Scan{Connector: prefix, Namespace: "acme", Source: FromGitHubRepo, StartedAt: start, FinishedAt: start, Complete: true, ExternalIDPrefix: prefix})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return n
 	}
 	if _, err := s.Observe(ctx, []Observation{repo(t, "R_1", "api", false), repo(t, "R_2", "web", false), ghe}, t0); err != nil {
@@ -227,9 +217,7 @@ func TestMemoryStoreAbsorbsOwnRepository(t *testing.T) {
 	if all, _ := s.ListProjects(ctx, Filter{}); len(all) != 1 || all[0].ExternalID != "github.com:R_1" {
 		t.Fatalf("after a failed put: %+v", all)
 	}
-	if err := s.PutProject(ctx, created); err != nil {
-		t.Fatalf("registering the repository discovery saw first: %v", err)
-	}
+	require.NoError(t, s.PutProject(ctx, created), "registering the repository discovery saw first")
 	all, _ := s.ListProjects(ctx, Filter{})
 	if len(all) != 1 || all[0].ID != "prj_mine" || all[0].ExternalID != "github.com:R_1" || all[0].Namespace != "acme" ||
 		all[0].Source != SourceFeanor || all[0].Description != "Payments" || all[0].Owner != "team-pay" {
@@ -326,9 +314,7 @@ func TestObserveProjectSources(t *testing.T) {
 	o := repo(t, "R_1", "billing", false, owner, tmpl)
 	o.Sources = []string{FromGitHubRepo, FromGitHubCodeowners, FromGitHubAnswers}
 	p, cs, err := ObserveProject(nil, nil, o, "prj_1", t0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if p.Owner != "payments" || p.TemplateName != "go-service" {
 		t.Fatalf("project = %+v", p)
 	}
@@ -336,9 +322,7 @@ func TestObserveProjectSources(t *testing.T) {
 	next := repo(t, "R_1", "billing", false)
 	next.Sources = []string{FromGitHubRepo, FromGitHubCodeowners}
 	p, cs, err = ObserveProject(&p, cs, next, "prj_1", t1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if got := attributes(cs); got != "archived(github.repo) name(github.repo) repo_url(github.repo) template(github.answers)" {
 		t.Errorf("claims = %s", got)
 	}
@@ -364,9 +348,7 @@ func TestMemoryStoreClaimsDraft(t *testing.T) {
 		{ID: "prj_ledger", Name: "ledger", Owner: "payments", TemplateName: "go-service", TemplateVersion: "1.0.0", TemplateDigest: "sha256:ab", Inputs: inputs, Source: SourceFeanor, State: StateClient, DraftExpiresAt: &expires},
 		{ID: "prj_audit", Name: "audit", Owner: "payments", TemplateName: "go-service", TemplateVersion: "1.0.0", TemplateDigest: "sha256:ab", Inputs: inputs, Source: SourceFeanor, State: StateClient, DraftExpiresAt: &expires},
 	} {
-		if err := s.PutProject(ctx, d); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, s.PutProject(ctx, d))
 	}
 	pushed := func(id, name string, in map[string]any) Observation {
 		o := repo(t, id, name, false, claim(t, FromGitHubAnswers, AttrTemplate, TemplateClaim{Name: "go-service", Version: "1.0.0", Digest: "sha256:ab", Inputs: in}))
@@ -374,9 +356,7 @@ func TestMemoryStoreClaimsDraft(t *testing.T) {
 		return o
 	}
 	res, err := s.Observe(ctx, []Observation{pushed("R_1", "ledger", inputs), pushed("R_2", "audit", map[string]any{"name": "other"})}, t1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if len(res.Linked) != 1 || res.Linked[0].ID != "prj_ledger" || len(res.Skipped) != 1 || res.Skipped[0].Name != "audit" {
 		t.Fatalf("result = %+v", res)
 	}

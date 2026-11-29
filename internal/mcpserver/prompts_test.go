@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -63,9 +65,7 @@ func TestTemplatisePromptServed(t *testing.T) {
 		t.Fatal(err)
 	}
 	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(t.Context(), ct, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer func() { _ = cs.Close() }()
 
 	list, err := cs.ListPrompts(t.Context(), nil)
@@ -105,9 +105,7 @@ func TestTemplatiseInstructionsTool(t *testing.T) {
 		t.Fatal(err)
 	}
 	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(t.Context(), ct, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer func() { _ = cs.Close() }()
 
 	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "templatise_instructions", Arguments: map[string]any{"source": "~/src/ledger", "name": "ledger-svc"}})

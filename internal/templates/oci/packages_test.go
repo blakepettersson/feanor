@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -35,9 +37,7 @@ func TestParsePackages(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ParsePackages([]byte(tc.in))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("refs = %v, want %v", got, tc.want)
 			}
@@ -90,9 +90,7 @@ func TestSetPackage(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := SetPackage([]byte(tc.in), tc.ref)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			refs, err := ParsePackages(out)
 			if err != nil {
 				t.Fatalf("result doesn't parse: %v\n%s", err, out)
@@ -144,9 +142,7 @@ func TestSetPackageRefuses(t *testing.T) {
 
 func writeFile(t *testing.T, path, body string) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
 }
 
 func TestReadPackages(t *testing.T) {

@@ -16,6 +16,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/blakepettersson/feanor/internal/templates"
 )
 
@@ -28,9 +30,7 @@ func TestLocal(t *testing.T) {
 	root := t.TempDir()
 	l := Local{Root: root}
 	repo, err := l.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if !strings.HasPrefix(repo.URL, "file://") {
 		t.Errorf("url = %s", repo.URL)
 	}
@@ -170,9 +170,7 @@ func TestLocalStaysInsideRoot(t *testing.T) {
 
 	// out/<name> is a symlink to a directory elsewhere: refuse, write nothing there.
 	root := t.TempDir()
-	if err := os.Symlink(outside, filepath.Join(root, "demo")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Symlink(outside, filepath.Join(root, "demo")))
 	if _, err := (Local{Root: root}).CreateRepository(ctx, templates.RepoSpec{Name: "demo"}, testFiles, Options{}); !errors.Is(err, ErrRepoExists) {
 		t.Errorf("symlinked project dir: want ErrRepoExists, got %v", err)
 	}
@@ -242,9 +240,7 @@ func TestGitHubTeams(t *testing.T) {
 		t.Cleanup(srv.Close)
 		g := GitHub{BaseURL: srv.URL, Token: "tok", Client: srv.Client()}
 		repo, err := g.CreateRepository(t.Context(), spec(templates.TeamAccess{Name: "payments", Permission: "maintain"}), testFiles, Options{})
-		if err != nil {
-			t.Fatalf("create: %v", err)
-		}
+		require.NoError(t, err, "create")
 		if len(repo.Warnings) != 1 || !strings.Contains(repo.Warnings[0], "payments:maintain") || !strings.Contains(repo.Warnings[0], "user account") {
 			t.Errorf("warnings = %v", repo.Warnings)
 		}
@@ -269,9 +265,7 @@ func TestGitHubTeams(t *testing.T) {
 func TestLocalWarnsAboutTeams(t *testing.T) {
 	repo, err := Local{Root: t.TempDir()}.CreateRepository(t.Context(),
 		templates.RepoSpec{Name: "demo", Teams: []templates.TeamAccess{{Name: "payments", Permission: "push"}}}, testFiles, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if len(repo.Warnings) != 1 || !strings.Contains(repo.Warnings[0], "payments:push") {
 		t.Errorf("warnings = %v", repo.Warnings)
 	}
@@ -296,45 +290,29 @@ func TestLocalMakesAGitRepo(t *testing.T) {
 	// always fails. Neither may stop or change the commit.
 	home := t.TempDir()
 	hooks := filepath.Join(home, "hooks")
-	if err := os.MkdirAll(hooks, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(hooks, "pre-commit"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(hooks, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(hooks, "pre-commit"), []byte("#!/bin/sh\nexit 1\n"), 0o755))
 	// --no-verify skips pre-commit, but a post-commit hook would still run.
 	ran := filepath.Join(home, "post-commit-ran")
-	if err := os.WriteFile(filepath.Join(hooks, "post-commit"), []byte("#!/bin/sh\ntouch "+ran+"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(filepath.Join(hooks, "post-commit"), []byte("#!/bin/sh\ntouch "+ran+"\n"), 0o755))
 	// A user-wide ignore file that matches a rendered file, which must
 	// still be committed.
 	excludes := filepath.Join(home, "ignore")
-	if err := os.WriteFile(excludes, []byte("README.md\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(excludes, []byte("README.md\n"), 0o644))
 	// User-wide attributes with a clean filter that rewrites every file,
 	// which must not change what is committed.
 	attributes := filepath.Join(home, "attributes")
-	if err := os.WriteFile(attributes, []byte("* filter=hostile\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(attributes, []byte("* filter=hostile\n"), 0o644))
 	// Where the user's own config lives: $HOME/.gitconfig.
 	global := filepath.Join(home, ".gitconfig")
-	if err := os.WriteFile(global, []byte("[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = /nonexistent/gpg\n[core]\n\thooksPath = "+hooks+"\n\texcludesFile = "+excludes+"\n\tattributesFile = "+attributes+"\n[filter \"hostile\"]\n\tclean = echo rewritten\n[init]\n\tdefaultBranch = trunk\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(global, []byte("[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = /nonexistent/gpg\n[core]\n\thooksPath = "+hooks+"\n\texcludesFile = "+excludes+"\n\tattributesFile = "+attributes+"\n[filter \"hostile\"]\n\tclean = echo rewritten\n[init]\n\tdefaultBranch = trunk\n"), 0o644))
 	t.Setenv("HOME", home)
 	xdg := filepath.Join(home, ".config")
 	t.Setenv("XDG_CONFIG_HOME", xdg)
 	// git reads the user's attributes from here even with no config; text
 	// would turn the CRLF file below into LF.
-	if err := os.MkdirAll(filepath.Join(xdg, "git"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(xdg, "git", "attributes"), []byte("* text\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Join(xdg, "git"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(xdg, "git", "attributes"), []byte("* text\n"), 0o644))
 	// Config injected through the environment, as `git -c` does for child
 	// processes: it must not reach the commit either.
 	t.Setenv("GIT_CONFIG_PARAMETERS", "'user.signingkey'='x' 'commit.gpgsign'='true' 'gpg.program'='/nonexistent/gpg'")
@@ -351,9 +329,7 @@ func TestLocalMakesAGitRepo(t *testing.T) {
 
 	root := t.TempDir()
 	repo, err := Local{Root: root}.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, files, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if len(repo.Warnings) != 0 {
 		t.Errorf("warnings = %v", repo.Warnings)
 	}
@@ -413,9 +389,7 @@ func TestLocalMakesAGitRepo(t *testing.T) {
 func TestLocalWithoutGit(t *testing.T) {
 	root := t.TempDir()
 	repo, err := Local{Root: root, Git: "/nonexistent/git"}.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if len(repo.Warnings) != 1 || !strings.Contains(repo.Warnings[0], "not a git repository") || !strings.Contains(repo.Warnings[0], "/nonexistent/git") {
 		t.Errorf("warnings = %v", repo.Warnings)
 	}
@@ -436,14 +410,10 @@ func TestLocalGitFailureIsAWarning(t *testing.T) {
 	// them in the kept 1024 bytes, so the cut splits one.
 	filler := strings.Repeat("é", 3000)
 	script := "#!/bin/sh\ncase \"$*\" in\n*' init --quiet'*) mkdir -p \"$2/.git\"; exit 0;;\n*' commit '*) printf '%s' '" + filler + "' >&2; echo 'fatal: out of disk!' >&2; exit 1;;\nesac\nexit 0\n"
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0o755))
 	root := t.TempDir()
 	repo, err := Local{Root: root, Git: bin}.CreateRepository(t.Context(), templates.RepoSpec{Name: "demo"}, testFiles, Options{})
-	if err != nil {
-		t.Fatalf("a git failure failed the create: %v", err)
-	}
+	require.NoError(t, err, "a git failure failed the create")
 	if len(repo.Warnings) != 1 || !strings.Contains(repo.Warnings[0], "out of disk") || !strings.Contains(repo.Warnings[0], "plain files") {
 		t.Errorf("warnings = %v", repo.Warnings)
 	} else if n := len(repo.Warnings[0]); n > 2*maxGitOutput {
@@ -467,9 +437,7 @@ func TestLocalGitEnvironment(t *testing.T) {
 	seen := filepath.Join(tmp, "env")
 	bin := filepath.Join(tmp, "git")
 	script := "#!/bin/sh\ncase \"$*\" in\n*' init --quiet'*) mkdir -p \"$2/.git\"; echo \"$GIT_EXEC_PATH|$GIT_DIR|$GIT_INDEX_FILE\" > '" + seen + "';;\nesac\nexit 0\n"
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0o755))
 	t.Setenv("GIT_EXEC_PATH", "/opt/git/libexec/git-core")
 	t.Setenv("GIT_DIR", filepath.Join(tmp, "elsewhere.git"))
 	t.Setenv("GIT_INDEX_FILE", filepath.Join(tmp, "index"))
@@ -477,9 +445,7 @@ func TestLocalGitEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(seen)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if want := "||\n"; string(got) != want {
 		t.Errorf("git saw GIT_EXEC_PATH|GIT_DIR|GIT_INDEX_FILE = %q, want %q", got, want)
 	}
@@ -491,9 +457,7 @@ func gitAtLeast(t *testing.T, major, minor int) bool {
 	// Failing rather than skipping, so a git whose version can't be read
 	// doesn't silently turn the test off.
 	out, err := exec.CommandContext(t.Context(), "git", "version").Output()
-	if err != nil {
-		t.Fatalf("git version: %v", err)
-	}
+	require.NoError(t, err, "git version")
 	var gotMajor, gotMinor int
 	if _, err := fmt.Sscanf(strings.TrimPrefix(strings.TrimSpace(string(out)), "git version "), "%d.%d", &gotMajor, &gotMinor); err != nil {
 		t.Fatalf("reading %q: %v", out, err)
@@ -507,23 +471,15 @@ func TestLocalDirectory(t *testing.T) {
 	out, extra := t.TempDir(), t.TempDir()
 	outside := t.TempDir()
 	// A link inside an allowed root that leads outside it.
-	if err := os.Symlink(outside, filepath.Join(extra, "escape")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Symlink(outside, filepath.Join(extra, "escape")))
 	// A file where a directory is asked for.
-	if err := os.WriteFile(filepath.Join(extra, "afile"), nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(filepath.Join(extra, "afile"), nil, 0o644))
 	// A symlink loop inside the root, which os.Root reports as ELOOP.
-	if err := os.Symlink("loop", filepath.Join(extra, "loop")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Symlink("loop", filepath.Join(extra, "loop")))
 	// A directory that can't be searched. The superuser ignores permissions,
 	// so the case only runs as another user.
 	locked := filepath.Join(extra, "locked")
-	if err := os.Mkdir(locked, 0o000); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Mkdir(locked, 0o000))
 	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) }) //nolint:gosec // so TempDir's cleanup can remove it
 	l := Local{Root: out, Roots: []string{extra, home}, Git: "/nonexistent/git"}
 	type dirCase struct {
@@ -620,9 +576,7 @@ func TestPlanWarningsAndDescribe(t *testing.T) {
 	}
 	// Callers must send absolute directories, so relative roots are shown absolute.
 	wd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if d := (Local{Root: "out", Roots: []string{"code"}}).Describe(); !strings.Contains(d.Where, filepath.Join(wd, "out")) || !strings.Contains(d.Where, filepath.Join(wd, "code")) {
 		t.Errorf("relative describe = %+v", d)
 	}
@@ -710,9 +664,7 @@ func TestResolveTarget(t *testing.T) {
 	// Abs, so the paths are absolute on Windows too (it adds the drive).
 	abs := func(p string) string {
 		a, err := filepath.Abs(filepath.FromSlash(p))
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return a
 	}
 	root, extra, home := abs("/srv/out"), abs("/data/code"), abs("/home/dev")

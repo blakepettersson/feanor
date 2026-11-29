@@ -14,6 +14,8 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/Masterminds/sprig/v3"
 )
 
@@ -45,9 +47,7 @@ func testFS() fstest.MapFS {
 func mustLoad(t *testing.T, fsys fstest.MapFS) *Template {
 	t.Helper()
 	tpl, err := Load(fsys)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
+	require.NoError(t, err, "Load")
 	return tpl
 }
 
@@ -62,9 +62,7 @@ func files(r *Rendered) map[string]File {
 func TestRender(t *testing.T) {
 	tpl := mustLoad(t, testFS())
 	r, err := Render(tpl, map[string]any{"name": "billing", "owner": "team-pay"}, nil)
-	if err != nil {
-		t.Fatalf("Render: %v", err)
-	}
+	require.NoError(t, err, "Render")
 	got := files(r)
 
 	if s := string(got["README.md"].Content); s != "# billing\nOwned by team-pay on port 8080.\n" {
@@ -90,9 +88,7 @@ func TestRender(t *testing.T) {
 	}
 
 	var a Answers
-	if err := json.Unmarshal(got[AnswersPath].Content, &a); err != nil {
-		t.Fatalf("answers: %v", err)
-	}
+	require.NoError(t, json.Unmarshal(got[AnswersPath].Content, &a), "answers")
 	if a.Template != "svc" || a.Digest != tpl.Digest || a.Inputs["owner"] != "team-pay" {
 		t.Errorf("answers = %+v", a)
 	}
@@ -101,9 +97,7 @@ func TestRender(t *testing.T) {
 func TestRenderCondition(t *testing.T) {
 	tpl := mustLoad(t, testFS())
 	r, err := Render(tpl, map[string]any{"name": "billing", "owner": "x", "with_docker": false}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if _, ok := files(r)["Dockerfile"]; ok {
 		t.Errorf("Dockerfile should be skipped when with_docker=false")
 	}
@@ -152,9 +146,7 @@ func TestCoercion(t *testing.T) {
 	got, err := tpl.Manifest.ResolveInputs(map[string]any{
 		"name": "ok-name", "owner": "o", "port": float64(9000), "with_docker": "false",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if got["port"] != 9000 || got["with_docker"] != false {
 		t.Errorf("coercion failed: %v", got)
 	}
@@ -273,9 +265,7 @@ func keys(m map[string]File) []string {
 
 func TestOptionalEnum(t *testing.T) {
 	m, err := ParseManifest([]byte(`{"name":"x","version":"1","inputs":[{"name":"tier","type":"string","enum":["gold","silver"]}],"repo":{"name":"x"}}`))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, tc := range []struct {
 		given   map[string]any
 		wantErr bool
@@ -302,13 +292,9 @@ func TestDirSourceMultipleVersions(t *testing.T) {
 	root := t.TempDir()
 	for dir, ver := range map[string]string{"a": "1.0.0", "b": "2.0.0", "c": "1.10.0", "d": "3.0.0-rc.1"} {
 		files := filepath.Join(root, dir, FilesDir)
-		if err := os.MkdirAll(files, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.MkdirAll(files, 0o755))
 		mf := `{"name":"svc","version":"` + ver + `","repo":{"name":"x"}}`
-		if err := os.WriteFile(filepath.Join(root, dir, ManifestFile), []byte(mf), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(filepath.Join(root, dir, ManifestFile), []byte(mf), 0o644))
 	}
 	src := DirSource{Root: root}
 	for _, tc := range []struct {
@@ -342,23 +328,15 @@ func TestDirSourceGetByDigest(t *testing.T) {
 		"svc2":  `{"name":"svc","version":"2.0.0","repo":{"name":"x"}}`,
 		"other": `{"name":"other","version":"1.0.0","repo":{"name":"x"}}`,
 	} {
-		if err := os.MkdirAll(filepath.Join(root, dir, FilesDir), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(root, dir, ManifestFile), []byte(mf), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.MkdirAll(filepath.Join(root, dir, FilesDir), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, dir, ManifestFile), []byte(mf), 0o644))
 	}
 	src := DirSource{Root: root}
 	ctx := t.Context()
 	old, err := src.Get(ctx, "svc@1.0.0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	other, err := src.Get(ctx, "other")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, tc := range []struct {
 		ref, wantVersion string // wantVersion "" = not found
 	}{
@@ -388,13 +366,9 @@ func TestDirSourceGetByDigest(t *testing.T) {
 func TestDirSourceReportsLoadErrors(t *testing.T) {
 	root := t.TempDir()
 	for dir, ver := range map[string]string{"good": "1.0.0", "bad": "2024.06"} {
-		if err := os.MkdirAll(filepath.Join(root, dir, FilesDir), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.MkdirAll(filepath.Join(root, dir, FilesDir), 0o755))
 		mf := `{"name":"` + dir + `","version":"` + ver + `","repo":{"name":"x"}}`
-		if err := os.WriteFile(filepath.Join(root, dir, ManifestFile), []byte(mf), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(filepath.Join(root, dir, ManifestFile), []byte(mf), 0o644))
 	}
 	src := DirSource{Root: root}
 	all, err := src.List(t.Context())
@@ -467,25 +441,19 @@ func TestGitPathRejected(t *testing.T) {
 // writeTemplate writes a minimal valid template into dir.
 func writeTemplate(t *testing.T, dir, readme string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Join(dir, FilesDir), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, FilesDir), 0o755))
 	files := map[string]string{
 		ManifestFile:                         `{"name":"svc","version":"1.0.0","repo":{"name":"x"}}`,
 		filepath.Join(FilesDir, "README.md"): readme,
 	}
 	for name, content := range files {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644))
 	}
 }
 
 func TestDirSourceRejectsSymlinks(t *testing.T) {
 	outside := t.TempDir()
-	if err := os.WriteFile(filepath.Join(outside, "secret"), []byte("s3cr3t"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "secret"), []byte("s3cr3t"), 0o600))
 	for _, tc := range []struct {
 		name, link string // link is created at <template>/files/<name> pointing at tc.link
 	}{
@@ -495,9 +463,7 @@ func TestDirSourceRejectsSymlinks(t *testing.T) {
 		root := t.TempDir()
 		dir := filepath.Join(root, "svc")
 		writeTemplate(t, dir, "# x\n")
-		if err := os.Symlink(tc.link, filepath.Join(dir, FilesDir, tc.name)); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Symlink(tc.link, filepath.Join(dir, FilesDir, tc.name)))
 		_, err := DirSource{Root: root}.Get(t.Context(), "svc")
 		if err == nil || !strings.Contains(err.Error(), "symlinks are not allowed") {
 			t.Errorf("%s: want symlink error, got %v", tc.name, err)
@@ -512,16 +478,10 @@ func TestDirSourceSnapshot(t *testing.T) {
 	dir := filepath.Join(root, "svc")
 	writeTemplate(t, dir, "original\n")
 	tpl, err := DirSource{Root: root}.Get(t.Context(), "svc")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, FilesDir, "README.md"), []byte("changed\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, FilesDir, "README.md"), []byte("changed\n"), 0o644))
 	r, err := Render(tpl, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, f := range r.Files {
 		if f.Path == "README.md" && string(f.Content) != "original\n" {
 			t.Errorf("rendered %q from disk, want the loaded snapshot", f.Content)
@@ -551,9 +511,7 @@ conditions:
 	var got []string
 	for _, src := range []string{yamlManifest, jsonManifest} {
 		m, err := ParseManifest([]byte(src))
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		b, _ := json.Marshal(m)
 		got = append(got, string(b))
 	}
@@ -623,9 +581,7 @@ func TestCheck(t *testing.T) {
 			}
 			err := Check(mustLoad(t, fsys), nil)
 			if tc.want == nil {
-				if err != nil {
-					t.Fatalf("unexpected error: %v", err)
-				}
+				require.NoError(t, err, "unexpected error")
 				return
 			}
 			for _, w := range tc.want {
@@ -782,9 +738,7 @@ func TestCheckSamplesAreRealInputs(t *testing.T) {
 
 func TestFeanorYmlIsReported(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "feanor.yml"), []byte("name: x\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "feanor.yml"), []byte("name: x\n"), 0o644))
 	if !HasManifest(dir) {
 		t.Error("a directory with feanor.yml should be treated as a (broken) template")
 	}
@@ -883,9 +837,7 @@ func TestQuoteHintOnlyForText(t *testing.T) {
 func TestPreRenameManifestsAreReported(t *testing.T) {
 	for _, name := range []string{"forge.yaml", "forge.json", "forge.yml"} {
 		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("name: x\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("name: x\n"), 0o644))
 		if !HasManifest(dir) {
 			t.Errorf("%s: should be treated as a (broken) template, so its error is shown", name)
 		}
@@ -896,13 +848,9 @@ func TestPreRenameManifestsAreReported(t *testing.T) {
 	// A current manifest wins over a stray old one.
 	dir := t.TempDir()
 	for name, body := range map[string]string{"forge.yaml": "unrelated: true\n", "feanor.json": `{"name":"x","version":"1.0.0","repo":{"name":"x"}}`} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644))
 	}
-	if err := os.MkdirAll(filepath.Join(dir, FilesDir), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, FilesDir), 0o755))
 	if _, err := LoadDir(dir); err != nil {
 		t.Errorf("feanor.json beside a stray forge.yaml: %v", err)
 	}
@@ -968,9 +916,7 @@ func TestRepoTeams(t *testing.T) {
 		"feanor.yaml": {Data: []byte("name: svc\nversion: 1.0.0\ninputs:\n  - {name: owner, required: true, example: payments}\nrepo:\n  name: x\n  teams: [{name: \"{{ .owner }} team\", permission: push}]\n")},
 		"files/a.txt": {Data: []byte("a")},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if err := Check(tpl, nil); err == nil || !strings.Contains(err.Error(), "not a GitHub team slug") {
 		t.Errorf("Check: %v", err)
 	}
@@ -1042,9 +988,7 @@ func TestFuncs(t *testing.T) {
 // what would add an owner there.
 func TestGoServiceModulePrefix(t *testing.T) {
 	tpl, err := LoadDir(filepath.Join("..", "..", "templates", "go-service"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	in := func(prefix string) map[string]any {
 		return map[string]any{"name": "billing-api", "owner": "payments", "module_prefix": prefix}
 	}

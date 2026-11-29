@@ -7,6 +7,8 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/blakepettersson/feanor/internal/templates"
 )
 
@@ -19,9 +21,7 @@ func TestSamples(t *testing.T) {
 
 	// A made-up string sample holds no digits, so a small int stays checkable.
 	sv, err := Samples(m, map[string]any{"name": "billing-api", "replicas": "3", "port": "8080"}, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	want := []Value{
 		{Input: "name", Original: "billing-api", Sample: "zq-name-id"},
 		{Input: "replicas", Original: "3", Sample: "4"},
@@ -80,9 +80,7 @@ func TestCheck(t *testing.T) {
 		"files/README.md.tmpl": {Data: []byte("# {{ .name }}\nBillingApi client\n")},
 		"files/run.sh":         {Data: []byte("#!/bin/sh\n"), Mode: 0o755},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	src := &Source{Git: true, Files: map[string]File{
 		"README.md": {Content: []byte("# billing-api\nBillingApi client\n")},
 		"run.sh":    {Content: []byte("#!/bin/sh\n"), Executable: true},
@@ -96,9 +94,7 @@ func TestCheck(t *testing.T) {
 		return p.Check(src), nil
 	}
 	rep, err := check(tpl, Options{Given: map[string]any{"name": "billing-api"}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if !rep.RoundTrip.OK() || !rep.Git || len(rep.Skipped) != 1 {
 		t.Errorf("round trip = %+v, git %v, skipped %v", rep.RoundTrip, rep.Git, rep.Skipped)
 	}
@@ -120,9 +116,7 @@ func TestCheck(t *testing.T) {
 		"feanor.yaml":     {Data: []byte("name: svc\nversion: 0.1.0\nrepo: {name: x}\ninputs:\n  - {name: name, type: string, pattern: '^[a-z]+$'}\n")},
 		"files/README.md": {Data: []byte("x")},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if _, err := Prepare(strict, Options{Given: map[string]any{"name": "billing"}}); err == nil || !strings.Contains(err.Error(), "pass --sample") {
 		t.Errorf("pattern rejects the sample: %v", err)
 	}

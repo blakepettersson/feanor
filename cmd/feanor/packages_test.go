@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/opencontainers/go-digest"
 
 	"github.com/blakepettersson/feanor/internal/templates/oci"
@@ -35,18 +37,14 @@ func newPackageCLI(store packagelist.Store) (packageCLI, *bytes.Buffer, *bytes.B
 func packagesFile(t *testing.T, s string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "packages.yaml")
-	if err := os.WriteFile(path, []byte(s), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(s), 0o600))
 	return path
 }
 
 func latest(t *testing.T, s packagelist.Store) packagelist.Revision {
 	t.Helper()
 	r, err := s.Latest(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return r
 }
 
@@ -55,9 +53,7 @@ func TestPackagesImport(t *testing.T) {
 	store := &packagelist.MemoryStore{}
 	p, out, errOut := newPackageCLI(store)
 	file := packagesFile(t, "packages:\n  - ref: "+pkgRepo+"web:1.0.0\n  - ref: "+pkgRepo+"api:2.0.0\n")
-	if err := p.importFile(ctx, file, false); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.importFile(ctx, file, false))
 	r := latest(t, store)
 	if r.Number != 1 || r.Kind != packagelist.KindImport || r.CreatedBy != "alice" || r.Reason != "testing" || len(r.Entries) != 2 || !r.Entries[0].Default {
 		t.Fatalf("revision = %+v", r)
@@ -68,25 +64,19 @@ func TestPackagesImport(t *testing.T) {
 
 	// The same file again writes nothing.
 	out.Reset()
-	if err := p.importFile(ctx, file, false); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.importFile(ctx, file, false))
 	if latest(t, store).Number != 1 || !strings.Contains(out.String(), "unchanged") {
 		t.Errorf("a second identical import: revision %d, output %q", latest(t, store).Number, out.String())
 	}
 	// --if-empty doesn't write over an existing list.
 	other := packagesFile(t, "packages:\n  - ref: "+pkgRepo+"web:2.0.0\n")
 	out.Reset()
-	if err := p.importFile(ctx, other, true); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.importFile(ctx, other, true))
 	if latest(t, store).Number != 1 || !strings.Contains(out.String(), "already has a package list") {
 		t.Errorf("--if-empty over a list: revision %d, output %q", latest(t, store).Number, out.String())
 	}
 	// Without it, the list is replaced, and what it drops is warned about.
-	if err := p.importFile(ctx, other, false); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.importFile(ctx, other, false))
 	if r := latest(t, store); r.Number != 2 || len(r.Entries) != 1 || r.Entries[0].Version != "2.0.0" {
 		t.Errorf("after replacing: %+v", r)
 	}
@@ -105,9 +95,7 @@ func TestPackagesAddRemoveDefault(t *testing.T) {
 	store := &packagelist.MemoryStore{}
 	p, out, errOut := newPackageCLI(store)
 	for _, v := range []string{"1.0.0", "2.0.0"} {
-		if err := p.add(ctx, pkgRepo+"web:"+v); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, p.add(ctx, pkgRepo+"web:"+v))
 	}
 	if r := latest(t, store); len(r.Entries) != 2 || r.Entries[0].Version != "2.0.0" || !r.Entries[0].Default || r.Entries[1].Default {
 		t.Fatalf("after two adds: %+v", r.Entries)
@@ -116,16 +104,12 @@ func TestPackagesAddRemoveDefault(t *testing.T) {
 	if err := p.remove(ctx, "web@2.0.0"); err == nil || !strings.Contains(err.Error(), "is web's default") {
 		t.Errorf("removing the default: %v", err)
 	}
-	if err := p.setDefault(ctx, "web", "1.0.0"); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.setDefault(ctx, "web", "1.0.0"))
 	if !strings.Contains(errOut.String(), "older 1.0.0") {
 		t.Errorf("an older default wasn't warned about: %q", errOut.String())
 	}
 	out.Reset()
-	if err := p.remove(ctx, "web@2.0.0"); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.remove(ctx, "web@2.0.0"))
 	if r := latest(t, store); r.Kind != packagelist.KindRemove || len(r.Entries) != 1 || !strings.Contains(out.String(), "- web@2.0.0") {
 		t.Errorf("after remove: %+v, output %q", r, out.String())
 	}
@@ -141,18 +125,10 @@ func TestPackagesRollbackHistoryListExport(t *testing.T) {
 	ctx := t.Context()
 	store := &packagelist.MemoryStore{}
 	p, out, errOut := newPackageCLI(store)
-	if err := p.add(ctx, pkgRepo+"web:1.0.0"); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.add(ctx, pkgRepo+"api:1.0.0"); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.remove(ctx, "web"); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.rollback(ctx, 2); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.add(ctx, pkgRepo+"web:1.0.0"))
+	require.NoError(t, p.add(ctx, pkgRepo+"api:1.0.0"))
+	require.NoError(t, p.remove(ctx, "web"))
+	require.NoError(t, p.rollback(ctx, 2))
 	r := latest(t, store)
 	if r.Kind != packagelist.KindRollback || r.RolledBackTo != 2 || len(r.Entries) != 2 {
 		t.Fatalf("after rollback: %+v", r)
@@ -165,9 +141,7 @@ func TestPackagesRollbackHistoryListExport(t *testing.T) {
 	}
 
 	out.Reset()
-	if err := p.history(ctx, 10); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.history(ctx, 10))
 	h := out.String()
 	for _, want := range []string{"4  ", "rollback to 2", "3  ", "remove", "- web@1.0.0", "1  ", `"testing"`, "+ web@1.0.0"} {
 		if !strings.Contains(h, want) {
@@ -179,17 +153,13 @@ func TestPackagesRollbackHistoryListExport(t *testing.T) {
 	}
 
 	out.Reset()
-	if err := p.list(ctx, 3); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.list(ctx, 3))
 	if l := out.String(); !strings.Contains(l, "revision 3") || !strings.Contains(l, "api") || strings.Contains(l, "web") {
 		t.Errorf("list --revision 3:\n%s", l)
 	}
 
 	out.Reset()
-	if err := p.export(ctx, 0); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.export(ctx, 0))
 	refs, err := oci.ParsePackages(out.Bytes())
 	if err != nil || len(refs) != 2 {
 		t.Errorf("export = %q (%v, %v); want a packages file of both defaults", out.String(), refs, err)
@@ -218,9 +188,7 @@ func (s *racingStore) Write(ctx context.Context, w packagelist.Write) (packageli
 func TestPackagesWriteRetriesAStaleBase(t *testing.T) {
 	store := &racingStore{Store: &packagelist.MemoryStore{}}
 	p, _, _ := newPackageCLI(store)
-	if err := p.add(t.Context(), pkgRepo+"web:1.0.0"); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.add(t.Context(), pkgRepo+"web:1.0.0"))
 	if r := latest(t, store); r.Number != 2 || len(r.Entries) != 2 || r.CreatedBy != "alice" {
 		t.Errorf("after a race: %+v; want revision 2 with both writes' entries", r)
 	}
@@ -233,9 +201,7 @@ func TestPackagesRemoveRefusesAnEmptyVersion(t *testing.T) {
 	store := &packagelist.MemoryStore{}
 	p, _, _ := newPackageCLI(store)
 	for _, v := range []string{"1.0.0", "2.0.0"} {
-		if err := p.add(ctx, pkgRepo+"web:"+v); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, p.add(ctx, pkgRepo+"web:"+v))
 	}
 	for _, arg := range []string{"web@", "@1.0.0", ""} {
 		if err := p.remove(ctx, arg); err == nil || !strings.Contains(err.Error(), "NAME@VERSION") {
@@ -253,17 +219,13 @@ func TestPackagesImportIfEmptySkipsTheRegistry(t *testing.T) {
 	ctx := t.Context()
 	store := &packagelist.MemoryStore{}
 	p, out, _ := newPackageCLI(store)
-	if err := p.add(ctx, pkgRepo+"web:1.0.0"); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.add(ctx, pkgRepo+"web:1.0.0"))
 	p.inspect = func(context.Context, string) (oci.Inspected, error) {
 		t.Error("the registry was read")
 		return oci.Inspected{}, errors.New("unreachable")
 	}
 	file := packagesFile(t, "packages:\n  - ref: "+pkgRepo+"web:2.0.0\n")
-	if err := p.importFile(ctx, file, true); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.importFile(ctx, file, true))
 	if latest(t, store).Number != 1 || !strings.Contains(out.String(), "already has a package list (revision 1)") {
 		t.Errorf("revision %d, output %q", latest(t, store).Number, out.String())
 	}
@@ -285,31 +247,23 @@ func TestPackagesImportIfEmptyEmptyFile(t *testing.T) {
 	ctx := t.Context()
 	store := &packagelist.MemoryStore{}
 	p, out, _ := newPackageCLI(store)
-	if err := p.importFile(ctx, packagesFile(t, "packages: []\n"), true); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.importFile(ctx, packagesFile(t, "packages: []\n"), true))
 	if n, err := store.LatestNumber(ctx); err != nil || n != 0 || !strings.Contains(out.String(), "lists no packages") {
 		t.Fatalf("revision %d (%v), output %q", n, err, out.String())
 	}
 	// So the filled-in file seeds it afterwards.
-	if err := p.importFile(ctx, packagesFile(t, "packages:\n  - ref: "+pkgRepo+"web:1.0.0\n"), true); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.importFile(ctx, packagesFile(t, "packages:\n  - ref: "+pkgRepo+"web:1.0.0\n"), true))
 	if r := latest(t, store); r.Number != 1 || len(r.Entries) != 1 {
 		t.Errorf("after the filled-in file: %+v", r)
 	}
 	// Without --if-empty, an empty file is a list like any other: it clears.
-	if err := p.importFile(ctx, packagesFile(t, "packages: []\n"), false); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.importFile(ctx, packagesFile(t, "packages: []\n"), false))
 	if r := latest(t, store); r.Number != 2 || len(r.Entries) != 0 {
 		t.Errorf("importing an empty file: %+v", r)
 	}
 	// Once there is a list, --if-empty says so, whatever the file lists.
 	out.Reset()
-	if err := p.importFile(ctx, packagesFile(t, "packages: []\n"), true); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.importFile(ctx, packagesFile(t, "packages: []\n"), true))
 	if !strings.Contains(out.String(), "already has a package list (revision 2)") {
 		t.Errorf("--if-empty of an empty file into a listed database: %q", out.String())
 	}
@@ -362,9 +316,7 @@ func TestPackagesRollbackWarnings(t *testing.T) {
 	store := &packagelist.MemoryStore{}
 	p, _, errOut := newPackageCLI(store)
 	for _, ref := range []string{"web:1.0.0", "api:1.0.0"} {
-		if err := p.add(ctx, pkgRepo+ref); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, p.add(ctx, pkgRepo+ref))
 	}
 	if err := p.remove(ctx, "web"); err != nil { // revision 3: revokes web
 		t.Fatal(err)
@@ -374,9 +326,7 @@ func TestPackagesRollbackWarnings(t *testing.T) {
 		t.Fatal(err)
 	}
 	errOut.Reset()
-	if err := p.rollback(ctx, 2); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.rollback(ctx, 2))
 	got := errOut.String()
 	if !strings.Contains(got, "restores web@1.0.0, which a remove took out") {
 		t.Errorf("the removed version's warning: %q", got)
@@ -488,14 +438,10 @@ func TestPackagesRollbackPastMaxSince(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"docs", "web"} {
-		if err := p.remove(ctx, name); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, p.remove(ctx, name))
 	}
 	other := digest.FromString("other").String()
-	if err := p.publish(ctx, packagelist.Entry{Template: "web", Version: "1.0.0", Ref: pkgRepo + "web:1.0.0@" + other, Digest: other}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.publish(ctx, packagelist.Entry{Template: "web", Version: "1.0.0", Ref: pkgRepo + "web:1.0.0@" + other, Digest: other}))
 	for i := range packagelist.MaxSince {
 		var err error
 		if i%2 == 0 {
@@ -503,14 +449,10 @@ func TestPackagesRollbackPastMaxSince(t *testing.T) {
 		} else {
 			err = p.remove(ctx, "api")
 		}
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 	}
 	errOut.Reset()
-	if err := p.rollback(ctx, 2); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, p.rollback(ctx, 2))
 	got := errOut.String()
 	if !strings.Contains(got, "restores docs@1.0.0, which revision") || !strings.Contains(got, "if a remove took it out") {
 		t.Errorf("the cut-short warning for a version listed again: %q", got)

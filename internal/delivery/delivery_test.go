@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/blakepettersson/feanor/internal/bundle"
 	"github.com/blakepettersson/feanor/internal/gitprovider"
 	"github.com/blakepettersson/feanor/internal/templates"
@@ -130,9 +132,7 @@ func get(t *testing.T, url string) (int, string) {
 	t.Helper()
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, url, http.NoBody)
 	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(body)
@@ -180,9 +180,7 @@ func TestHeadDoesNotUseTheLink(t *testing.T) {
 	d := s.create("/code", "pv2_head")
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodHead, d.URL, http.NoBody)
 	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusMethodNotAllowed || resp.Header.Get("Allow") != http.MethodGet {
 		t.Errorf("HEAD: %d, Allow %q", resp.StatusCode, resp.Header.Get("Allow"))
@@ -418,9 +416,7 @@ func TestMemoryStore(t *testing.T) {
 	ctx := t.Context()
 	s := NewMemoryStore()
 	put := func(h, preview string, expires time.Time) {
-		if err := s.PutDelivery(ctx, Delivery{HandleHash: h, PreviewID: preview, CreatedAt: t0, ExpiresAt: expires}); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, s.PutDelivery(ctx, Delivery{HandleHash: h, PreviewID: preview, CreatedAt: t0, ExpiresAt: expires}))
 	}
 	put("a", "p1", t0.Add(time.Hour))
 	put("b", "p2", t0.Add(time.Hour))
@@ -431,12 +427,8 @@ func TestMemoryStore(t *testing.T) {
 	if n, _ := s.CountUnexpired(ctx, t0); n != 3 {
 		t.Errorf("unexpired = %d", n)
 	}
-	if err := s.MarkUsed(ctx, "b", t0.Add(time.Minute), time.Time{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.MarkUsed(ctx, "b", t0.Add(2*time.Minute), time.Time{}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.MarkUsed(ctx, "b", t0.Add(time.Minute), time.Time{}))
+	require.NoError(t, s.MarkUsed(ctx, "b", t0.Add(2*time.Minute), time.Time{}))
 	if d, _ := s.GetDelivery(ctx, "b"); !d.UsedAt.Equal(t0.Add(time.Minute)) {
 		t.Errorf("used at %v, want the first time", d.UsedAt)
 	}
@@ -450,9 +442,7 @@ func TestMemoryStore(t *testing.T) {
 
 	// Storing a link drops the expired ones, used or not, and keeps the rest.
 	put("d", "p3", t0.Add(3*time.Hour))
-	if err := s.PutDelivery(ctx, Delivery{HandleHash: "e", PreviewID: "p4", CreatedAt: t0.Add(time.Hour), ExpiresAt: t0.Add(2 * time.Hour)}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.PutDelivery(ctx, Delivery{HandleHash: "e", PreviewID: "p4", CreatedAt: t0.Add(time.Hour), ExpiresAt: t0.Add(2 * time.Hour)}))
 	for h, want := range map[string]bool{"a": false, "b": false, "c": false, "d": true, "e": true} {
 		if _, err := s.GetDelivery(ctx, h); (err == nil) != want {
 			t.Errorf("%s kept = %v, want %v", h, err == nil, want)
@@ -599,9 +589,7 @@ func TestCompletedSendKeepsTheHold(t *testing.T) {
 	defer srv.Close()
 	c := Client{Store: store, PublicURL: srv.URL + "/", TTL: time.Hour, MaxUnexpired: 3, Now: clock}
 	repo, err := c.CreateRepository(t.Context(), templates.RepoSpec{Name: "ledger"}, sampleFiles(), gitprovider.Options{Directory: "/code", Preview: "pv2_x", CreatedBy: "dev"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if code, _ := get(t, repo.Download.URL); code != http.StatusOK {
 		t.Fatalf("download: %d", code)
 	}

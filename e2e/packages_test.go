@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/testcontainers/testcontainers-go"
 	tcregistry "github.com/testcontainers/testcontainers-go/modules/registry"
@@ -32,23 +34,13 @@ func (c *configMapDir) write(t *testing.T, body string) {
 	t.Helper()
 	c.version++
 	v := filepath.Join(c.dir, "..v"+strconv.Itoa(c.version))
-	if err := os.Mkdir(v, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(v, "packages.yaml"), []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Mkdir(v, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(v, "packages.yaml"), []byte(body), 0o644))
 	tmp := filepath.Join(c.dir, "..data_tmp")
-	if err := os.Symlink(filepath.Base(v), tmp); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(tmp, filepath.Join(c.dir, "..data")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Symlink(filepath.Base(v), tmp))
+	require.NoError(t, os.Rename(tmp, filepath.Join(c.dir, "..data")))
 	if c.version == 1 {
-		if err := os.Symlink(filepath.Join("..data", "packages.yaml"), c.path()); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Symlink(filepath.Join("..data", "packages.yaml"), c.path()))
 	}
 }
 
@@ -70,13 +62,9 @@ func TestPackagesFile(t *testing.T) {
 	ctx := t.Context()
 	reg, err := tcregistry.Run(ctx, tcregistry.DefaultImage)
 	t.Cleanup(func() { _ = testcontainers.TerminateContainer(reg) })
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	host, err := reg.HostAddress(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	refs := map[string]string{}
 	for _, name := range []string{"go-service", "python-service"} {
@@ -134,9 +122,7 @@ func namesOf(t *testing.T, res *mcp.CallToolResult) []string {
 		Templates []templateOut `json:"templates"`
 	}
 	b, err := json.Marshal(res.StructuredContent)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if err := json.Unmarshal(b, &out); err != nil {
 		t.Fatalf("list_templates: decode %s: %v", b, err)
 	}

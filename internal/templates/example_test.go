@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/Masterminds/sprig/v3"
 )
 
@@ -17,18 +19,14 @@ var serverFuncs = sprig.HermeticTxtFuncMap()
 // TestBundledTemplates renders every template shipped in ../../templates.
 func TestBundledTemplates(t *testing.T) {
 	ts, err := DirSource{Root: "../../templates"}.List(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if len(ts) == 0 {
 		t.Fatal("no bundled templates found")
 	}
 	for _, tpl := range ts {
 		t.Run(tpl.Manifest.Name, func(t *testing.T) {
 			r, err := Render(tpl, map[string]any{"name": "demo-svc", "owner": "platform"}, serverFuncs)
-			if err != nil {
-				t.Fatalf("render: %v", err)
-			}
+			require.NoError(t, err, "render")
 			if len(r.Files) < 2 {
 				t.Errorf("only %d files rendered", len(r.Files))
 			}
@@ -41,13 +39,9 @@ func TestGoServiceExample(t *testing.T) {
 		t.Skip("example template not present")
 	}
 	tpl, err := DirSource{Root: "../../templates"}.Get(t.Context(), "go-service")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	r, err := Render(tpl, map[string]any{"name": "demo-svc", "owner": "platform", "with_docker": false}, serverFuncs)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	got := files(r)
 	if s := string(got["go.mod"].Content); !strings.HasPrefix(s, "module github.com/your-org/demo-svc\n") {
 		t.Errorf("go.mod = %q", s)
@@ -65,13 +59,9 @@ func TestGoServiceExample(t *testing.T) {
 
 func TestPythonServiceExample(t *testing.T) {
 	tpl, err := DirSource{Root: "../../templates"}.Get(t.Context(), "python-service")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	r, err := Render(tpl, map[string]any{"name": "billing-api", "owner": "platform", "with_docker": false, "description": `Bills "usage" \ more`}, serverFuncs)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	got := files(r)
 	// billing-api isn't a Python package name; the package is billing_api,
 	// and everything that names it agrees.
@@ -115,7 +105,5 @@ func TestBundledTemplatePathsAreWindowsSafe(t *testing.T) {
 		}
 		return err
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 }

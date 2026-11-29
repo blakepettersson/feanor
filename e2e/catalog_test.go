@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -18,9 +20,7 @@ import (
 func openStore(t *testing.T, dbURL string) *postgres.Store {
 	t.Helper()
 	s, err := postgres.Open(t.Context(), dbURL)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	require.NoError(t, err, "Open")
 	t.Cleanup(s.Close)
 	return s
 }
@@ -41,14 +41,10 @@ func migratedVersion(t *testing.T, dbURL string) int64 {
 	t.Helper()
 	ctx := t.Context()
 	conn, err := pgx.Connect(ctx, dbURL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer func() { _ = conn.Close(ctx) }()
 	var v int64
-	if err := conn.QueryRow(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied`).Scan(&v); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, conn.QueryRow(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied`).Scan(&v))
 	return v
 }
 
@@ -92,9 +88,7 @@ func TestPostgresAdoptsPreGooseDatabase(t *testing.T) {
 	ctx := t.Context()
 	dbURL := newDB(t)
 	conn, err := pgx.Connect(ctx, dbURL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	_, err = conn.Exec(ctx, `
 		CREATE TABLE projects (
 			id text PRIMARY KEY, name text NOT NULL UNIQUE, owner text NOT NULL, repo_url text NOT NULL,
@@ -107,9 +101,7 @@ func TestPostgresAdoptsPreGooseDatabase(t *testing.T) {
 			details jsonb NOT NULL DEFAULT '{}');
 		INSERT INTO projects (id, name, owner, repo_url, source, created_by) VALUES ('old', 'legacy', 'a', 'x', 'forge', 'e2e');`)
 	_ = conn.Close(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	s := openStore(t, dbURL)
 	// Rows created while the project was called Forge get the new source.
 	if p, err := s.GetProject(ctx, "old"); err != nil || p.Name != "legacy" || p.Source != catalog.SourceFeanor {
@@ -124,13 +116,9 @@ func TestPostgresRoundTrip(t *testing.T) {
 	ctx := t.Context()
 	s := openStore(t, newDB(t))
 	want := project("p1", "svc", "platform", "go-service", "0.1.0", 0)
-	if err := s.PutProject(ctx, want); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.PutProject(ctx, want))
 	got, err := s.GetProject(ctx, "p1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if got.Name != want.Name || got.RepoURL != want.RepoURL || got.Inputs["port"] != float64(8080) || !got.CreatedAt.Equal(want.CreatedAt) {
 		t.Errorf("round trip:\n got %+v\nwant %+v", got, want)
 	}
@@ -139,9 +127,7 @@ func TestPostgresRoundTrip(t *testing.T) {
 	}
 	// Upsert by ID.
 	want.Owner = "payments"
-	if err := s.PutProject(ctx, want); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.PutProject(ctx, want))
 	if got, _ := s.GetProject(ctx, "p1"); got.Owner != "payments" {
 		t.Errorf("upsert: owner = %q", got.Owner)
 	}
@@ -150,9 +136,7 @@ func TestPostgresRoundTrip(t *testing.T) {
 func TestPostgresNameConflict(t *testing.T) {
 	ctx := t.Context()
 	s := openStore(t, newDB(t))
-	if err := s.PutProject(ctx, project("p1", "my-svc", "a", "", "", 0)); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.PutProject(ctx, project("p1", "my-svc", "a", "", "", 0)))
 	for _, name := range []string{"my-svc", "My-Svc"} { // names are unique case-insensitively
 		if err := s.PutProject(ctx, project("p-"+name, name, "a", "", "", 0)); !errors.Is(err, catalog.ErrConflict) {
 			t.Errorf("%s: want ErrConflict, got %v", name, err)
@@ -168,9 +152,7 @@ func TestPostgresListFilters(t *testing.T) {
 		project("2", "billing_worker", "payments", "go-service", "0.2.0", 2*time.Hour),
 		project("3", "Search", "discovery", "py-service", "1.0.0", 1*time.Hour),
 	} {
-		if err := s.PutProject(ctx, p); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, s.PutProject(ctx, p))
 	}
 	for _, tc := range []struct {
 		name   string
@@ -188,9 +170,7 @@ func TestPostgresListFilters(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ps, err := s.ListProjects(ctx, tc.filter)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			var got []string
 			for _, p := range ps {
 				got = append(got, p.ID)
@@ -218,14 +198,10 @@ func TestPostgresAppendAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn, err := pgx.Connect(ctx, dbURL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer func() { _ = conn.Close(ctx) }()
 	var action, repoURL string
-	if err := conn.QueryRow(ctx, `SELECT action, details->>'repo_url' FROM audit_log`).Scan(&action, &repoURL); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, conn.QueryRow(ctx, `SELECT action, details->>'repo_url' FROM audit_log`).Scan(&action, &repoURL))
 	if action != "project.create" || repoURL != "https://github.com/acme/svc" {
 		t.Errorf("audit row: %s %s", action, repoURL)
 	}
@@ -261,9 +237,7 @@ func observed(t *testing.T, id, name, owner, description, language string, topic
 	t.Helper()
 	cl := func(source, attr string, v any) catalog.Claim {
 		c, err := catalog.NewClaim(source, attr, v)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return c
 	}
 	cs := []catalog.Claim{
@@ -323,9 +297,7 @@ func TestListQuery(t *testing.T) {
 			{catalog.Filter{Language: "RUST"}, "uber"},
 		} {
 			ps, err := s.ListProjects(ctx, tc.filter)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			var got []string
 			for _, p := range ps {
 				got = append(got, p.Name)

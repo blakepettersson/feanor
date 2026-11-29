@@ -8,15 +8,15 @@ import (
 	"strings"
 	"testing"
 	"unicode"
+
+	"github.com/stretchr/testify/require"
 )
 
 // TestMigrationFiles enforces the conventions in the migrations comment:
 // sequential versions, goose Up only.
 func TestMigrationFiles(t *testing.T) {
 	names, err := fs.Glob(migrations, "migrations/*.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if len(names) == 0 {
 		t.Fatal("no migrations embedded")
 	}
@@ -26,9 +26,7 @@ func TestMigrationFiles(t *testing.T) {
 				t.Errorf("want prefix %s (5-digit, sequential, no gaps)", want)
 			}
 			b, err := fs.ReadFile(migrations, name)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			if !strings.HasPrefix(string(b), "-- +goose Up\n") {
 				t.Error(`must start with "-- +goose Up"`)
 			}
@@ -52,9 +50,7 @@ func TestClaimsMigrationBlankIsGoSpace(t *testing.T) {
 func checkBlankIsGoSpace(t *testing.T, name string) {
 	t.Helper()
 	b, err := fs.ReadFile(migrations, name)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	m := regexp.MustCompile(`owner ~ '\[\^([^\]]*)\]'`).FindStringSubmatch(string(b))
 	if m == nil {
 		t.Fatalf("no owner ~ '[^...]' bracket in %s", name)
@@ -63,15 +59,11 @@ func checkBlankIsGoSpace(t *testing.T, name string) {
 	var runes []rune
 	for rest := m[1]; rest != ""; {
 		r, n, err := bracketRune(rest)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		rest = rest[n:]
 		if hi, ok := strings.CutPrefix(rest, "-"); ok {
 			last, n, err := bracketRune(hi)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			rest = hi[n:]
 			for c := r; c <= last; c++ {
 				runes = append(runes, c)

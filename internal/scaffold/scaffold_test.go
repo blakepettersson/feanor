@@ -17,6 +17,8 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/blakepettersson/feanor/internal/catalog"
 	"github.com/blakepettersson/feanor/internal/gitprovider"
 	"github.com/blakepettersson/feanor/internal/principal"
@@ -96,9 +98,7 @@ func TestPreviewThenCreate(t *testing.T) {
 	svc, _, store, out := newService(t)
 
 	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "billing", "owner": "team-pay"}, PreviewOptions{})
-	if err != nil {
-		t.Fatalf("Preview: %v", err)
-	}
+	require.NoError(t, err, "Preview")
 	if pv.KeyFiles["README.md"] != "# billing\n" {
 		t.Errorf("key files = %v", pv.KeyFiles)
 	}
@@ -108,9 +108,7 @@ func TestPreviewThenCreate(t *testing.T) {
 
 	created, err := svc.Create(ctx, who, pv.PreviewID)
 	p := created.Project
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
+	require.NoError(t, err, "Create")
 	if p.Owner != "team-pay" || p.TemplateName != "svc" || p.CreatedBy != "dev" || p.Source != catalog.SourceFeanor {
 		t.Errorf("project = %+v", p)
 	}
@@ -134,9 +132,7 @@ func TestPreviewThenCreate(t *testing.T) {
 	// So is the name of a project discovery marked gone: it keeps its
 	// name in the catalog, so registering a new one would fail after the
 	// repository was made.
-	if err := store.PutProject(ctx, catalog.Project{ID: "prj_gone", Name: "ledger", Owner: "x", RepoURL: "https://github.com/acme/ledger", State: catalog.StateGone}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, store.PutProject(ctx, catalog.Project{ID: "prj_gone", Name: "ledger", Owner: "x", RepoURL: "https://github.com/acme/ledger", State: catalog.StateGone}))
 	if _, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "x"}, PreviewOptions{}); !errors.Is(err, ErrNameTaken) || !strings.Contains(err.Error(), "no longer finds") {
 		t.Errorf("a gone project's name: %v", err)
 	}
@@ -146,9 +142,7 @@ func TestCreateRefusesChangedTemplate(t *testing.T) {
 	ctx := t.Context()
 	svc, src, _, _ := newService(t)
 	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"}, PreviewOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	src.builds[0]["files/README.md.tmpl"] = &fstest.MapFile{Data: []byte("changed")}
 	if _, err := svc.Create(ctx, who, pv.PreviewID); !errors.Is(err, ErrTemplateChanged) {
 		t.Fatalf("want ErrTemplateChanged, got %v", err)
@@ -169,9 +163,7 @@ func TestCreateRefusesForgedDigest(t *testing.T) {
 		{"sha256:" + strings.Repeat("0", 64), ErrTemplateChanged},
 	} {
 		id, err := encodePreview(previewToken{V: previewVersion, Provider: "local", Template: "svc", Version: "1.0.0", Digest: tc.digest, Inputs: map[string]any{"name": "forged", "owner": "o"}})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		if _, err := svc.Create(ctx, who, id); !errors.Is(err, tc.want) {
 			t.Errorf("digest %q: want %v, got %v", tc.digest, tc.want, err)
 		}
@@ -187,18 +179,14 @@ func TestCreateUsesPreviewedBuild(t *testing.T) {
 	ctx := t.Context()
 	svc, src, _, out := newService(t)
 	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"}, PreviewOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	rebuilt := newFS()
 	rebuilt["files/README.md.tmpl"] = &fstest.MapFile{Data: []byte("rebuilt")}
 	src.builds = append(src.builds, rebuilt)
 
 	created, err := svc.Create(ctx, who, pv.PreviewID)
 	p := created.Project
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
+	require.NoError(t, err, "Create")
 	if p.TemplateDigest != pv.Digest {
 		t.Errorf("registered digest %s, previewed %s", p.TemplateDigest, pv.Digest)
 	}
@@ -227,9 +215,7 @@ func TestCreateRefusesLooselyResolvedDigest(t *testing.T) {
 	svc, src, _, out := newService(t)
 	svc.Templates = looseSource{src}
 	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"}, PreviewOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	rebuilt := newFS()
 	rebuilt["files/README.md.tmpl"] = &fstest.MapFile{Data: []byte("rebuilt")}
 	src.builds = append(src.builds, rebuilt)
@@ -249,9 +235,7 @@ func TestAllowList(t *testing.T) {
 		t.Fatalf("want ErrNotAllowed, got %v", err)
 	}
 	list, err := svc.ListTemplates(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if len(list.Templates) != 0 || list.Note != "" {
 		t.Errorf("allow-list not applied to ListTemplates, or a note with no package list: %+v", list)
 	}
@@ -289,9 +273,7 @@ func TestCreateAuditRecordsThePackage(t *testing.T) {
 			svc, src, store, _ := newService(t)
 			src.origin = tc.origin
 			pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "a", "owner": "o"}, PreviewOptions{})
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			if _, err := svc.Create(ctx, who, pv.PreviewID); err != nil {
 				t.Fatal(err)
 			}
@@ -353,9 +335,7 @@ func TestProviders(t *testing.T) {
 
 	// Chosen at preview, shown there, and used by create with the directory.
 	pv, err := svc.Preview(ctx, who, "svc", in("chosen"), PreviewOptions{Provider: "disk", Directory: "/code"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if pv.Provider != "disk" || pv.Destination != "local:/code/chosen" || len(pv.Warnings) != 1 || pv.Warnings[0] != "local warning" {
 		t.Errorf("preview = provider %q, destination %q, warnings %v", pv.Provider, pv.Destination, pv.Warnings)
 	}
@@ -380,9 +360,7 @@ func TestProviders(t *testing.T) {
 
 	// A failed create is audited with the provider it went to.
 	pv, err = svc.Preview(ctx, who, "svc", in("broken"), PreviewOptions{Provider: "disk"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	local.fail = errors.New("disk full")
 	if _, err := svc.Create(ctx, who, pv.PreviewID); err == nil {
 		t.Fatal("want the provider's error")
@@ -394,9 +372,7 @@ func TestProviders(t *testing.T) {
 
 	// So is one whose repository was made but couldn't be registered.
 	pv, err = svc.Preview(ctx, who, "svc", in("unregistered"), PreviewOptions{Provider: "disk"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	svc.Catalog = failPut{store}
 	if _, err := svc.Create(ctx, who, pv.PreviewID); err == nil {
 		t.Fatal("want the catalog's error")
@@ -413,9 +389,7 @@ func TestProviders(t *testing.T) {
 
 	// A provider removed between preview and create: refused, not redirected.
 	pv, err = svc.Preview(ctx, who, "svc", in("orphan"), PreviewOptions{Provider: "disk"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	delete(svc.Providers, "disk")
 	if _, err := svc.Create(ctx, who, pv.PreviewID); !errors.Is(err, ErrUnknownProvider) || !strings.Contains(err.Error(), "preview again") {
 		t.Errorf("create after the provider went: %v", err)
@@ -434,9 +408,7 @@ func TestProviders(t *testing.T) {
 		V: previewVersion, Template: pv.Template, Version: pv.Version, Digest: pv.Digest, Inputs: pv.Inputs,
 		Provider: "disk", Directory: "/" + strings.Repeat("b", maxDirectory),
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	svc.Providers["disk"] = gitprovider.Local{Root: t.TempDir()}
 	if _, err := svc.Create(ctx, who, forged); !errors.Is(err, ErrBadPreview) {
 		t.Errorf("forged oversized directory: %v", err)
@@ -448,9 +420,7 @@ func TestProviders(t *testing.T) {
 func TestOldPreviewIDsAreRefused(t *testing.T) {
 	svc, _, _, _ := newService(t)
 	old, err := json.Marshal(map[string]any{"v": 1, "t": "svc", "ver": "1.0.0", "d": "sha256:" + strings.Repeat("0", 64), "i": map[string]any{}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, id := range []string{"pv1_" + base64.RawURLEncoding.EncodeToString(old), "pv2_" + base64.RawURLEncoding.EncodeToString(old)} {
 		if _, err := svc.Create(t.Context(), who, id); !errors.Is(err, ErrBadPreview) {
 			t.Errorf("%.8s…: want ErrBadPreview, got %v", id, err)
@@ -490,16 +460,12 @@ func TestCreateHandsBackADownload(t *testing.T) {
 	svc.DefaultProvider = "laptop"
 
 	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "o"}, PreviewOptions{Directory: "/code"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if !strings.HasSuffix(pv.ArchiveDigest, "-files") || pv.ArchiveDigest == "sha256:0-files" {
 		t.Errorf("preview archive digest = %q, want the plan's, from the rendered files", pv.ArchiveDigest)
 	}
 	c, err := svc.Create(ctx, who, pv.PreviewID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if c.Download == nil || c.Download.Digest != pv.ArchiveDigest || c.Project.ID != "" || c.Warnings == nil {
 		t.Fatalf("created = %+v", c)
 	}
@@ -523,9 +489,7 @@ func TestCreateHandsBackADownload(t *testing.T) {
 	if _, err := svc.Deliver(ctx, "pv2_garbage", "dev"); !errors.Is(err, ErrBadPreview) {
 		t.Errorf("Deliver(garbage) = %v", err)
 	}
-	if err := d.Register(ctx); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Register(ctx))
 	got, _ := store.ListProjects(ctx, catalog.Filter{Name: "ledger"})
 	if len(got) != 1 || got[0].State != catalog.StateClient || got[0].RepoURL != "" || got[0].CreatedBy != "dev" || got[0].Owner != "o" ||
 		got[0].DraftExpiresAt == nil || !got[0].DraftExpiresAt.Equal(svc.now().Add(svc.DraftTTL)) {
@@ -585,16 +549,10 @@ func TestLinkRepo(t *testing.T) {
 		svc.Providers = map[string]gitprovider.Provider{"laptop": &downloadProvider{}, "work": gh}
 		svc.DefaultProvider = "laptop"
 		pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "o"}, PreviewOptions{Directory: "/code"})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		d, err := svc.Deliver(ctx, pv.PreviewID, "dev")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := d.Register(ctx); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
+		require.NoError(t, d.Register(ctx))
 		got, _ := store.ListProjects(ctx, catalog.Filter{Name: "ledger"})
 		answers, _ := json.Marshal(templates.Answers{Template: got[0].TemplateName, Version: got[0].TemplateVersion, Digest: got[0].TemplateDigest, Inputs: got[0].Inputs})
 		gh.answers = answers
@@ -670,9 +628,7 @@ func TestLinkRepo(t *testing.T) {
 	})
 	t.Run("a project with a repository isn't a draft", func(t *testing.T) {
 		svc, store, _, _ := draftService(t)
-		if err := store.PutProject(ctx, catalog.Project{ID: "prj_x", Name: "billing", RepoURL: "https://github.com/acme/billing"}); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, store.PutProject(ctx, catalog.Project{ID: "prj_x", Name: "billing", RepoURL: "https://github.com/acme/billing"}))
 		if _, err := svc.LinkRepo(ctx, who, "billing", "https://github.com/acme/elsewhere"); !errors.Is(err, ErrNoDraft) ||
 			!strings.Contains(err.Error(), "already linked to https://github.com/acme/billing") {
 			t.Errorf("relinking a real project: %v", err)
@@ -709,9 +665,7 @@ func TestCreateLogsAnUnrecordedAudit(t *testing.T) {
 	svc, _, store, _ := newService(t)
 	svc.Catalog = auditFails{store}
 	pv, err := svc.Preview(ctx, who, "svc", map[string]any{"name": "ledger", "owner": "team-pay"}, PreviewOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if _, err := svc.Create(ctx, who, pv.PreviewID); err != nil {
 		t.Fatalf("Create: %v", err)
 	}

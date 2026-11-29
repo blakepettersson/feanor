@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // githubExample is the example CODEOWNERS in GitHub's documentation
@@ -144,9 +146,7 @@ func TestCodeownersPatterns(t *testing.T) {
 
 func TestParseCodeowners(t *testing.T) {
 	rules, problems, err := ParseCodeowners([]byte("\\#notes @a # comment\n!negated @b\n[ab].txt @c\n  \n/empty\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if len(rules) != 2 || rules[0].Pattern != "#notes" || !slices.Equal(rules[0].Owners, []string{"@a"}) ||
 		rules[1].Pattern != "/empty" || rules[1].Owners == nil || len(rules[1].Owners) != 0 {
 		t.Errorf("rules = %+v", rules)
@@ -199,9 +199,7 @@ func TestParseCodeowners(t *testing.T) {
 func TestOwnersOf(t *testing.T) {
 	rules := []CodeownersRule{{Pattern: "*", Owners: []string{"platform"}}, {Pattern: "/billing/", Owners: []string{"payments", "@alice"}}, {Pattern: "/vendor/", Owners: []string{}}}
 	c, err := NewClaim(FromGitHubCodeowners, AttrOwnersByPath, rules)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	owner, _ := NewClaim(FromFeanor, AttrOwner, "payments")
 	claims := []Claim{owner, c}
 	for _, tc := range []struct{ path, want string }{
@@ -273,13 +271,9 @@ func TestCollapseKeepsMeaning(t *testing.T) {
 	paths := []string{"foo", "a/foo", "a/b/foo", "xfoo", "a", "a/b", "a/x/b", "ab", "axxb", "a/b/c", "logs", "x/logs/y", "x", "x/y", "x/y/z.go", "m.go", "q/x/r", "foo/bar"}
 	for _, p := range patterns {
 		before, err := globPattern(p)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		after, err := globPattern(collapse(p))
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		for _, path := range paths {
 			if b, a := before.MatchString(path), after.MatchString(path); b != a {
 				t.Errorf("%s (collapsed %s) on %s: %v before, %v after", p, collapse(p), path, b, a)

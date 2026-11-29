@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/sigstore/sigstore-go/pkg/testing/ca"
@@ -50,9 +52,7 @@ type fakeSigstore struct {
 func newFakeSigstore(t *testing.T) *fakeSigstore {
 	t.Helper()
 	vs, err := ca.NewVirtualSigstore()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return &fakeSigstore{t: t, vs: vs, entities: map[string]verify.SignedEntity{}}
 }
 
@@ -104,13 +104,9 @@ func (f *fakeSigstore) sign(target oras.Target, desc ocispec.Descriptor, s signa
 		"predicateType": predicate,
 		"predicate":     map[string]any{},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	entity, err := f.vs.Attest(s.subject, s.issuer, statement)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	f.mu.Lock()
 	key := fmt.Sprintf("bundle-%d", len(f.entities))
 	f.entities[key] = entity
@@ -118,9 +114,7 @@ func (f *fakeSigstore) sign(target oras.Target, desc ocispec.Descriptor, s signa
 
 	ctx := t.Context()
 	layer := content.NewDescriptorFromBytes(bundleArtifactType, []byte(key))
-	if err := target.Push(ctx, layer, bytes.NewReader([]byte(key))); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, target.Push(ctx, layer, bytes.NewReader([]byte(key))))
 	if _, err := oras.PackManifest(ctx, target, oras.PackManifestVersion1_1, bundleArtifactType, oras.PackManifestOptions{
 		Subject: &desc,
 		Layers:  []ocispec.Descriptor{layer},
@@ -225,22 +219,16 @@ func TestVerifiedPackages(t *testing.T) {
 func packageLayer(t *testing.T, target oras.Target, desc ocispec.Descriptor) digest.Digest {
 	t.Helper()
 	b, err := content.FetchAll(t.Context(), target, desc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var m ocispec.Manifest
-	if err := json.Unmarshal(b, &m); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(b, &m))
 	return m.Layers[0].Digest
 }
 
 func mustNewVerified(t *testing.T, o Options) testSource {
 	t.Helper()
 	s, err := New(o)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return testSource{s}
 }
 
@@ -343,9 +331,7 @@ func (p *pagingLister) Referrers(_ context.Context, _ ocispec.Descriptor, _ stri
 func TestListBundlesStopsPaging(t *testing.T) {
 	lister := &pagingLister{}
 	refs, err := listBundles(t.Context(), lister, ocispec.Descriptor{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if lister.pages != maxReferrers+1 || len(refs) != maxReferrers+1 {
 		t.Errorf("fetched %d pages, %d referrers; want %d of each", lister.pages, len(refs), maxReferrers+1)
 	}
@@ -353,9 +339,7 @@ func TestListBundlesStopsPaging(t *testing.T) {
 
 func writeTestFile(t *testing.T, path, s string) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(s), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(s), 0o600))
 }
 
 // A real bundle from the public Sigstore instance (sigstore-js's npm
@@ -365,15 +349,11 @@ func writeTestFile(t *testing.T, path, s string) {
 func TestRealBundle(t *testing.T) {
 	b := data.Bundle(t, "sigstore.js@2.0.0-provenance.sigstore.json")
 	raw, err := b.MarshalJSON()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	trusted := data.TrustedRoot(t, "public-good.json")
 	// The statement's subject digest (sha512 of the npm tarball).
 	sha512, err := hex.DecodeString("46d4e2f74c4877316640000a6fdf8a8b59f1e0847667973e9859f774dd31b8f1e0937813b777fb66a2ac67d50540fe34640966eee9fc2ccca387082b4c85cd3c")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, tc := range []struct {
 		name   string
 		signer Signer
@@ -383,13 +363,9 @@ func TestRealBundle(t *testing.T) {
 		{"other repository", Signer{Issuer: ghIssuer, SubjectRegExp: `^https://github\.com/acme/`}, "no matching CertificateIdentity"},
 	} {
 		v, err := newVerifier(&Policy{Signers: []Signer{tc.signer}}, trusted, keylessOptions()...)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		entity, err := v.parse(raw)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		if _, err := v.check(entity, "sha512", sha512); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: want error mentioning %q, got %v", tc.name, tc.want, err)
 		}
@@ -408,9 +384,7 @@ func TestVerifiesEachDigestOnce(t *testing.T) {
 	})
 	// The tag and the pin name one digest; re-listing them changes nothing.
 	for range 3 {
-		if err := src.SetRefs([]string{repo + ":1.0.0", repo + "@" + desc.Digest.String()}); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, src.SetRefs([]string{repo + ":1.0.0", repo + "@" + desc.Digest.String()}))
 		if _, err := src.Get(t.Context(), "svc"); err != nil {
 			t.Fatal(err)
 		}
@@ -426,9 +400,7 @@ func TestRefusesOversizedBundle(t *testing.T) {
 	target, _ := reg.open(repo)
 	big := bytes.Repeat([]byte("x"), maxBundleBytes+1)
 	layer := content.NewDescriptorFromBytes(bundleArtifactType, big)
-	if err := target.Push(t.Context(), layer, bytes.NewReader(big)); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, target.Push(t.Context(), layer, bytes.NewReader(big)))
 	if _, err := oras.PackManifest(t.Context(), target, oras.PackManifestVersion1_1, bundleArtifactType, oras.PackManifestOptions{
 		Subject: &desc, Layers: []ocispec.Descriptor{layer},
 	}); err != nil {
@@ -521,9 +493,7 @@ func TestTUFTransportRetriesStalledAttempts(t *testing.T) {
 			tr := tufTransport(attemptTimeout)
 			tr.WaitMin, tr.WaitMax = time.Millisecond, time.Millisecond
 			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, http.NoBody)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			resp, err := (&http.Client{Transport: tr, Timeout: c.clientTimeout}).Do(req)
 			if err == nil {
 				_ = resp.Body.Close()
@@ -557,9 +527,7 @@ func TestTUFTransportCheckRetryStopsWhenContextDone(t *testing.T) {
 		{"done context does not", done, false},
 	} {
 		req, err := http.NewRequestWithContext(c.ctx, http.MethodGet, "http://example.invalid/", http.NoBody)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		if got := tufTransport(time.Second).CheckRetry(req, nil, timeout); got != c.want {
 			t.Errorf("%s: CheckRetry = %v, want %v", c.name, got, c.want)
 		}
@@ -577,9 +545,7 @@ func TestTrustPolicyLocksTagsToVersions(t *testing.T) {
 	fs.sign(target, old, signature{subject: ciSubject, issuer: ghIssuer})
 	cur := reg.push(t, repo, templateFS("1.1.0", "new\n"), "1.1.0")
 	fs.sign(target, cur, signature{subject: ciSubject, issuer: ghIssuer})
-	if err := target.Tag(t.Context(), cur, "stable"); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, target.Tag(t.Context(), cur, "stable"))
 	verifier := fs.verifier(Signer{Issuer: ghIssuer, Subject: ciSubject})
 
 	src := mustNewVerified(t, Options{Refs: []string{repo + ":1.1.0"}, Open: reg.open, Now: clk.now, Verifier: verifier})
@@ -588,9 +554,7 @@ func TestTrustPolicyLocksTagsToVersions(t *testing.T) {
 		t.Fatalf("before the move: %v, %v", first, err)
 	}
 	// Someone who can push, but not sign, rolls the tag back.
-	if err := target.Tag(t.Context(), old, "1.1.0"); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, target.Tag(t.Context(), old, "1.1.0"))
 	// A server that resolves the tag afresh refuses the rolled-back build.
 	fresh := mustNewVerified(t, Options{Refs: []string{repo + ":1.1.0"}, Open: reg.open, Now: clk.now, Verifier: verifier})
 	if got, err := fresh.Get(t.Context(), "svc"); err == nil || !strings.Contains(err.Error(), `names a package of version "1.0.0"`) {
@@ -627,9 +591,7 @@ func TestTrustPolicyLocksTagsToVersions(t *testing.T) {
 			s = mustNew(t, o)
 		}
 		if c.listedTag != "" {
-			if err := s.SetPackages([]Package{{Ref: c.ref, Default: true, Tag: c.listedTag}}); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, s.SetPackages([]Package{{Ref: c.ref, Default: true, Tag: c.listedTag}}))
 		}
 		got, err := s.Get(t.Context(), "svc")
 		switch {

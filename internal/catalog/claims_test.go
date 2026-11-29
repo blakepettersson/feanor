@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 var (
@@ -18,9 +20,7 @@ var (
 func claim(t *testing.T, source, attribute string, value any) Claim {
 	t.Helper()
 	c, err := NewClaim(source, attribute, value)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return c
 }
 
@@ -91,9 +91,7 @@ func TestFeanorClaims(t *testing.T) {
 		TemplateName: "go-service", TemplateVersion: "1.2.0", TemplateDigest: "sha256:ab", Inputs: map[string]any{"port": float64(8080)},
 	}
 	got, err := FeanorClaims(p)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var attrs []string
 	for _, c := range got {
 		attrs = append(attrs, c.Attribute)
@@ -110,9 +108,7 @@ func TestFeanorClaims(t *testing.T) {
 
 	// A draft: no repository, and a template with nothing beyond a name.
 	got, err = FeanorClaims(Project{Name: "ledger", TemplateName: "py-service"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	attrs = attrs[:0]
 	for _, c := range got {
 		attrs = append(attrs, c.Attribute)
@@ -137,9 +133,7 @@ func TestReplaceClaims(t *testing.T) {
 	current := []Claim{at(owner(FromFeanor, "payments"), t0, t0), at(url, t0, t0), codeowners}
 
 	got, err := ReplaceClaims(current, FromFeanor, []Claim{owner(FromFeanor, "payments"), claim(t, FromFeanor, AttrName, "billing")}, t1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	want := []Claim{
 		at(claim(t, FromFeanor, AttrName, "billing"), t1, t1), // new: observed now
 		codeowners, // another source's: untouched
@@ -151,9 +145,7 @@ func TestReplaceClaims(t *testing.T) {
 	}
 
 	got, err = ReplaceClaims(got, FromFeanor, []Claim{owner(FromFeanor, "platform")}, t2)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if want := []Claim{codeowners, at(owner(FromFeanor, "platform"), t2, t2)}; !reflect.DeepEqual(got, want) {
 		t.Errorf("a changed value is observed again:\n got %+v\nwant %+v", got, want)
 	}
@@ -283,9 +275,7 @@ func TestPutProjectClaimsIgnoresEchoes(t *testing.T) {
 	}
 	read.RepoURL = "https://github.com/acme/ledger"
 	got, p, err := PutProjectClaims(current, read, t1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	want := []Claim{name, codeowners, at(feanor, t0, t1), at(claim(t, FromFeanor, AttrRepoURL, read.RepoURL), t1, t1)}
 	want[0].ConfirmedAt = t1
 	if !reflect.DeepEqual(got, want) {
@@ -297,9 +287,7 @@ func TestPutProjectClaimsIgnoresEchoes(t *testing.T) {
 
 	// No earlier Feanor claim: the echo isn't recorded as Feanor's.
 	got, _, err = PutProjectClaims([]Claim{name, codeowners}, read, t1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if s := attributes(got); s != "name owner(github.codeowners) repo_url" {
 		t.Errorf("claims = %s", s)
 	}

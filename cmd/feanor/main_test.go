@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/blakepettersson/feanor/internal/gitprovider"
 	"github.com/blakepettersson/feanor/internal/templates"
 	"github.com/blakepettersson/feanor/internal/templatise"
@@ -92,9 +94,7 @@ func TestAllowListIsCleaned(t *testing.T) {
 		{[]string{""}, []string{}},
 	} {
 		o := serveOptions{transport: "stdio", providers: []string{"local"}, allowed: tc.in}
-		if err := o.validate(); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, o.validate())
 		if strings.Join(o.allowed, "|") != strings.Join(tc.want, "|") || len(o.allowed) != len(tc.want) {
 			t.Errorf("%q -> %q, want %q", tc.in, o.allowed, tc.want)
 		}
@@ -155,12 +155,8 @@ func run(t *testing.T, args ...string) (string, error) {
 
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 }
 
 func TestTemplatesValidate(t *testing.T) {
@@ -220,9 +216,7 @@ func TestTemplatesValidate(t *testing.T) {
 func TestTemplatesRender(t *testing.T) {
 	tpl := "../../templates/go-service"
 	out, err := run(t, "templates", "render", tpl, "--set", "name=demo", "--set", "owner=platform", "--set", "with_docker=false")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, want := range []string{"repo:   demo (private)", "team-platform", "teams:  platform:maintain", "main.go", ".feanor/answers.json"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
@@ -234,9 +228,7 @@ func TestTemplatesRender(t *testing.T) {
 
 	dir := t.TempDir()
 	out, err = run(t, "templates", "render", tpl, "--set", "name=demo", "--set", "owner=platform", "--set", "description=a, b and c", "--out", dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	// The local provider can't give teams access; the CLI passes that on.
 	if !strings.Contains(out, "warning: team access (platform:maintain)") {
 		t.Errorf("--out output lacks the team warning:\n%s", out)
@@ -319,9 +311,7 @@ func TestTemplatesRenderCompare(t *testing.T) {
 
 	// An int given with a leading zero is looked for as the template prints it.
 	writeFile(t, filepath.Join(src, "README.md"), "# billing-api\nport 8081\nBillingApi client\n")
-	if err := os.Remove(filepath.Join(src, "main.go")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Remove(filepath.Join(src, "main.go")))
 	writeFile(t, filepath.Join(tpl, "files", "PORT.tmpl"), "8081\n")
 	writeFile(t, filepath.Join(src, "PORT"), "8081\n")
 	zeroArgs := []string{"templates", "render", tpl, "--set", "name=billing-api", "--set", "port=08081", "--compare", src, "--keep", "BillingApi:*.md"}
@@ -329,12 +319,8 @@ func TestTemplatesRenderCompare(t *testing.T) {
 	if err == nil || !strings.Contains(out, `PORT:1  "8081" (port)`) {
 		t.Errorf("leading zero: %v\n%s", err, out)
 	}
-	if err := os.Remove(filepath.Join(tpl, "files", "PORT.tmpl")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(filepath.Join(src, "PORT")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Remove(filepath.Join(tpl, "files", "PORT.tmpl")))
+	require.NoError(t, os.Remove(filepath.Join(src, "PORT")))
 
 	for _, tc := range []struct {
 		args []string
@@ -360,9 +346,7 @@ func TestTemplatesRenderCompare(t *testing.T) {
 		t.Skip("no git")
 	}
 	entries, err := os.ReadDir("../../templates")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -387,9 +371,7 @@ func TestTemplatesInit(t *testing.T) {
 	// A project made from each bundled template becomes a template again,
 	// and both checks pass on it.
 	entries, err := os.ReadDir("../../templates")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -444,14 +426,10 @@ func TestTemplatesInit(t *testing.T) {
 	writeFile(t, root+".init.json", "{}")
 	writeFile(t, filepath.Join(root, "mine", "notes.txt"), "keep me")
 	// A link to SRC: an OUT under it is inside SRC however it is spelled.
-	if err := os.Symlink(filepath.Join(root, "src"), filepath.Join(root, "link")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Symlink(filepath.Join(root, "src"), filepath.Join(root, "link")))
 	// A link into a directory below SRC: OUT's own ancestors never name SRC.
 	writeFile(t, filepath.Join(root, "src", "sub", "notes.txt"), "billing-api\n")
-	if err := os.Symlink(filepath.Join(root, "src", "sub"), filepath.Join(root, "sublink")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Symlink(filepath.Join(root, "src", "sub"), filepath.Join(root, "sublink")))
 	type refusal struct {
 		args []string
 		want string
@@ -521,18 +499,14 @@ func TestInitReportPathsOnly(t *testing.T) {
 		{Value: "billing-api", Input: "name", Type: templates.TypeString},
 		{Value: "eu-west", Input: "region", Type: templates.TypeString},
 	}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	view := newInitReport("tpl", "tpl.init.json", plan, compareReport{})
 	text := formatInit(view)
 	if !strings.Contains(text, `"eu-west" -> {{ .region }}  in paths only`) || strings.Contains(text, `"billing-api" -> {{ .name }}  in paths only`) {
 		t.Errorf("text report:\n%s", text)
 	}
 	b, err := json.Marshal(view)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var got struct {
 		PathsOnly []string `json:"paths_only"`
 	}
@@ -610,18 +584,14 @@ func TestTemplatesPushChecksBeforeContactingARegistry(t *testing.T) {
 	goService := filepath.Join("..", "..", "templates", "go-service")
 	// A --packages under a file can't be written, and is refused first.
 	file := filepath.Join(t.TempDir(), "file")
-	if err := os.WriteFile(file, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
 	_, err := run(t, "templates", "push", goService, "127.0.0.1:9/acme/go-service", "--packages", filepath.Join(file, "packages.yaml"))
 	if err == nil || !strings.Contains(err.Error(), "--packages") || strings.Contains(err.Error(), "127.0.0.1:9") {
 		t.Errorf("--packages under a file: %v", err)
 	}
 	// So is a packages file that doesn't parse: push won't rewrite it.
 	broken := filepath.Join(t.TempDir(), "packages.yaml")
-	if err := os.WriteFile(broken, []byte("packages:\n  - ref: ghcr.io/acme/no-tag\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(broken, []byte("packages:\n  - ref: ghcr.io/acme/no-tag\n"), 0o600))
 	_, err = run(t, "templates", "push", goService, "127.0.0.1:9/acme/go-service", "--packages", broken)
 	if err == nil || !strings.Contains(err.Error(), "packages[0]") || strings.Contains(err.Error(), "127.0.0.1:9") {
 		t.Errorf("--packages naming a broken file: %v", err)
@@ -971,12 +941,8 @@ func TestTemplatesInitExclude(t *testing.T) {
 		"docs/shot.png":              "\x89PNG",
 		"docs/guide.md":              "the guestbook guide\n",
 	} {
-		if err := os.MkdirAll(filepath.Dir(filepath.Join(src, p)), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(src, p), []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(src, p)), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(src, p), []byte(content), 0o644))
 	}
 	out, err := run(t, "templates", "init", src, tpl, "--name", "guestbook-tpl", "--replace", "guestbook=name",
 		"--exclude", "personalize.sh", "--exclude", "docs/*.png", "--json")
@@ -989,9 +955,7 @@ func TestTemplatesInitExclude(t *testing.T) {
 			Skipped []templatise.Skip `json:"skipped"`
 		} `json:"check"`
 	}
-	if err := json.Unmarshal([]byte(out), &rep); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal([]byte(out), &rep))
 	// The file whose contents were also rewritten is listed as renamed.
 	if want := []templatise.Rename{{From: "base/guestbook-deploy.yaml", To: "base/{{ .name }}-deploy.yaml"}}; !slices.Equal(rep.Renamed, want) {
 		t.Errorf("renamed = %v, want %v", rep.Renamed, want)
@@ -1016,9 +980,7 @@ func TestTemplatesInitExclude(t *testing.T) {
 	}
 	// Without the sidecar, the excluded files are missing from the
 	// template, unless --exclude says so again.
-	if err := os.Remove(templatise.SidecarPath(tpl)); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Remove(templatise.SidecarPath(tpl)))
 	set := []string{"--set", "name=guestbook"}
 	if out, _ := run(t, append([]string{"templates", "render", tpl, "--compare", src}, set...)...); !strings.Contains(out, "personalize.sh") || strings.Contains(out, "round trip: ok") {
 		t.Errorf("render --compare without the excludes didn't miss them:\n%s", out)
@@ -1088,12 +1050,8 @@ func TestTemplatesInitInputNoneLeft(t *testing.T) {
 		"README.md":            "# readme\n",
 		".feanor/answers.json": `{"template":"t","version":"1.0.0","inputs":{"with_docker":true}}`,
 	} {
-		if err := os.MkdirAll(filepath.Dir(filepath.Join(src, p)), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(src, p), []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(src, p)), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(src, p), []byte(content), 0o644))
 	}
 	_, err := run(t, "templates", "init", src, filepath.Join(root, "tpl"), "--name", "x-tpl")
 	if err == nil || !strings.Contains(err.Error(), "--input with_docker:bool=true") {
@@ -1110,13 +1068,9 @@ func TestTemplatesInitInputNoneLeft(t *testing.T) {
 func TestTemplatesInitLiteral(t *testing.T) {
 	root := t.TempDir()
 	src, tpl := filepath.Join(root, "kargo-simple"), filepath.Join(root, "tpl")
-	if err := os.MkdirAll(filepath.Join(src, "kargo"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "kargo"), 0o755))
 	stage := "apiVersion: kargo.akuity.io/v1alpha1\nrepoURL: https://github.com/akuity/kargo-simple\n"
-	if err := os.WriteFile(filepath.Join(src, "kargo", "stage.yaml"), []byte(stage), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(filepath.Join(src, "kargo", "stage.yaml"), []byte(stage), 0o644))
 	args := []string{"templates", "init", src, tpl, "--name", "kargo-tpl", "--replace", "kargo-simple=name", "--replace", "akuity=github_org"}
 	out, err := run(t, append(slices.Clone(args), "--literal", "kargo.akuity.io", "--json")...)
 	if err != nil {
@@ -1137,9 +1091,7 @@ func TestTemplatesInitLiteral(t *testing.T) {
 	}
 	// Without the sidecar the leak check finds the literal's "akuity" in
 	// every render, unless --literal says so again.
-	if err := os.Remove(templatise.SidecarPath(tpl)); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Remove(templatise.SidecarPath(tpl)))
 	set := []string{"--set", "name=kargo-simple", "--set", "github_org=akuity"}
 	if out, err := run(t, append([]string{"templates", "render", tpl, "--compare", src}, set...)...); err == nil || !strings.Contains(out, "kargo/stage.yaml") {
 		t.Errorf("render --compare without the literal found no leak: %v\n%s", err, out)

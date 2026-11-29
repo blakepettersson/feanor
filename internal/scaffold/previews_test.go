@@ -9,6 +9,8 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/blakepettersson/feanor/internal/gitprovider"
 	"github.com/blakepettersson/feanor/internal/preview"
 	"github.com/blakepettersson/feanor/internal/templates"
@@ -29,9 +31,7 @@ func TestStoredPreviewOnAnotherReplica(t *testing.T) {
 	shared := preview.NewMemoryStore()
 	a.Previews = shared
 	pv, err := a.Preview(ctx, who, "svc", in2("billing"), PreviewOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if !preview.ValidID(pv.PreviewID) {
 		t.Fatalf("preview ID %q isn't a stored preview's", pv.PreviewID)
 	}
@@ -57,9 +57,7 @@ func TestPreviewLifetime(t *testing.T) {
 	clk := &clock{svc.Now()}
 	svc.Now = clk.now
 	pv, err := svc.Preview(ctx, who, "svc", in2("billing"), PreviewOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	clk.t = clk.t.Add(preview.Lifetime + time.Second)
 	if _, err := svc.Create(ctx, who, pv.PreviewID); !errors.Is(err, ErrBadPreview) || !errors.Is(err, preview.ErrExpired) {
 		t.Errorf("create after the lifetime: %v; want ErrBadPreview saying it expired", err)
@@ -78,9 +76,7 @@ func TestDownloadLinkKeepsItsPreview(t *testing.T) {
 	svc.Providers = map[string]gitprovider.Provider{"laptop": dp}
 	svc.DefaultProvider = "laptop"
 	pv, err := svc.Preview(ctx, who, "svc", in2("ledger"), PreviewOptions{Directory: "/code"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if _, err := svc.Create(ctx, who, pv.PreviewID); err != nil {
 		t.Fatal(err)
 	}
@@ -165,9 +161,7 @@ func TestCreateUsesThePreviewedBuild(t *testing.T) {
 	bs := &buildMapSource{mapSource: src, byDigest: map[string]*templates.Template{}}
 	svc.Templates = bs
 	pv, err := svc.Preview(ctx, who, "svc", in2("billing"), PreviewOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	// A new build is published; Get no longer serves the previewed one.
 	next := newFS()
 	next["files/NEW.md"] = next["files/README.md.tmpl"]
@@ -180,9 +174,7 @@ func TestCreateUsesThePreviewedBuild(t *testing.T) {
 	}
 
 	pv2, err := svc.Preview(ctx, who, "svc", in2("ledger"), PreviewOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	bs.revoked = true
 	if _, err := svc.Create(ctx, who, pv2.PreviewID); !errors.Is(err, ErrTemplateChanged) {
 		t.Errorf("create once revoked: %v; want ErrTemplateChanged", err)
@@ -195,13 +187,9 @@ func TestPV2PreviewWhileCurrent(t *testing.T) {
 	ctx := t.Context()
 	svc, src, _, _ := newService(t)
 	cur, err := src.Get(ctx, "svc")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	id, err := encodePreview(previewToken{V: previewVersion, Template: "svc", Version: "1.0.0", Digest: cur.Digest, Inputs: in2("billing"), Provider: "local"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if _, err := svc.Create(ctx, who, id); err != nil {
 		t.Errorf("create from a current pv2_ ID: %v", err)
 	}
@@ -253,9 +241,7 @@ func TestPreviewsInDatabaseMode(t *testing.T) {
 	var seen preview.Record
 	svc.Packages = fakePackages{rev: 7, revoke: func(r preview.Record) error { seen = r; return nil }}
 	pv, err := svc.Preview(ctx, who, "svc", in2("billing"), PreviewOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if rec, err := store.GetPreview(ctx, pv.PreviewID, svc.Now()); err != nil || rec.Revision != 7 {
 		t.Fatalf("stored preview = %+v, %v; want revision 7", rec, err)
 	}
@@ -264,9 +250,7 @@ func TestPreviewsInDatabaseMode(t *testing.T) {
 	}
 
 	pv2, err := svc.Preview(ctx, who, "svc", in2("ledger"), PreviewOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	svc.Packages = fakePackages{rev: 8, revoke: func(preview.Record) error {
 		return fmt.Errorf("%w: svc@1.0.0 was removed from the package list", templates.ErrTemplateNotFound)
 	}}
@@ -284,18 +268,14 @@ func TestListTemplatesDefaults(t *testing.T) {
 	older["feanor.json"] = &fstest.MapFile{Data: []byte(strings.Replace(string(older["feanor.json"].Data), `"version": "1.0.0"`, `"version": "0.9.0"`, 1))}
 	src.builds = append([]fstest.MapFS{older}, src.builds...)
 	l, err := svc.ListTemplates(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	list := l.Templates
 	if len(list) != 2 || list[0].Version != "1.0.0" || !list[0].Default || list[1].Default {
 		t.Fatalf("list = %+v; want 1.0.0 first as the default, 0.9.0 after", list)
 	}
 	svc.Templates = defaultingSource{mapSource: src, def: "0.9.0"}
 	l, err = svc.ListTemplates(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if list = l.Templates; len(list) != 2 || list[0].Version != "0.9.0" || !list[0].Default || list[1].Default {
 		t.Errorf("list = %+v; want the source's default 0.9.0 first", list)
 	}
@@ -358,9 +338,7 @@ func TestListTemplatesRevision(t *testing.T) {
 			svc, _, _, _ := newService(t)
 			svc.Packages, svc.Allowed = tc.packages, tc.allowed
 			l, err := svc.ListTemplates(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			if l.Revision != tc.revision || len(l.Templates) != tc.listed {
 				t.Errorf("revision %d with %d templates; want %d with %d", l.Revision, len(l.Templates), tc.revision, tc.listed)
 			}
@@ -431,9 +409,7 @@ func TestPreviewRecordsRevisionBeforeTheTemplate(t *testing.T) {
 			svc.Packages = p
 			svc.Templates = movingSource{mapSource: src, p: p, set: tc.publish}
 			pv, err := svc.Preview(ctx, who, "svc", in2("billing"), PreviewOptions{})
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			if rec, err := store.GetPreview(ctx, pv.PreviewID, svc.Now()); err != nil || rec.Revision != tc.want {
 				t.Errorf("stored preview = %+v, %v; want revision %d", rec, err, tc.want)
 			}

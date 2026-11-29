@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/blakepettersson/feanor/internal/catalog"
 )
 
@@ -70,9 +72,7 @@ func TestGetContextFor(t *testing.T) {
 		{ID: "1", Name: "my-svc", RepoURL: "https://github.com/acme/my-svc"},
 		{ID: "2", Name: "other", RepoURL: "https://github.com/acme/other"},
 	} {
-		if err := store.PutProject(ctx, p); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, store.PutProject(ctx, p))
 	}
 	h := &handlers{d: Deps{Catalog: store}}
 	for _, tc := range []struct {
@@ -106,14 +106,10 @@ func TestGetContextFor(t *testing.T) {
 func TestContextPathOwnersAndConflicts(t *testing.T) {
 	ctx := t.Context()
 	store := catalog.NewMemoryStore()
-	if err := store.PutProject(ctx, catalog.Project{ID: "prj_1", Name: "ledger", Owner: "payments", RepoURL: "https://github.com/acme/ledger", Source: catalog.SourceFeanor}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, store.PutProject(ctx, catalog.Project{ID: "prj_1", Name: "ledger", Owner: "payments", RepoURL: "https://github.com/acme/ledger", Source: catalog.SourceFeanor}))
 	cl := func(source, attr string, v any) catalog.Claim {
 		c, err := catalog.NewClaim(source, attr, v)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return c
 	}
 	rules := []catalog.CodeownersRule{{Pattern: "*", Owners: []string{"ledger-team"}}, {Pattern: "/billing/", Owners: []string{"payments", "@alice"}}, {Pattern: "/vendor/"}}
@@ -236,9 +232,7 @@ func TestConflictDTOsUnreadable(t *testing.T) {
 func TestContextOf(t *testing.T) {
 	cl := func(source, attr string, v any) catalog.Claim {
 		c, err := catalog.NewClaim(source, attr, v)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return c
 	}
 	p := catalog.Project{ID: "1", Name: "ledger", Owner: "ledger-team"}

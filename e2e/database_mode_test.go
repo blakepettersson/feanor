@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/testcontainers/testcontainers-go"
 	tcregistry "github.com/testcontainers/testcontainers-go/modules/registry"
 
@@ -24,17 +26,11 @@ type pushed struct{ version, ref, digest string }
 func pushVersion(t *testing.T, repository, version string) pushed {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "go-service")
-	if err := os.CopyFS(dir, os.DirFS(filepath.Join(repoRoot, "templates", "go-service"))); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.CopyFS(dir, os.DirFS(filepath.Join(repoRoot, "templates", "go-service"))))
 	manifest := filepath.Join(dir, "feanor.yaml")
 	b, err := os.ReadFile(manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(manifest, []byte(strings.Replace(string(b), "version: 0.4.0", "version: "+version, 1)), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(manifest, []byte(strings.Replace(string(b), "version: 0.4.0", "version: "+version, 1)), 0o600))
 	out, err := exec.CommandContext(t.Context(), feanorBin, "templates", "push", dir, repository+":"+version).CombinedOutput()
 	if err != nil {
 		t.Fatalf("templates push: %v\n%s", err, out)
@@ -58,13 +54,9 @@ func TestDatabaseMode(t *testing.T) {
 	ctx := t.Context()
 	reg, err := tcregistry.Run(ctx, tcregistry.DefaultImage)
 	t.Cleanup(func() { _ = testcontainers.TerminateContainer(reg) })
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	host, err := reg.HostAddress(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	repository := host + "/feanor/go-service"
 	older, newer := pushVersion(t, repository, "1.0.0"), pushVersion(t, repository, "2.0.0")
@@ -89,19 +81,11 @@ func TestDatabaseMode(t *testing.T) {
 	// The 1.0.0 tag then moves to another build: the server serves the
 	// digest the revision recorded, not what the tag names now.
 	moved := filepath.Join(t.TempDir(), "go-service")
-	if err := os.CopyFS(moved, os.DirFS(filepath.Join(repoRoot, "templates", "go-service"))); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.CopyFS(moved, os.DirFS(filepath.Join(repoRoot, "templates", "go-service"))))
 	manifest, err := os.ReadFile(filepath.Join(moved, "feanor.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(moved, "feanor.yaml"), []byte(strings.Replace(string(manifest), "version: 0.4.0", "version: 1.0.0", 1)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(moved, "files", "MOVED.md"), []byte("moved\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(moved, "feanor.yaml"), []byte(strings.Replace(string(manifest), "version: 0.4.0", "version: 1.0.0", 1)), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(moved, "files", "MOVED.md"), []byte("moved\n"), 0o600))
 	if out, err := exec.CommandContext(ctx, feanorBin, "templates", "push", moved, older.ref, "--force").CombinedOutput(); err != nil {
 		t.Fatalf("templates push --force: %v\n%s", err, out)
 	}

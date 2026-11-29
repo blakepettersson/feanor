@@ -6,14 +6,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestHostPolicy(t *testing.T) {
 	p, err := newHostPolicy([]string{"feanor", "Feanor.Corp.Example.", "10.0.0.7", "2001:db8:0::7"}, "https://dl.corp.example:8443/base")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, tc := range []struct {
 		host string
 		want bool
@@ -79,9 +79,7 @@ func TestHostPolicy(t *testing.T) {
 // page rebinding its own name to this server sends; /healthz answers any.
 func TestHTTPHandlerHosts(t *testing.T) {
 	hosts, err := newHostPolicy([]string{"feanor.internal"}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	downloads := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("archive")) })
 	h := httpHandler(mcp.NewServer(&mcp.Implementation{Name: "feanor"}, nil), downloads, hosts)
 	for _, tc := range []struct {

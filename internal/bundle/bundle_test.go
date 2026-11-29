@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/Masterminds/sprig/v3"
 
 	"github.com/blakepettersson/feanor/internal/templates"
@@ -30,33 +32,25 @@ func sample() []templates.File {
 
 func TestReproducible(t *testing.T) {
 	a, err := Build(sample())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	reversed := sample()
 	slices.Reverse(reversed)
 	b, err := Build(reversed)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if !bytes.Equal(a.Bytes, b.Bytes) || a.Digest != b.Digest {
 		t.Errorf("input order changed the archive: %s vs %s", a.Digest, b.Digest)
 	}
 	changed := sample()
 	changed[0].Content = []byte("# demo!\n")
 	c, err := Build(changed)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if c.Digest == a.Digest {
 		t.Error("different content gave the same digest")
 	}
 	flipped := sample()
 	flipped[0].Executable = true
 	d, err := Build(flipped)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if d.Digest == a.Digest {
 		t.Error("an executable bit didn't change the digest")
 	}
@@ -70,9 +64,7 @@ func TestReproducible(t *testing.T) {
 func TestDigestIsStable(t *testing.T) {
 	const want = "sha256:859e9ab2146514f309de82d17be55f1ba019d34e6df6d4eef49d1aa0d87f1357"
 	a, err := Build(sample())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if a.Digest != want {
 		t.Errorf("digest = %s, want %s", a.Digest, want)
 	}
@@ -80,13 +72,9 @@ func TestDigestIsStable(t *testing.T) {
 
 func TestEntries(t *testing.T) {
 	a, err := Build(sample())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	zr, err := gzip.NewReader(bytes.NewReader(a.Bytes))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if zr.Name != "" || !zr.ModTime.IsZero() {
 		t.Errorf("gzip header carries name %q, time %v", zr.Name, zr.ModTime)
 	}
@@ -102,16 +90,12 @@ func TestEntries(t *testing.T) {
 		if errors.Is(err, io.EOF) {
 			break
 		}
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		if h.ModTime.Unix() != 0 || h.Uid != 0 || h.Gid != 0 || h.Uname != "" || h.Gname != "" || len(h.PAXRecords) != 0 {
 			t.Errorf("%s: time %v, owner %d:%d %q:%q, pax %v", h.Name, h.ModTime, h.Uid, h.Gid, h.Uname, h.Gname, h.PAXRecords)
 		}
 		body, err := io.ReadAll(tr)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		entries = append(entries, got{h.Name, h.Mode, string(body)})
 	}
 	want := []got{
@@ -137,14 +121,10 @@ func TestUnpacksWithTar(t *testing.T) {
 		t.Skip("no tar on this machine")
 	}
 	a, err := Build(sample())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	dir := t.TempDir()
 	archive := filepath.Join(t.TempDir(), "p.tar.gz")
-	if err := os.WriteFile(archive, a.Bytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(archive, a.Bytes, 0o600))
 	if out, err := exec.CommandContext(t.Context(), tarBin, "-xmzf", archive, "-C", dir).CombinedOutput(); err != nil {
 		t.Fatalf("tar: %v: %s", err, out)
 	}
@@ -156,9 +136,7 @@ func TestUnpacksWithTar(t *testing.T) {
 			continue
 		}
 		fi, err := os.Stat(p)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		if isExec := fi.Mode()&0o100 != 0; isExec != f.Executable {
 			t.Errorf("%s: executable %v, want %v", f.Path, isExec, f.Executable)
 		}
@@ -172,21 +150,13 @@ func TestUnpacksWithTar(t *testing.T) {
 // template, rendered, then built twice.
 func TestBundlesARealTemplate(t *testing.T) {
 	tmpl, err := templates.LoadDir(filepath.Join("..", "..", "templates", "go-service"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	r, err := templates.Render(tmpl, map[string]any{"name": "billing-api", "owner": "payments"}, sprig.HermeticTxtFuncMap())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	a, err := Build(r.Files)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	b, err := Build(r.Files)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if a.Digest != b.Digest || !strings.HasPrefix(a.Digest, "sha256:") || len(a.Digest) != len("sha256:")+64 {
 		t.Errorf("digests %s, %s", a.Digest, b.Digest)
 	}

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // A preview is stored in the database, so a create on another replica works:
@@ -28,9 +30,7 @@ func TestPreviewOnOneReplicaCreateOnAnother(t *testing.T) {
 	// A pv2_ ID, as the previous release's replicas made them, still works
 	// while its build is current.
 	tok, err := json.Marshal(map[string]any{"v": 2, "t": "go-service", "ver": "1.0.0", "d": pv.Digest, "i": map[string]any{"name": "billing", "owner": "finance"}, "p": "local"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	old := call[struct {
 		Project projectOut `json:"project"`
 	}](t, b, "create_project", map[string]any{"preview_id": "pv2_" + base64.RawURLEncoding.EncodeToString(tok)}).Project

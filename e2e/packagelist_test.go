@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -30,13 +32,9 @@ func TestPostgresPackageListAppendOnly(t *testing.T) {
 		Kind: packagelist.KindImport, CreatedBy: "alice", Reason: "seed",
 		Entries: []packagelist.Entry{storetest.Entry("web", "1.0.0", true)},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	conn, err := pgx.Connect(ctx, dbURL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer func() { _ = conn.Close(ctx) }()
 
 	var principal, subject, kind string

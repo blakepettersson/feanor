@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/blakepettersson/feanor/internal/templates/packagelist"
 	"github.com/blakepettersson/feanor/internal/templates/packagelist/storetest"
 )
@@ -128,9 +130,7 @@ func TestNext(t *testing.T) {
 		Entries: []packagelist.Entry{e("web", "1.0.0", true), e("api", "1.0.0", true)},
 	}
 	r, err := packagelist.Next(2, w)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if r.Number != 3 || r.BasedOn != 2 || r.Entries[0].Template != "api" {
 		t.Errorf("Next = %+v; want revision 3 based on 2, entries sorted", r)
 	}
@@ -227,9 +227,7 @@ func TestRemove(t *testing.T) {
 				}
 				return
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			if !slices.Equal(got, tt.want) {
 				t.Errorf("Remove = %+v; want %+v", got, tt.want)
 			}
@@ -243,9 +241,7 @@ func TestRemove(t *testing.T) {
 func TestSetDefault(t *testing.T) {
 	cur := []packagelist.Entry{e("web", "2.0.0", true), e("web", "1.0.0", false)}
 	ed, err := packagelist.SetDefault(cur, "web", "1.0.0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	got, warns := ed.Entries, ed.Warnings
 	if want := []packagelist.Entry{e("web", "2.0.0", false), e("web", "1.0.0", true)}; !slices.Equal(got, want) {
 		t.Errorf("SetDefault = %+v; want %+v", got, want)

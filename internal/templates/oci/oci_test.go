@@ -20,6 +20,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2"
@@ -83,17 +85,11 @@ func (downTarget) Exists(context.Context, ocispec.Descriptor) (bool, error) {
 func (r *registryFake) push(t *testing.T, repository string, fsys fstest.MapFS, tag string) ocispec.Descriptor {
 	t.Helper()
 	tpl, err := templates.Load(fsys)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	target, _ := r.open(repository)
 	desc, err := Push(t.Context(), tpl, target, tag)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := target.Tag(t.Context(), desc, desc.Digest.String()); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, target.Tag(t.Context(), desc, desc.Digest.String()))
 	return desc
 }
 
@@ -116,9 +112,7 @@ func mustNew(t *testing.T, o Options) testSource {
 	t.Helper()
 	o.AllowUnsigned = true
 	s, err := New(o)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return testSource{s}
 }
 
@@ -141,15 +135,11 @@ func TestPushThenLoadKeepsContentDigest(t *testing.T) {
 	reg := &registryFake{}
 	fsys := templateFS("1.0.0", "# {{ .name }}\n")
 	want, err := templates.Load(fsys)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	desc := reg.push(t, repo, fsys, "1.0.0")
 	src := mustNew(t, Options{Refs: []string{repo + ":1.0.0"}, Open: reg.open})
 	got, err := src.Get(t.Context(), "svc")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	// Unsigned mode: where it came from, but no signer.
 	if want := (templates.Origin{Repository: repo, ManifestDigest: desc.Digest.String()}); got.Origin != want {
 		t.Errorf("Origin = %+v, want %+v", got.Origin, want)
@@ -167,13 +157,9 @@ func TestPushIsReproducible(t *testing.T) {
 	first := reg.push(t, repo, templateFS("1.0.0", "# {{ .name }}\n"), "1.0.0")
 	target, _ := reg.open(repo)
 	b, err := content.FetchAll(t.Context(), target, first)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var m ocispec.Manifest
-	if err := json.Unmarshal(b, &m); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(b, &m))
 	if got := m.Annotations[ocispec.AnnotationCreated]; got != created {
 		t.Errorf("created = %q, want the fixed %q", got, created)
 	}
@@ -193,45 +179,29 @@ func TestLoadsWhatOrasPushProduces(t *testing.T) {
 	fsys := templateFS("1.0.0", "hi\n")
 	for p, f := range fsys {
 		full := filepath.Join(dir, p)
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, f.Data, cmpMode(f.Mode)); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o755))
+		require.NoError(t, os.WriteFile(full, f.Data, cmpMode(f.Mode)))
 	}
 	want, err := templates.LoadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	fstore, err := file.New(filepath.Dir(dir))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer func() { _ = fstore.Close() }()
 	layer, err := fstore.Add(ctx, "svc", "", dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	man, err := oras.PackManifest(ctx, fstore, oras.PackManifestVersion1_1, ArtifactType, oras.PackManifestOptions{Layers: []ocispec.Descriptor{layer}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	reg := &registryFake{}
 	target, _ := reg.open(repo)
-	if err := fstore.Tag(ctx, man, "1.0.0"); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, fstore.Tag(ctx, man, "1.0.0"))
 	if _, err := oras.Copy(ctx, fstore, "1.0.0", target, "1.0.0", oras.DefaultCopyOptions); err != nil {
 		t.Fatal(err)
 	}
 
 	src := mustNew(t, Options{Refs: []string{repo + ":1.0.0"}, Open: reg.open})
 	got, err := src.Get(ctx, "svc@1.0.0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if got.Digest != want.Digest {
 		t.Errorf("digest %s, want %s (as loaded from the directory)", got.Digest, want.Digest)
 	}
@@ -252,17 +222,13 @@ func TestTagIsResolvedOnce(t *testing.T) {
 	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now})
 	ctx := t.Context()
 	old, err := src.Get(ctx, "svc")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	moved := reg.push(t, repo, templateFS("1.0.1", "new\n"), "1.0")
 	before := reg.opens
 	clk.advance(24 * time.Hour)
 	// The same list again, as a packages file re-read unchanged.
-	if err := src.SetRefs([]string{repo + ":1.0"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, src.SetRefs([]string{repo + ":1.0"}))
 	if got, err := src.Get(ctx, "svc"); err != nil || got != old {
 		t.Fatalf("a day after the tag moved: got %v, %v; want the build first resolved", got, err)
 	}
@@ -271,9 +237,7 @@ func TestTagIsResolvedOnce(t *testing.T) {
 	}
 
 	// Listed anew, pinned to the moved build.
-	if err := src.SetRefs([]string{repo + ":1.0@" + moved.Digest.String()}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, src.SetRefs([]string{repo + ":1.0@" + moved.Digest.String()}))
 	cur, err := src.Get(ctx, "svc")
 	if err != nil || cur.Manifest.Version != "1.0.1" {
 		t.Fatalf("listed anew: got %v, %v; want 1.0.1", cur, err)
@@ -322,9 +286,7 @@ func TestServesLoadedBuildsWhileRegistryIsDown(t *testing.T) {
 		t.Fatal(err)
 	}
 	reg.down = true
-	if err := src.SetRefs([]string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, src.SetRefs([]string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}))
 	clk.advance(time.Hour)
 	if got, err := src.Get(t.Context(), "svc"); err != nil || got.Ref() != "svc@1.0.0" {
 		t.Errorf("got %v, %v; want the loaded build", got, err)
@@ -358,9 +320,7 @@ func TestBrokenRefIsSkippedAndExplained(t *testing.T) {
 func TestRejectsWhatIsNotATemplatePackage(t *testing.T) {
 	ctx := t.Context()
 	p, err := pack(mustLoad(t, templateFS("1.0.0", "x\n")))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	goodLayer := content.NewDescriptorFromBytes(layerMediaType, p.gz)
 	for _, tc := range []struct {
 		name         string
@@ -375,18 +335,12 @@ func TestRejectsWhatIsNotATemplatePackage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			reg := &registryFake{}
 			target, err := reg.open(repo)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			// The layer is never pushed, so a load that fetched it before
 			// checking the manifest would fail with "not found" instead.
 			man, err := oras.PackManifest(ctx, target, oras.PackManifestVersion1_1, tc.artifactType, oras.PackManifestOptions{Layers: tc.layers(t, target)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := target.Tag(ctx, man, "1"); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
+			require.NoError(t, target.Tag(ctx, man, "1"))
 			src := mustNew(t, Options{Refs: []string{repo + ":1"}, Open: reg.open})
 			if _, err := src.List(ctx); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("want error mentioning %q, got %v", tc.want, err)
@@ -398,9 +352,7 @@ func TestRejectsWhatIsNotATemplatePackage(t *testing.T) {
 func mustLoad(t *testing.T, fsys fstest.MapFS) *templates.Template {
 	t.Helper()
 	tpl, err := templates.Load(fsys)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return tpl
 }
 
@@ -412,9 +364,7 @@ func layerOf(t *testing.T, write func(*tar.Writer)) []byte {
 	tw := tar.NewWriter(gz)
 	write(tw)
 	_ = tw.Flush()
-	if err := gz.Close(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, gz.Close())
 	return buf.Bytes()
 }
 
@@ -482,9 +432,7 @@ func TestEvictionKeepsCurrentBuilds(t *testing.T) {
 	for i := range maxCachedBuilds + 5 {
 		// Each build listed in turn, pinned, as a database revision names it.
 		desc := reg.push(t, repo, templateFS(fmt.Sprintf("1.0.%d", i), "x\n"), "1")
-		if err := src.SetRefs([]string{repo + ":1@" + desc.Digest.String()}); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, src.SetRefs([]string{repo + ":1@" + desc.Digest.String()}))
 		clk.advance(time.Second)
 		var err error
 		if last, err = src.Get(t.Context(), "svc"); err != nil {
@@ -599,9 +547,7 @@ func TestSetRefsAddsAndRemoves(t *testing.T) {
 		reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0.0")
 		reg.push(t, "registry.test/acme/other", otherFS(), "2.0.0")
 		s, err := New(Options{AllowUnsigned: true, Open: reg.open})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		go s.Run(ctx)
@@ -612,24 +558,18 @@ func TestSetRefsAddsAndRemoves(t *testing.T) {
 			// and context, as no loaded package is fetched again.
 			synctest.Wait()
 			ts, err := s.List(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			var out []string
 			for _, tpl := range ts {
 				out = append(out, tpl.Ref())
 			}
 			return strings.Join(out, ",")
 		}
-		if err := s.SetRefs([]string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, s.SetRefs([]string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}))
 		if got := names(); got != "other@2.0.0,svc@1.0.0" {
 			t.Errorf("after adding: %s", got)
 		}
-		if err := s.SetRefs([]string{"registry.test/acme/other:2.0.0"}); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, s.SetRefs([]string{"registry.test/acme/other:2.0.0"}))
 		if got := names(); got != "other@2.0.0" {
 			t.Errorf("after removing: %s", got)
 		}
@@ -645,9 +585,7 @@ func otherFS() fstest.MapFS {
 // A reference that doesn't parse is reported by reads, not dropped silently.
 func TestSetRefsKeepsBadRefsAsErrors(t *testing.T) {
 	s, err := New(Options{AllowUnsigned: true, Open: (&registryFake{}).open})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if err := s.SetRefs([]string{"registry.test/acme/svc"}); err == nil {
 		t.Error("SetRefs accepted a reference without a tag or digest")
 	}
@@ -673,9 +611,7 @@ func TestGetByDigestUsesCacheWithoutRegistry(t *testing.T) {
 	reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0.0")
 	src := mustNew(t, Options{Refs: []string{repo + ":1.0.0"}, Open: reg.open, Now: clk.now})
 	cur, err := src.Get(t.Context(), "svc")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	reg.down = true
 	clk.advance(time.Hour)
 	before := reg.opens
@@ -727,25 +663,15 @@ func TestRefsToTheSameBuildListOnce(t *testing.T) {
 func repack(t *testing.T, reg *registryFake, desc ocispec.Descriptor) ocispec.Descriptor {
 	t.Helper()
 	target, err := reg.open(repo)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	b, err := content.FetchAll(t.Context(), target, desc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var m ocispec.Manifest
-	if err := json.Unmarshal(b, &m); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(b, &m))
 	m.Annotations[ocispec.AnnotationCreated] = "2000-01-01T00:00:00Z"
 	man, err := oras.PackManifest(t.Context(), target, oras.PackManifestVersion1_1, ArtifactType, oras.PackManifestOptions{Layers: m.Layers, ManifestAnnotations: m.Annotations})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := target.Tag(t.Context(), man, man.Digest.String()); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, target.Tag(t.Context(), man, man.Digest.String()))
 	return man
 }
 
@@ -765,14 +691,10 @@ func TestReadsDoNotWaitOnARefresh(t *testing.T) {
 	}
 	src := mustNew(t, Options{Refs: []string{repo + ":1.0.0"}, Open: open, Now: clk.now})
 	cur, err := src.Get(t.Context(), "svc")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	// A second package listed: the next refresh fetches it, and blocks.
 	reg.push(t, "registry.test/acme/other", otherFS(), "2.0.0")
-	if err := src.SetRefs([]string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, src.SetRefs([]string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}))
 	blocking.Store(true)
 	done := make(chan struct{})
 	go func() { defer close(done); src.refresh(t.Context()) }()
@@ -814,23 +736,15 @@ func TestRemovedRefIsNotServedByDigest(t *testing.T) {
 	reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0.0")
 	reg.push(t, "registry.test/acme/other", otherFS(), "2.0.0")
 	s, err := New(Options{AllowUnsigned: true, Open: reg.open})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	src := testSource{s}
-	if err := s.SetRefs([]string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.SetRefs([]string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}))
 	svc, err := src.Get(t.Context(), "svc")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if got, err := src.Get(t.Context(), "svc@"+svc.Digest); err != nil || got != svc {
 		t.Fatalf("by digest while configured: %v, %v", got, err)
 	}
-	if err := s.SetRefs([]string{"registry.test/acme/other:2.0.0"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.SetRefs([]string{"registry.test/acme/other:2.0.0"}))
 	if got, err := src.Get(t.Context(), "svc@"+svc.Digest); err == nil {
 		t.Errorf("by digest after removal: got %s, want an error", got.Ref())
 	}
@@ -854,9 +768,7 @@ func TestSlowFirstRefreshServesWhatLoaded(t *testing.T) {
 		return reg.open(repository)
 	}
 	s, err := New(Options{AllowUnsigned: true, Open: open, Refs: []string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	s.readyWait = 100 * time.Millisecond
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
@@ -884,14 +796,10 @@ func TestRefreshBeforeRefsKnownIsNotReady(t *testing.T) {
 		return reg.open(repository)
 	}
 	s, err := New(Options{AllowUnsigned: true, Open: open})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	s.readyWait = 100 * time.Millisecond
 	s.refresh(t.Context()) // Run's first pass, before the watch has listed anything
-	if err := s.SetRefs([]string{repo + ":1.0.0"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.SetRefs([]string{repo + ":1.0.0"}))
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	defer func() { cancel(); close(release); <-done }()
@@ -915,21 +823,13 @@ func TestMovedRepositoryStillServesByDigest(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, err := New(Options{AllowUnsigned: true, Open: reg.open, Refs: []string{repo + ":1.0.0"}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	src := testSource{s}
 	svc, err := src.Get(t.Context(), "svc")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.SetRefs([]string{moved + ":1.0.0"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, s.SetRefs([]string{moved + ":1.0.0"}))
 	got, err := src.Get(t.Context(), "svc@"+svc.Digest)
-	if err != nil {
-		t.Fatalf("by digest after the move: %v", err)
-	}
+	require.NoError(t, err, "by digest after the move")
 	if got.Origin.ManifestDigest != desc.Digest.String() {
 		t.Errorf("manifest digest %s, want %s", got.Origin.ManifestDigest, desc.Digest)
 	}
@@ -942,22 +842,16 @@ func TestRelistedTemplateDoesNotRestoreRevokedBuilds(t *testing.T) {
 	reg.push(t, repo, templateFS("1.0.0", "bad\n"), "1.0.0")
 	reg.push(t, "registry.test/fixed/svc", templateFS("1.0.1", "good\n"), "1.0.1")
 	s, err := New(Options{AllowUnsigned: true, Open: reg.open})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	src := testSource{s}
 	set := func(refs ...string) {
 		t.Helper()
-		if err := s.SetRefs(refs); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, s.SetRefs(refs))
 		s.refresh(t.Context())
 	}
 	set(repo + ":1.0.0")
 	bad, err := src.Source.Get(t.Context(), "svc")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	set() // the package is removed
 	set("registry.test/fixed/svc:1.0.1")
 	if got, err := src.Source.Get(t.Context(), "svc@"+bad.Digest); !errors.Is(err, templates.ErrTemplateNotFound) {
@@ -991,13 +885,9 @@ func TestRefChangeKeepsServingDuringFetch(t *testing.T) {
 	if s, err = New(Options{AllowUnsigned: true, Open: open}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetRefs([]string{repo + ":1.0.0"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.SetRefs([]string{repo + ":1.0.0"}))
 	s.refresh(t.Context())
-	if err := s.SetRefs([]string{repo + ":1.1.0"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.SetRefs([]string{repo + ":1.1.0"}))
 	fetching.Store(true)
 	s.refresh(t.Context())
 	fetching.Store(false)
@@ -1031,9 +921,7 @@ func TestRefChangeAmongOthersKeepsServing(t *testing.T) {
 	}
 	var err error
 	s, err = New(Options{AllowUnsigned: true, Open: open, Now: clk.now})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	other := "registry.test/acme/other:2.0.0"
 	_ = s.SetRefs([]string{other, repo + ":1.0.0"})
 	s.refresh(t.Context())
@@ -1099,9 +987,7 @@ func TestPushRefKeepsVersionTags(t *testing.T) {
 		return PushRef(t.Context(), mustLoad(t, fsys), ref, reg.open, PushOptions{Force: force})
 	}
 	first, err := push(templateFS("1.0.0", "# one\n"), repo, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if first.Ref != repo+":1.0.0@"+first.Digest || first.Repository != repo || first.Tag != "1.0.0" {
 		t.Errorf("pushed = %+v", first)
 	}
@@ -1210,9 +1096,7 @@ func TestPushRefPushesUnderTheTag(t *testing.T) {
 	store := memory.New()
 	open := func(string) (oras.Target, error) { return laggingRegistry{store}, nil }
 	pushed, err := PushRef(t.Context(), mustLoad(t, templateFS("1.0.0", "# one\n")), repo, open, PushOptions{})
-	if err != nil {
-		t.Fatalf("push to a registry that lags: %v", err)
-	}
+	require.NoError(t, err, "push to a registry that lags")
 	if desc, err := store.Resolve(t.Context(), "1.0.0"); err != nil || desc.Digest.String() != pushed.Digest {
 		t.Errorf("tag 1.0.0 = %v, %v; pushed %s", desc.Digest, err, pushed.Digest)
 	}
@@ -1236,9 +1120,7 @@ func TestCopiedBuildNamesItsRepository(t *testing.T) {
 	if err != nil || first.Origin.Repository != repo {
 		t.Fatalf("Get = %+v, %v", first, err)
 	}
-	if err := src.SetRefs([]string{mirror + ":1.0"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, src.SetRefs([]string{mirror + ":1.0"}))
 	got, err := src.Get(ctx, "svc")
 	if err != nil || got.Origin.Repository != mirror || got.Origin.ManifestDigest != desc.Digest.String() || first.Origin.Repository != repo {
 		t.Fatalf("Get from the copy = %+v, %v; want the build named for %s", got, err, mirror)
@@ -1296,13 +1178,9 @@ func TestGetBuild(t *testing.T) {
 	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now})
 	ctx := t.Context()
 	old, err := src.Get(ctx, "svc")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	moved := reg.push(t, repo, templateFS("1.0.1", "new\n"), "1.0")
-	if err := src.SetRefs([]string{repo + ":1.0@" + moved.Digest.String()}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, src.SetRefs([]string{repo + ":1.0@" + moved.Digest.String()}))
 	if cur, err := src.Get(ctx, "svc"); err != nil || cur.Manifest.Version != "1.0.1" {
 		t.Fatalf("after the move: %v, %v", cur, err)
 	}
@@ -1331,16 +1209,12 @@ func TestGetBuild(t *testing.T) {
 	// cached build, named for the repository the preview recorded.
 	copied := old.Origin
 	copied.Repository = "registry.test/mirror/svc"
-	if err := src.SetRefs([]string{repo + ":1.0", copied.Repository + ":1.0"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, src.SetRefs([]string{repo + ":1.0", copied.Repository + ":1.0"}))
 	_, _ = src.List(ctx)
 	if got, err := src.GetBuild(ctx, copied); err != nil || got.Digest != old.Digest || got.Origin.Repository != copied.Repository || old.Origin.Repository != repo {
 		t.Errorf("GetBuild from the mirror = %+v, %v; want the cached build named for the mirror", got, err)
 	}
-	if err := src.SetRefs([]string{repo + ":1.0"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, src.SetRefs([]string{repo + ":1.0"}))
 	_, _ = src.List(ctx)
 	// A build of a template that isn't served, never.
 	foreign := templates.Origin{Repository: "registry.test/acme/other", ManifestDigest: old.Origin.ManifestDigest}
@@ -1357,17 +1231,13 @@ func TestGetBuild(t *testing.T) {
 	}
 	// Moving the template to another repository revokes builds from the
 	// old one, cached or not.
-	if err := src.SetRefs([]string{"registry.test/elsewhere/svc:1.0"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, src.SetRefs([]string{"registry.test/elsewhere/svc:1.0"}))
 	_, _ = src.List(ctx)
 	if _, err := src.GetBuild(ctx, old.Origin); !errors.Is(err, templates.ErrTemplateNotFound) {
 		t.Errorf("GetBuild after the template moved repository: %v; want not found", err)
 	}
 	// Removing the package revokes it at once.
-	if err := src.SetRefs([]string{"registry.test/acme/other:2.0.0"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, src.SetRefs([]string{"registry.test/acme/other:2.0.0"}))
 	_, _ = src.List(ctx)
 	if _, err := src.GetBuild(ctx, old.Origin); !errors.Is(err, templates.ErrTemplateNotFound) {
 		t.Errorf("GetBuild after the package was removed: %v; want not found", err)
@@ -1381,9 +1251,7 @@ func TestSetPackagesDefaults(t *testing.T) {
 	reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
 	reg.push(t, repo, templateFS("2.0.0", "two\n"), "2.0.0")
 	src := mustNew(t, Options{Open: reg.open, Now: clk.now})
-	if err := src.SetPackages([]Package{{Ref: repo + ":1.0.0", Default: true}, {Ref: repo + ":2.0.0"}}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, src.SetPackages([]Package{{Ref: repo + ":1.0.0", Default: true}, {Ref: repo + ":2.0.0"}}))
 	ctx := t.Context()
 	got, err := src.Get(ctx, "svc")
 	if err != nil || got.Manifest.Version != "1.0.0" || !src.IsDefault(got) {
@@ -1397,9 +1265,7 @@ func TestSetPackagesDefaults(t *testing.T) {
 		t.Errorf("List = %v, %v; want both versions", list, err)
 	}
 	// The default moves.
-	if err := src.SetPackages([]Package{{Ref: repo + ":1.0.0"}, {Ref: repo + ":2.0.0", Default: true}}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, src.SetPackages([]Package{{Ref: repo + ":1.0.0"}, {Ref: repo + ":2.0.0", Default: true}}))
 	if got, err := src.Get(ctx, "svc"); err != nil || got.Manifest.Version != "2.0.0" {
 		t.Errorf("after the default moved: %v, %v; want 2.0.0", got, err)
 	}
@@ -1414,9 +1280,7 @@ func TestSetPackagesPublishesAtOnce(t *testing.T) {
 	if _, err := src.List(t.Context()); err != nil { // the first refresh
 		t.Fatal(err)
 	}
-	if err := src.SetRefs([]string{"registry.test/acme/other:1.0.0"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, src.SetRefs([]string{"registry.test/acme/other:1.0.0"}))
 	// The embedded Source's List: no refresh in between.
 	if got, err := src.Source.Get(t.Context(), "svc"); err == nil {
 		t.Errorf("Get(svc) right after its package was removed = %v; want not found", got)
@@ -1445,9 +1309,7 @@ func TestPublishedRevision(t *testing.T) {
 	reg, clk := &registryFake{}, newClock()
 	reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
 	src := mustNew(t, Options{Open: reg.open, Now: clk.now})
-	if err := src.SetPackagesAt(5, []Package{{Ref: repo + ":1.0.0", Default: true}}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, src.SetPackagesAt(5, []Package{{Ref: repo + ":1.0.0", Default: true}}))
 	if _, err := src.List(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -1461,9 +1323,7 @@ func TestFailedDefaultSaysToNameAnotherVersion(t *testing.T) {
 	reg, clk := &registryFake{}, newClock()
 	reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
 	src := mustNew(t, Options{Open: reg.open, Now: clk.now})
-	if err := src.SetPackages([]Package{{Ref: repo + ":1.0.0"}, {Ref: repo + ":9.9.9", Default: true}}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, src.SetPackages([]Package{{Ref: repo + ":1.0.0"}, {Ref: repo + ":9.9.9", Default: true}}))
 	_, err := src.Get(t.Context(), "svc")
 	if !errors.Is(err, templates.ErrTemplateNotFound) || !strings.Contains(err.Error(), "default version failed to load; name another version") || strings.Contains(err.Error(), "still loading") {
 		t.Errorf("Get(svc) with a failed default: %v", err)
@@ -1478,9 +1338,7 @@ func TestFailedDefaultSaysToNameAnotherVersion(t *testing.T) {
 func TestFailedOnlyDefaultHasNoVersionHint(t *testing.T) {
 	reg, clk := &registryFake{}, newClock()
 	src := mustNew(t, Options{Open: reg.open, Now: clk.now})
-	if err := src.SetPackages([]Package{{Ref: repo + ":9.9.9", Default: true}}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, src.SetPackages([]Package{{Ref: repo + ":9.9.9", Default: true}}))
 	_, err := src.Get(t.Context(), "svc")
 	if err == nil || !strings.Contains(err.Error(), "default version failed to load") || strings.Contains(err.Error(), "name another version") {
 		t.Errorf("Get(svc) with its only version failing: %v", err)
@@ -1494,18 +1352,14 @@ func TestMovedDefaultIsLoadingUntilPublished(t *testing.T) {
 	reg, clk := &registryFake{}, newClock()
 	reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
 	src := mustNew(t, Options{Open: reg.open, Now: clk.now})
-	if err := src.SetRefs([]string{repo + ":9.9.9"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, src.SetRefs([]string{repo + ":9.9.9"}))
 	if _, err := src.Get(t.Context(), "svc"); err == nil || !strings.Contains(err.Error(), "default version failed to load") {
 		t.Fatalf("Get(svc) with its default failing: %v", err)
 	}
 	src.refreshMu.Lock() // a refresh running, so the new list waits for it
 	err := src.SetRefs([]string{repo + ":1.0.0"})
 	src.refreshMu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if _, err := src.Source.Get(t.Context(), "svc"); err == nil || !strings.Contains(err.Error(), "still loading") {
 		t.Errorf("Get(svc) before the new list is published: %v; want still loading", err)
 	}
@@ -1518,18 +1372,14 @@ func TestUnmovedDefaultStaysFailedUntilPublished(t *testing.T) {
 	reg, clk := &registryFake{}, newClock()
 	reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
 	src := mustNew(t, Options{Open: reg.open, Now: clk.now})
-	if err := src.SetPackagesAt(1, []Package{{Ref: repo + ":9.9.9", Default: true}}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, src.SetPackagesAt(1, []Package{{Ref: repo + ":9.9.9", Default: true}}))
 	if _, err := src.Get(t.Context(), "svc"); err == nil || !strings.Contains(err.Error(), "default version failed to load") {
 		t.Fatalf("Get(svc) with its default failing: %v", err)
 	}
 	src.refreshMu.Lock() // a refresh running, so the new list waits for it
 	err := src.SetPackagesAt(2, []Package{{Ref: repo + ":9.9.9", Default: true}, {Ref: repo + ":1.0.0"}})
 	src.refreshMu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if _, err := src.Source.Get(t.Context(), "svc"); err == nil || !strings.Contains(err.Error(), "default version failed to load") {
 		t.Errorf("Get(svc) with the same default before the new list is published: %v; want its default failed", err)
 	}
@@ -1550,9 +1400,7 @@ func TestInspect(t *testing.T) {
 		t.Error("Inspect of a missing tag succeeded")
 	}
 	b, err := FormatPackages([]string{repo + ":1.2"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if refs, err := ParsePackages(b); err != nil || len(refs) != 1 || refs[0] != repo+":1.2" {
 		t.Errorf("FormatPackages doesn't round-trip: %q → %v, %v", b, refs, err)
 	}

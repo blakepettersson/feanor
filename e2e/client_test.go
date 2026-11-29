@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/blakepettersson/feanor/internal/catalog"
 	"github.com/blakepettersson/feanor/internal/delivery"
 )
@@ -144,9 +146,7 @@ func TestPostgresDrafts(t *testing.T) {
 		return p
 	}
 	for _, p := range []catalog.Project{draft("prj_live", "ledger", future), draft("prj_old", "billing", past)} {
-		if err := s.PutProject(ctx, p); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, s.PutProject(ctx, p))
 	}
 	got, err := s.GetProject(ctx, "prj_live")
 	if err != nil || got.State != catalog.StateClient || got.DraftExpiresAt == nil || !got.DraftExpiresAt.Equal(future.Truncate(time.Microsecond)) {
@@ -168,9 +168,7 @@ func TestPostgresDrafts(t *testing.T) {
 	}
 	// Claiming clears the draft fields.
 	got.RepoURL, got.State, got.DraftExpiresAt = "https://github.com/acme/ledger", "", nil
-	if err := s.PutProject(ctx, got); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.PutProject(ctx, got))
 	if got, _ := s.GetProject(ctx, "prj_live"); got.State != "" || got.DraftExpiresAt != nil || got.RepoURL != "https://github.com/acme/ledger" {
 		t.Errorf("claimed = %+v", got)
 	}
@@ -182,9 +180,7 @@ func TestPostgresDeliveries(t *testing.T) {
 	put := func(h, preview string, created time.Time) {
 		t.Helper()
 		d := delivery.Delivery{HandleHash: h, PreviewID: preview, Name: "ledger", Digest: "sha256:" + h, CreatedAt: created, ExpiresAt: created.Add(time.Hour)}
-		if err := s.PutDelivery(ctx, d); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, s.PutDelivery(ctx, d))
 	}
 	// Preview IDs can be long; they are stored, not indexed.
 	long := "pv2_" + strings.Repeat("x", 10_000)
@@ -205,12 +201,8 @@ func TestPostgresDeliveries(t *testing.T) {
 	}
 
 	// Used once; a second completion keeps the first time.
-	if err := s.MarkUsed(ctx, "b", base.Add(2*time.Minute), time.Time{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.MarkUsed(ctx, "b", base.Add(3*time.Minute), time.Time{}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.MarkUsed(ctx, "b", base.Add(2*time.Minute), time.Time{}))
+	require.NoError(t, s.MarkUsed(ctx, "b", base.Add(3*time.Minute), time.Time{}))
 	if got, _ := s.GetDelivery(ctx, "b"); !got.UsedAt.Equal(base.Add(2 * time.Minute)) {
 		t.Errorf("used at %v", got.UsedAt)
 	}
@@ -236,9 +228,7 @@ func TestDeliveryClaims(t *testing.T) {
 	ctx := t.Context()
 	for name, s := range map[string]delivery.Store{"postgres": openStore(t, newDB(t)), "memory": delivery.NewMemoryStore()} {
 		put := func(h string) {
-			if err := s.PutDelivery(ctx, delivery.Delivery{HandleHash: h, PreviewID: "pv2_" + h, Digest: "sha256:" + h, CreatedAt: base, ExpiresAt: base.Add(time.Hour)}); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, s.PutDelivery(ctx, delivery.Delivery{HandleHash: h, PreviewID: "pv2_" + h, Digest: "sha256:" + h, CreatedAt: base, ExpiresAt: base.Add(time.Hour)}))
 		}
 		put("a")
 		claim := func(h string, at time.Time) error { return s.ClaimDelivery(ctx, h, at, at.Add(time.Minute)) }
@@ -251,9 +241,7 @@ func TestDeliveryClaims(t *testing.T) {
 		if err := claim("a", base.Add(time.Minute)); err != nil {
 			t.Errorf("%s: once the hold passed: %v", name, err)
 		}
-		if err := s.ReleaseDelivery(ctx, "a", base.Add(2*time.Minute)); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, s.ReleaseDelivery(ctx, "a", base.Add(2*time.Minute)))
 		if got, _ := s.GetDelivery(ctx, "a"); got.Attempts != 2 || !got.ClaimedUntil.IsZero() {
 			t.Errorf("%s: after release: %+v", name, got)
 		}
@@ -268,12 +256,8 @@ func TestDeliveryClaims(t *testing.T) {
 		}
 
 		put("b")
-		if err := claim("b", base); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.MarkUsed(ctx, "b", base, base.Add(time.Minute)); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, claim("b", base))
+		require.NoError(t, s.MarkUsed(ctx, "b", base, base.Add(time.Minute)))
 		if got, _ := s.GetDelivery(ctx, "b"); got.UsedAt.IsZero() || !got.ClaimedUntil.IsZero() {
 			t.Errorf("%s: used: %+v", name, got)
 		}
@@ -294,29 +278,19 @@ func TestDeliveryClaims(t *testing.T) {
 		// A download whose hold passed, and was taken by another, releases
 		// and finishes without touching the other's hold.
 		put("e")
-		if err := claim("e", base); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, claim("e", base))
 		if err := claim("e", base.Add(time.Minute)); err != nil { // the first's hold passed
 			t.Fatal(err)
 		}
-		if err := s.ReleaseDelivery(ctx, "e", base.Add(time.Minute)); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.MarkUsed(ctx, "e", base.Add(time.Minute), base.Add(time.Minute)); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, s.ReleaseDelivery(ctx, "e", base.Add(time.Minute)))
+		require.NoError(t, s.MarkUsed(ctx, "e", base.Add(time.Minute), base.Add(time.Minute)))
 		if got, _ := s.GetDelivery(ctx, "e"); !got.ClaimedUntil.Equal(base.Add(2 * time.Minute)) {
 			t.Errorf("%s: the second download's hold: %v", name, got.ClaimedUntil)
 		}
 		// A held link outlives its expiry until its download ends.
 		put("f")
-		if err := claim("f", base.Add(59*time.Minute+30*time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.PutDelivery(ctx, delivery.Delivery{HandleHash: "g", PreviewID: "pv2_g", Digest: "sha256:g", CreatedAt: base.Add(time.Hour), ExpiresAt: base.Add(2 * time.Hour)}); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, claim("f", base.Add(59*time.Minute+30*time.Second)))
+		require.NoError(t, s.PutDelivery(ctx, delivery.Delivery{HandleHash: "g", PreviewID: "pv2_g", Digest: "sha256:g", CreatedAt: base.Add(time.Hour), ExpiresAt: base.Add(2 * time.Hour)}))
 		if _, err := s.GetDelivery(ctx, "f"); err != nil {
 			t.Errorf("%s: a held, expired link was dropped: %v", name, err)
 		}

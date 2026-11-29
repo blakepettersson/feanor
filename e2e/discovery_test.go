@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -123,9 +125,7 @@ func discover(t *testing.T, dbURL, api string) (string, error) {
 func byName(t *testing.T, s *postgres.Store) map[string]catalog.Project {
 	t.Helper()
 	ps, err := s.ListProjects(t.Context(), catalog.Filter{IncludeGone: true})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	out := map[string]catalog.Project{}
 	for _, p := range ps {
 		out[p.Name] = p
@@ -142,9 +142,7 @@ func TestDiscoverGitHub(t *testing.T) {
 	ctx := t.Context()
 	dbURL := newDB(t)
 	s := openStore(t, dbURL)
-	if err := s.PutProject(ctx, project("prj_mine", "billing", "payments", "go-service", "1.0.0", time.Hour)); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.PutProject(ctx, project("prj_mine", "billing", "payments", "go-service", "1.0.0", time.Hour)))
 	fork := ghRepo("R_5", "acme", "billing-fork")
 	fork["isFork"] = true
 	f := &fakeGitHub{orgs: map[string][]map[string]any{
@@ -249,9 +247,7 @@ func TestPostgresAbsorbsOwnRepository(t *testing.T) {
 	ctx := t.Context()
 	s := openStore(t, newDB(t))
 	name, err := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrName, "payments")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	url, _ := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrRepoURL, "https://github.com/acme/payments")
 	desc, _ := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrDescription, "Payments")
 	if _, err := s.Observe(ctx, []catalog.Observation{{ExternalID: "github.com:R_1", Namespace: "acme", Sources: []string{catalog.FromGitHubRepo}, Claims: []catalog.Claim{desc, name, url}}}, time.Now()); err != nil {
@@ -259,9 +255,7 @@ func TestPostgresAbsorbsOwnRepository(t *testing.T) {
 	}
 	created := project("prj_mine", "payments", "team-pay", "go-service", "1.0.0", 0)
 	created.RepoURL = "https://github.com/acme/payments"
-	if err := s.PutProject(ctx, created); err != nil {
-		t.Fatalf("registering the repository discovery saw first: %v", err)
-	}
+	require.NoError(t, s.PutProject(ctx, created), "registering the repository discovery saw first")
 	all, _ := s.ListProjects(ctx, catalog.Filter{IncludeGone: true})
 	if len(all) != 1 || all[0].ID != "prj_mine" || all[0].ExternalID != "github.com:R_1" || all[0].Namespace != "acme" || all[0].Description != "Payments" {
 		t.Errorf("projects = %+v", all)
@@ -335,9 +329,7 @@ func TestDiscoverClaimsDraft(t *testing.T) {
 	expires := time.Now().Add(time.Hour)
 	draft := project("prj_draft", "ledger", "payments", "go-service", "1.0.0", 0)
 	draft.RepoURL, draft.State, draft.DraftExpiresAt = "", catalog.StateClient, &expires
-	if err := s.PutProject(ctx, draft); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.PutProject(ctx, draft))
 	f := &fakeGitHub{
 		orgs: map[string][]map[string]any{"acme": {ghRepo("R_7", "acme", "ledger")}, "acme-labs": {}},
 		files: map[string]map[string]string{"ledger": {
@@ -354,9 +346,7 @@ func TestDiscoverClaimsDraft(t *testing.T) {
 		t.Errorf("claimed draft = %+v, %v", p, err)
 	}
 	conn, err := pgx.Connect(ctx, dbURL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer func() { _ = conn.Close(ctx) }()
 	var n int
 	if err := conn.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action = 'project.linked' AND subject = 'prj_draft' AND principal = 'discovery'`).Scan(&n); err != nil || n != 1 {
@@ -501,15 +491,11 @@ func TestObserveOverExpiredDraft(t *testing.T) {
 	expired := time.Now().Add(-time.Hour)
 	draft := project("prj_draft", "ledger", "payments", "go-service", "1.0.0", time.Hour)
 	draft.State, draft.DraftExpiresAt = catalog.StateClient, &expired
-	if err := s.PutProject(ctx, draft); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.PutProject(ctx, draft))
 	var claims []catalog.Claim
 	for attr, v := range map[string]any{catalog.AttrName: "ledger", catalog.AttrRepoURL: "https://github.com/acme/ledger", catalog.AttrArchived: false} {
 		c, err := catalog.NewClaim(catalog.FromGitHubRepo, attr, v)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		claims = append(claims, c)
 	}
 	page := []catalog.Observation{{ExternalID: "github.com:R_1", Namespace: "acme", Sources: []string{catalog.FromGitHubRepo}, Claims: claims}}

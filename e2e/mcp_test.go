@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -100,9 +102,7 @@ func startHTTP(t *testing.T, dbURL, outDir string) (*mcp.ClientSession, string) 
 func startHTTPWith(t *testing.T, dbURL, outDir string, extra func(addr string) []string) (*mcp.ClientSession, string) {
 	t.Helper()
 	l, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	addr := l.Addr().String()
 	_ = l.Close()
 
@@ -113,9 +113,7 @@ func startHTTPWith(t *testing.T, dbURL, outDir string, extra func(addr string) [
 	cmd := exec.CommandContext(t.Context(), feanorBin, args...)
 	cmd.Env = append(os.Environ(), "DATABASE_URL="+dbURL)
 	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, cmd.Start())
 	t.Cleanup(func() {
 		_ = cmd.Process.Signal(os.Interrupt)
 		_ = cmd.Wait()
@@ -124,9 +122,7 @@ func startHTTPWith(t *testing.T, dbURL, outDir string, extra func(addr string) [
 	deadline := time.Now().Add(15 * time.Second)
 	for {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/healthz", http.NoBody)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		resp, err := http.DefaultClient.Do(req)
 		if err == nil {
 			_ = resp.Body.Close()
@@ -149,9 +145,7 @@ func connect(t *testing.T, transport mcp.Transport) *mcp.ClientSession {
 	defer cancel()
 	client := mcp.NewClient(&mcp.Implementation{Name: "feanor-e2e", Version: "test"}, nil)
 	cs, err := client.Connect(ctx, transport, nil)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
+	require.NoError(t, err, "connect")
 	t.Cleanup(func() { _ = cs.Close() })
 	return cs
 }
@@ -166,9 +160,7 @@ func call[T any](t *testing.T, cs *mcp.ClientSession, tool string, args map[stri
 	}
 	var out T
 	b, err := json.Marshal(res.StructuredContent)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if err := json.Unmarshal(b, &out); err != nil {
 		t.Fatalf("%s: decode %s: %v", tool, b, err)
 	}
@@ -360,18 +352,14 @@ func TestHTTPRejectsCrossOriginBrowserRequests(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, endpoint, strings.NewReader(body))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Accept", "application/json, text/event-stream")
 			for k, v := range tc.headers {
 				req.Header.Set(k, v)
 			}
 			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			_ = resp.Body.Close()
 			if tc.want != 0 && resp.StatusCode != tc.want {
 				t.Errorf("status %d, want %d", resp.StatusCode, tc.want)

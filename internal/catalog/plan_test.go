@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // ids hands out prj_new1, prj_new2, ... so a test can name new projects.
@@ -39,9 +41,7 @@ func TestPlanObserve(t *testing.T) {
 	}
 	feanor := func(p Project) []Claim {
 		cs, _, err := PutProjectClaims(nil, p, t0)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return cs
 	}
 	mine := Project{ID: "prj_mine", Name: "billing", RepoURL: "https://github.com/acme/billing", Source: SourceFeanor}

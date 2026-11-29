@@ -6,19 +6,17 @@ import (
 	"os"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/google/jsonschema-go/jsonschema"
 	"go.yaml.in/yaml/v3"
 )
 
 func TestSchemaFileIsCurrent(t *testing.T) {
 	want, err := ManifestSchema()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	got, err := os.ReadFile("../../templates/feanor.schema.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if !bytes.Equal(got, want) {
 		t.Error("templates/feanor.schema.json is out of date: run make schema")
 	}
@@ -28,21 +26,13 @@ func TestSchemaFileIsCurrent(t *testing.T) {
 // loader enforces (a default matching its pattern, valid regexps) are left out.
 func TestSchemaAgreesWithLoader(t *testing.T) {
 	raw, err := ManifestSchema()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var schema jsonschema.Schema
-	if err := json.Unmarshal(raw, &schema); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(raw, &schema))
 	resolved, err := schema.Resolve(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	goService, err := os.ReadFile("../../templates/go-service/feanor.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	const head = "name: svc\nversion: 1.0.0\nrepo: {name: x}\n"
 	for _, tc := range []struct {
@@ -100,17 +90,11 @@ func TestSchemaAgreesWithLoader(t *testing.T) {
 				t.Fatalf("loader: err = %v, want valid=%v (fix the test case)", loadErr, tc.valid)
 			}
 			var doc any
-			if err := yaml.Unmarshal([]byte(tc.manifest), &doc); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, yaml.Unmarshal([]byte(tc.manifest), &doc))
 			b, err := json.Marshal(doc) // the validator wants JSON values
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			var instance any
-			if err := json.Unmarshal(b, &instance); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, json.Unmarshal(b, &instance))
 			schemaErr := resolved.Validate(instance)
 			if (schemaErr == nil) != tc.valid {
 				t.Errorf("schema: err = %v, want valid=%v (the loader agrees with valid=%v)", schemaErr, tc.valid, tc.valid)

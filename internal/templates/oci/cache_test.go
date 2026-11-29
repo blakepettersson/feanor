@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/content"
@@ -24,9 +26,7 @@ import (
 func newCache(t *testing.T) *DiskCache {
 	t.Helper()
 	c, err := OpenDiskCache(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return c
 }
 
@@ -38,9 +38,7 @@ func TestOpenDiskCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	c, err := OpenDiskCache(root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	fi, err := os.Stat(c.Dir())
 	if err != nil || c.Dir() != filepath.Join(root, "feanor") {
 		t.Fatalf("cache dir %s: %v", c.Dir(), err)
@@ -59,16 +57,12 @@ func TestOpenDiskCache(t *testing.T) {
 	}
 
 	notDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(notDir, "feanor"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(filepath.Join(notDir, "feanor"), nil, 0o600))
 	if _, err := OpenDiskCache(notDir); err == nil {
 		t.Error("a file named feanor was accepted as the cache directory")
 	}
 	link := t.TempDir()
-	if err := os.Symlink(t.TempDir(), filepath.Join(link, "feanor")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Symlink(t.TempDir(), filepath.Join(link, "feanor")))
 	if _, err := OpenDiskCache(link); err == nil {
 		t.Error("a symlink was accepted as the cache directory")
 	}
@@ -86,9 +80,7 @@ func TestDiskCacheServesWhenTheRegistryIsDown(t *testing.T) {
 	cache := newCache(t)
 	first := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, Cache: cache})
 	want, err := first.Get(t.Context(), "svc")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	reg.down = true
 	restarted := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, Cache: cache})
@@ -124,18 +116,14 @@ func TestDiskCacheRefetchesATamperedEntry(t *testing.T) {
 	cache := newCache(t)
 	first := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, Cache: cache})
 	want, err := first.Get(t.Context(), "svc")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	dir := filepath.Join(cache.Dir(), cache.entryDir(desc.Digest))
 	blobs, err := filepath.Glob(filepath.Join(dir, "sha256-*"))
 	if err != nil || len(blobs) < 2 {
 		t.Fatalf("entry blobs %v, %v; want the manifest and the layer", blobs, err)
 	}
 	for _, b := range blobs {
-		if err := os.WriteFile(b, []byte("tampered"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(b, []byte("tampered"), 0o600))
 	}
 	if _, err := cache.load(t.Context(), desc.Digest); err == nil {
 		t.Fatal("a tampered entry loaded")
@@ -158,20 +146,14 @@ func TestDiskCacheRefetchesATamperedEntry(t *testing.T) {
 func TestDiskCacheSharedDirectory(t *testing.T) {
 	root := t.TempDir()
 	a, err := OpenDiskCache(root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	b, err := OpenDiskCache(root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	data := []byte(`{"schemaVersion":2}`)
 	desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, data)
 	blobs := map[digest.Digest]recorded{desc.Digest: {desc: desc, data: data}}
 	for _, c := range []*DiskCache{a, b} {
-		if err := c.save(desc, blobs); err != nil {
-			t.Fatalf("save: %v", err)
-		}
+		require.NoError(t, c.save(desc, blobs), "save")
 	}
 	entries, _ := os.ReadDir(filepath.Join(root, "feanor", "builds"))
 	if len(entries) != 1 || entries[0].Name() != blobName(desc.Digest) {
@@ -204,9 +186,7 @@ func TestTagRecords(t *testing.T) {
 		t.Error("a tag nobody recorded was found")
 	}
 	d := digest.FromString("one")
-	if err := c.recordTag(repo, "1.0", d); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, c.recordTag(repo, "1.0", d))
 	if got, ok := c.tag(repo, "1.0"); !ok || got != d {
 		t.Errorf("tag = %s, %v; want %s", got, ok, d)
 	}
@@ -214,9 +194,7 @@ func TestTagRecords(t *testing.T) {
 		t.Error("another tag shares the record")
 	}
 	d2 := digest.FromString("two")
-	if err := c.recordTag(repo, "1.0", d2); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, c.recordTag(repo, "1.0", d2))
 	if got, _ := c.tag(repo, "1.0"); got != d2 {
 		t.Errorf("after the tag moved: %s; want %s", got, d2)
 	}
@@ -285,15 +263,11 @@ func TestDiskCacheRefusesInvalidBlobDigests(t *testing.T) {
 	c := newCache(t)
 	data := []byte(`{"schemaVersion":2}`)
 	desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, data)
-	if err := c.save(desc, map[digest.Digest]recorded{desc.Digest: {desc: desc, data: data}}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, c.save(desc, map[digest.Digest]recorded{desc.Digest: {desc: desc, data: data}}))
 	idx := `{"manifest":{"mediaType":"` + desc.MediaType + `","digest":"` + desc.Digest.String() + `","size":` + strconv.FormatInt(desc.Size, 10) + `},` +
 		`"blobs":[{"mediaType":"` + desc.MediaType + `","digest":"` + desc.Digest.String() + `","size":` + strconv.FormatInt(desc.Size, 10) + `},{"digest":"sha256:../../tags/x","size":1}]}`
 	dir := filepath.Join(c.Dir(), c.entryDir(desc.Digest))
-	if err := os.WriteFile(filepath.Join(dir, entryFile), []byte(idx), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, entryFile), []byte(idx), 0o600))
 	if _, err := c.load(t.Context(), desc.Digest); !errors.Is(err, digest.ErrDigestInvalidFormat) && !errors.Is(err, digest.ErrDigestInvalidLength) {
 		t.Errorf("load = %v; want an invalid digest", err)
 	}
@@ -337,9 +311,7 @@ func TestDiskCacheKeepsServedBuildsWarm(t *testing.T) {
 	used := func() time.Time {
 		t.Helper()
 		fi, err := cache.root.Stat(cache.entryDir(desc.Digest))
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return fi.ModTime()
 	}
 	loaded := clk.now()
@@ -379,9 +351,7 @@ func TestDiskCacheKeepsTheLastGoodBuildInAnOutage(t *testing.T) {
 		t.Fatalf("started in the outage: %v, %v; want the recorded 1.0.1", got, err)
 	}
 	// The record names v1 again (another process, or a failed write).
-	if err := cache.recordTag(repo, "1.0", v1.Digest); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, cache.recordTag(repo, "1.0", v1.Digest))
 	before := reg.opens
 	clk.advance(errorRetry)
 	if got, err := src.Get(t.Context(), "svc"); err != nil || got.Manifest.Version != "1.0.1" {
@@ -419,23 +389,15 @@ func TestDiskCacheReplacesAnEntryWithoutIndex(t *testing.T) {
 	c := newCache(t)
 	data := []byte(`{"schemaVersion":2}`)
 	desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, data)
-	if err := c.root.Mkdir(c.entryDir(desc.Digest), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, c.root.Mkdir(c.entryDir(desc.Digest), 0o700))
 	if _, err := c.load(t.Context(), desc.Digest); err == nil || errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("load of an entry without index: %v; want it reported broken", err)
 	}
 	// Not empty: a rename replaces an empty directory by itself, so only a
 	// leftover file makes save delete what is there.
-	if err := c.root.Mkdir(c.entryDir(desc.Digest), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.root.WriteFile(filepath.Join(c.entryDir(desc.Digest), "leftover"), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.save(desc, map[digest.Digest]recorded{desc.Digest: {desc: desc, data: data}}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, c.root.Mkdir(c.entryDir(desc.Digest), 0o700))
+	require.NoError(t, c.root.WriteFile(filepath.Join(c.entryDir(desc.Digest), "leftover"), []byte("x"), 0o600))
+	require.NoError(t, c.save(desc, map[digest.Digest]recorded{desc.Digest: {desc: desc, data: data}}))
 	if _, err := c.root.Stat(filepath.Join(c.entryDir(desc.Digest), entryFile)); err != nil {
 		t.Errorf("save over an entry without index didn't write one: %v", err)
 	}
@@ -447,15 +409,9 @@ func TestDiskCacheEvictsOrphanTagRecords(t *testing.T) {
 	c := newCache(t)
 	data := []byte(`{"schemaVersion":2}`)
 	desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, data)
-	if err := c.save(desc, map[digest.Digest]recorded{desc.Digest: {desc: desc, data: data}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.recordTag(repo, "1.0", digest.FromString("gone")); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.recordTag(repo, "2.0", desc.Digest); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, c.save(desc, map[digest.Digest]recorded{desc.Digest: {desc: desc, data: data}}))
+	require.NoError(t, c.recordTag(repo, "1.0", digest.FromString("gone")))
+	require.NoError(t, c.recordTag(repo, "2.0", desc.Digest))
 	c.evict()
 	if _, ok := c.tag(repo, "1.0"); ok {
 		t.Error("a tag record naming an uncached build survived eviction")

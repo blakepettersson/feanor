@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/testcontainers/testcontainers-go"
 	tcregistry "github.com/testcontainers/testcontainers-go/modules/registry"
 )
@@ -15,17 +17,11 @@ import (
 func versionDir(t *testing.T, version string) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "go-service")
-	if err := os.CopyFS(dir, os.DirFS(filepath.Join(repoRoot, "templates", "go-service"))); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.CopyFS(dir, os.DirFS(filepath.Join(repoRoot, "templates", "go-service"))))
 	manifest := filepath.Join(dir, "feanor.yaml")
 	b, err := os.ReadFile(manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(manifest, []byte(strings.Replace(string(b), "version: 0.4.0", "version: "+version, 1)), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(manifest, []byte(strings.Replace(string(b), "version: 0.4.0", "version: "+version, 1)), 0o600))
 	return dir
 }
 
@@ -48,13 +44,9 @@ func TestPackagesCLI(t *testing.T) {
 	ctx := t.Context()
 	reg, err := tcregistry.Run(ctx, tcregistry.DefaultImage)
 	t.Cleanup(func() { _ = testcontainers.TerminateContainer(reg) })
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	host, err := reg.HostAddress(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	repository := host + "/feanor/go-service"
 	dbURL := newDB(t)
@@ -101,9 +93,7 @@ func TestPackagesCLI(t *testing.T) {
 
 	// A seeding import into a database with a list writes nothing.
 	file := filepath.Join(t.TempDir(), "packages.yaml")
-	if err := os.WriteFile(file, []byte(exported), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(file, []byte(exported), 0o600))
 	if out = feanor(t, dbURL, true, "packages", "import", file, "--if-empty"); !strings.Contains(out, "already has a package list (revision 5)") {
 		t.Errorf("import --if-empty:\n%s", out)
 	}
@@ -111,9 +101,7 @@ func TestPackagesCLI(t *testing.T) {
 	// it is filled in) writes nothing, so the real file still seeds revision 1.
 	fresh := newDB(t)
 	empty := filepath.Join(t.TempDir(), "empty.yaml")
-	if err := os.WriteFile(empty, []byte("packages: []\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(empty, []byte("packages: []\n"), 0o600))
 	if out = feanor(t, fresh, true, "packages", "import", empty, "--if-empty"); !strings.Contains(out, "lists no packages; nothing imported") {
 		t.Errorf("import --if-empty of an empty file:\n%s", out)
 	}

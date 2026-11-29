@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/testcontainers/testcontainers-go"
 	tcregistry "github.com/testcontainers/testcontainers-go/modules/registry"
@@ -20,13 +22,9 @@ func TestOCITemplatePackageFlow(t *testing.T) {
 	ctx := t.Context()
 	reg, err := tcregistry.Run(ctx, tcregistry.DefaultImage)
 	t.Cleanup(func() { _ = testcontainers.TerminateContainer(reg) })
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	host, err := reg.HostAddress(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	// The registry has no auth; an empty Docker config keeps the
 	// developer's credentials out of it.
@@ -74,9 +72,7 @@ func TestOCITemplatePackageFlow(t *testing.T) {
 	// The audit record names the exact package, which the content digest
 	// alone can't: unsigned here, so no signer.
 	conn, err := pgx.Connect(ctx, dbURL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer func() { _ = conn.Close(ctx) }()
 	var repository, manifestDigest string
 	var signer *string
@@ -99,9 +95,7 @@ func TestOCITemplatePackageFlow(t *testing.T) {
 	if entries, err := filepath.Glob(filepath.Join(cacheDir, "feanor", "builds", "sha256-*", "entry.json")); err != nil || len(entries) != 1 {
 		t.Fatalf("cache entries %v, %v; want the one package", entries, err)
 	}
-	if err := reg.Stop(ctx, nil); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, reg.Stop(ctx, nil))
 	cold := startStdioWith(t, dbURL, outDir, "--template-ref", tagged, "--allow-unsigned", "--cache-dir", cacheDir)
 	ts := call[struct {
 		Templates []templateOut `json:"templates"`
@@ -117,13 +111,9 @@ func TestPushWritesPackagesAndKeepsVersions(t *testing.T) {
 	ctx := t.Context()
 	reg, err := tcregistry.Run(ctx, tcregistry.DefaultImage)
 	t.Cleanup(func() { _ = testcontainers.TerminateContainer(reg) })
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	host, err := reg.HostAddress(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	repo := host + "/feanor/go-service"
 	push := func(dir string, args ...string) (string, error) {
@@ -132,19 +122,13 @@ func TestPushWritesPackagesAndKeepsVersions(t *testing.T) {
 	}
 
 	tpl := filepath.Join(t.TempDir(), "go-service")
-	if err := os.CopyFS(tpl, os.DirFS(filepath.Join(repoRoot, "templates", "go-service"))); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.CopyFS(tpl, os.DirFS(filepath.Join(repoRoot, "templates", "go-service"))))
 	// In a directory that doesn't exist yet, beside another template's
 	// entry and a comment, which are kept.
 	pkg := filepath.Join(t.TempDir(), "deploy", "packages.yaml")
-	if err := os.MkdirAll(filepath.Dir(pkg), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Dir(pkg), 0o755))
 	other := "ghcr.io/acme/feanor-templates/python-service:0.4.0"
-	if err := os.WriteFile(pkg, []byte("# prod\npackages:\n  - ref: "+other+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(pkg, []byte("# prod\npackages:\n  - ref: "+other+"\n"), 0o644))
 	out, err := push(tpl, "--packages", pkg)
 	if err != nil {
 		t.Fatalf("push: %v\n%s", err, out)
@@ -160,9 +144,7 @@ func TestPushWritesPackagesAndKeepsVersions(t *testing.T) {
 		t.Errorf("same content again: %v\n%s", err, out)
 	}
 	readme := filepath.Join(tpl, "files", "README.md.tmpl")
-	if err := os.WriteFile(readme, []byte("# changed\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(readme, []byte("# changed\n"), 0o644))
 	if out, err := push(tpl); err == nil || !strings.Contains(out, "a released version is never replaced") {
 		t.Errorf("other content, same version: %v\n%s", err, out)
 	}
@@ -170,9 +152,7 @@ func TestPushWritesPackagesAndKeepsVersions(t *testing.T) {
 		t.Errorf("--force: %v\n%s", err, out)
 	}
 	manifest, err := os.ReadFile(filepath.Join(tpl, "feanor.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	version := regexp.MustCompile(`(?m)^version:\s*(\S+)`).FindSubmatch(manifest)
 	if version == nil {
 		t.Fatalf("no version in\n%s", manifest)
@@ -191,13 +171,9 @@ func TestTrustPolicyRefusesUnsignedPackage(t *testing.T) {
 	ctx := t.Context()
 	reg, err := tcregistry.Run(ctx, tcregistry.DefaultImage)
 	t.Cleanup(func() { _ = testcontainers.TerminateContainer(reg) })
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	host, err := reg.HostAddress(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	ref := host + "/feanor/go-service:0.1"
 	if out, err := exec.CommandContext(ctx, feanorBin, "templates", "push",
@@ -209,9 +185,7 @@ func TestTrustPolicyRefusesUnsignedPackage(t *testing.T) {
 	// no network for TUF.
 	policy := filepath.Join(t.TempDir(), "trust.yaml")
 	trustedRoot := filepath.Join(repoRoot, "e2e", "testdata", "sigstore-trusted-root.json")
-	if err := os.WriteFile(policy, []byte("signers:\n  - issuer: https://token.actions.githubusercontent.com\n    subjectRegExp: ^https://github\\.com/acme/\ntrustedRoot: "+trustedRoot+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(policy, []byte("signers:\n  - issuer: https://token.actions.githubusercontent.com\n    subjectRegExp: ^https://github\\.com/acme/\ntrustedRoot: "+trustedRoot+"\n"), 0o600))
 	cs := startStdioWith(t, newDB(t), t.TempDir(), "--template-ref", ref, "--trust-policy", policy)
 	msg := toolError(t, cs, "list_templates", nil)
 	if !strings.Contains(msg, "unsigned: no Sigstore bundle") {

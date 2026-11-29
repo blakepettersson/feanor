@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/blakepettersson/feanor/internal/templates"
 )
 
@@ -82,9 +84,7 @@ func TestCheckReplacementsSpellings(t *testing.T) {
 		{Value: "BillingAPI", Input: "name", Form: FormGo},
 		{Value: "PAYMENTS", Input: "owner", Form: FormUpperSnake},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if got, want := spellingsOf(rs, "name"), []string{"BILLING_API:upper-snake", "BillingAPI:go-initialisms", "BillingApi:camel", "billing-api:plain", "billingApi:lower-camel", "billing_api:snake"}; !slices.Equal(got, want) {
 		t.Errorf("name: %v, want %v", got, want)
 	}
@@ -107,9 +107,7 @@ func TestCheckReplacementsSpellings(t *testing.T) {
 		{Value: "billing-api", Input: "name", Type: templates.TypeString},
 		{Value: "billing_api", Input: "team", Type: templates.TypeString},
 	}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if got, want := spellingsOf(rs, "name"), []string{"BILLING_API:upper-snake", "BillingApi:camel", "billing-api:plain", "billingApi:lower-camel"}; !slices.Equal(got, want) {
 		t.Errorf("name: %v, want %v", got, want)
 	}
@@ -129,9 +127,7 @@ func TestCheckReplacementsSpellings(t *testing.T) {
 		{Value: "billing-api", Input: "name", Type: templates.TypeString},
 		{Value: "Payments", Input: "owner", Type: templates.TypeString},
 	}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if got := spellingsOf(rs, "owner"); !slices.Equal(got, []string{"Payments:plain"}) {
 		t.Errorf("owner: %v", got)
 	}
@@ -162,13 +158,9 @@ func TestPlanInitSpellings(t *testing.T) {
 	})
 	opts := InitOptions{Name: "svc", Replacements: []Replacement{{Value: "billing-api", Input: "name", Type: templates.TypeString}}}
 	plan, err := PlanInit(src, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	rep, err := CheckPlan(plan, src, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if !rep.RoundTrip.OK() {
 		t.Errorf("round trip: %+v", rep.RoundTrip)
 	}
@@ -185,9 +177,7 @@ func TestPlanInitSpellings(t *testing.T) {
 	}
 	opts.Spellings = opts.Spellings[:1]
 	plan, err = PlanInit(src, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if rep, err := CheckPlan(plan, src, nil, nil); err != nil || !rep.OK() {
 		t.Errorf("with --spelling: %+v, %v", rep, err)
 	}
@@ -195,9 +185,7 @@ func TestPlanInitSpellings(t *testing.T) {
 
 func TestSuggest(t *testing.T) {
 	s, err := Suggest([]byte(`{"template":"go-service","version":"0.3.0","inputs":{"app":"web","owner":"payments","name":"ledger","port":8081,"ratio":0.5,"with_docker":true,"description":""}}`))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if s.Template != "go-service@0.3.0" || !slices.Equal(s.Replace, []string{"ledger=name", "web=app", "payments=owner", "8081=port:int"}) || !slices.Equal(s.Input, []string{"with_docker:bool=true"}) || !slices.Equal(s.ByHand, []string{"description", "ratio"}) {
 		t.Errorf("suggestions = %+v", s)
 	}
@@ -228,9 +216,7 @@ func TestSuggest(t *testing.T) {
 func TestBackMapperGoInitialisms(t *testing.T) {
 	m := &templates.Manifest{Inputs: []templates.Input{{Name: "name", Type: templates.TypeString}}}
 	s, err := Samples(m, map[string]any{"name": "billing-api"}, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	back := backMapper(s.Values)
 	sample := s.Values[0].Sample
 	for f, want := range map[Form]string{FormCamel: "cmd/BillingApi/x.go", FormGo: "cmd/BillingAPI/x.go"} {

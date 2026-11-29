@@ -23,6 +23,7 @@ linters:
     - perfsprint
     - rowserrcheck
     - sqlclosecheck
+    - testifylint
     - thelper
     - tparallel
     - unconvert
@@ -32,6 +33,10 @@ linters:
     - whitespace
 
   settings:
+    # Every check, so testify is used one way: require for what a test can't
+    # continue past, expected before actual, and the specific assertion.
+    testifylint:
+      enable-all: true
     # Stricter than the defaults, as Argo CD's .golangci.yaml runs them.
     govet:
       enable-all: true

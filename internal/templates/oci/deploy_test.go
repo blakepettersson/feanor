@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"go.yaml.in/yaml/v3"
 )
 
@@ -15,9 +17,7 @@ import (
 // make a fresh install serve nothing, or trust too much.
 func TestDeployTrustPolicy(t *testing.T) {
 	manifest, err := os.ReadFile(filepath.Join("..", "..", "..", "deploy", "k8s", "feanor.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var policy string
 	for doc := range strings.SplitSeq(string(manifest), "\n---\n") {
 		var cm struct {
@@ -33,13 +33,9 @@ func TestDeployTrustPolicy(t *testing.T) {
 		t.Fatal("no feanor-trust ConfigMap with trust.yaml in deploy/k8s/feanor.yaml")
 	}
 	path := filepath.Join(t.TempDir(), "trust.yaml")
-	if err := os.WriteFile(path, []byte(policy), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(policy), 0o600))
 	p, err := LoadPolicy(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if len(p.Signers) != 1 || p.Signers[0].Issuer != "https://token.actions.githubusercontent.com" {
 		t.Fatalf("signers = %+v", p.Signers)
 	}

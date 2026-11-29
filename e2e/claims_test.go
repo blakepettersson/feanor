@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/jackc/pgx/v5"
 	_ "github.com/jackc/pgx/v5/stdlib" // the "pgx" database/sql driver goose runs on
 	"github.com/pressly/goose/v3"
@@ -20,9 +22,7 @@ func sqlExec(t *testing.T, dbURL, q string, args ...any) {
 	t.Helper()
 	ctx := t.Context()
 	conn, err := pgx.Connect(ctx, dbURL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer func() { _ = conn.Close(ctx) }()
 	if _, err := conn.Exec(ctx, q, args...); err != nil {
 		t.Fatal(err)
@@ -47,13 +47,9 @@ func TestPostgresClaims(t *testing.T) {
 	expires := time.Now().Add(time.Hour)
 	p := project("prj_1", "ledger", "payments", "go-service", "1.0.0", 0)
 	p.RepoURL, p.State, p.DraftExpiresAt = "", catalog.StateClient, &expires
-	if err := s.PutProject(ctx, p); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.PutProject(ctx, p))
 	draft, err := s.Claims(ctx, "prj_1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if got := summary(draft); got != "name/feanor owner/feanor template/feanor" {
 		t.Fatalf("draft claims = %s", got)
 	}
@@ -64,9 +60,7 @@ func TestPostgresClaims(t *testing.T) {
 
 	// Linked: a new repo_url claim; the others confirmed, not observed again.
 	p.RepoURL, p.State, p.DraftExpiresAt = "https://github.com/acme/ledger", "", nil
-	if err := s.PutProject(ctx, p); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.PutProject(ctx, p))
 	linked, _ := s.Claims(ctx, "prj_1")
 	if got := summary(linked); got != "name/feanor owner/feanor repo_url/feanor template/feanor" {
 		t.Fatalf("linked claims = %s", got)
@@ -81,9 +75,7 @@ func TestPostgresClaims(t *testing.T) {
 	// next write: the project stored is the resolution, not what was put.
 	sqlExec(t, dbURL, `INSERT INTO claims VALUES ('prj_1', 'owner', 'github.codeowners', '"ledger-team"', 'declared', now(), now())`)
 	p.Owner = "payments-2"
-	if err := s.PutProject(ctx, p); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.PutProject(ctx, p))
 	if got, _ := s.GetProject(ctx, "prj_1"); got.Owner != "ledger-team" {
 		t.Errorf("owner = %q, want CODEOWNERS' over Feanor's", got.Owner)
 	}
@@ -96,9 +88,7 @@ func TestPostgresClaims(t *testing.T) {
 	past := time.Now().Add(-time.Minute)
 	old := project("prj_old", "billing", "payments", "go-service", "1.0.0", 0)
 	old.RepoURL, old.State, old.DraftExpiresAt = "", catalog.StateClient, &past
-	if err := s.PutProject(ctx, old); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.PutProject(ctx, old))
 	if got, err := s.Claims(ctx, "prj_old"); err != nil || len(got) != 0 {
 		t.Errorf("expired draft's claims = %s, %v", summary(got), err)
 	}
@@ -109,9 +99,7 @@ func TestPostgresClaims(t *testing.T) {
 	oldObserved := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	sqlExec(t, dbURL, `UPDATE claims SET observed_at = $1 WHERE project_id = 'prj_old' AND source = 'feanor'`, oldObserved)
 	old.RepoURL, old.State, old.DraftExpiresAt = "https://github.com/acme/billing", "", nil
-	if err := s.PutProject(ctx, old); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.PutProject(ctx, old))
 	if got, _ := s.GetProject(ctx, "prj_old"); got.Owner != "billing-team" {
 		t.Errorf("relinked owner = %q, want CODEOWNERS' over Feanor's", got.Owner)
 	}
@@ -131,14 +119,10 @@ func TestPostgresMigratesProjectsToClaims(t *testing.T) {
 	ctx := t.Context()
 	dbURL := newDB(t)
 	db, err := sql.Open("pgx", dbURL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer func() { _ = db.Close() }()
 	gp, err := goose.NewProvider(goose.DialectPostgres, db, os.DirFS("../internal/catalog/postgres/migrations"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if _, err := gp.UpTo(ctx, 4); err != nil {
 		t.Fatal(err)
 	}
@@ -164,9 +148,7 @@ func TestPostgresMigratesProjectsToClaims(t *testing.T) {
 		"blank": "name/feanor repo_url/feanor",
 	} {
 		cs, err := s.Claims(ctx, id)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		if got := summary(cs); got != want {
 			t.Errorf("%s: claims = %s, want %s", id, got, want)
 		}
@@ -178,13 +160,9 @@ func TestPostgresMigratesProjectsToClaims(t *testing.T) {
 		// What the migration wrote is what this release would have: putting
 		// the project again changes no value, so none is observed anew.
 		mine, err := catalog.FeanorClaims(before[id])
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		next, resolved, err := catalog.PutProjectClaims(cs, before[id], time.Now())
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		want := before[id]
 		if strings.TrimSpace(want.Owner) == "" {
 			want.Owner = "" // a blank owner is no owner: nothing claims it

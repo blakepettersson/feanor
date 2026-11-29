@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/blakepettersson/feanor/internal/templates"
 )
 
@@ -53,9 +55,7 @@ func TestRewriteRoundTrips(t *testing.T) {
 	}
 	rs, err := checkReplacements(append(reps, Replacement{Value: "x", Input: "unused"}), nil)
 	sorted, given := rs.reps, rs.given
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, text := range []string{
 		"service billing-api, team billing",
 		"${billing-api}",                 // a lone brace right before a value
@@ -98,9 +98,7 @@ func TestCountAgreesWithRewrite(t *testing.T) {
 
 func TestSidecarPathIsAbsolute(t *testing.T) {
 	wd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if got, want := SidecarPath("."), wd+".init.json"; got != want {
 		t.Errorf(`SidecarPath(".") = %q, want %q`, got, want)
 	}
@@ -118,9 +116,7 @@ func renderString(t *testing.T, text string, given map[string]any) string {
 		{Path: "files/out.txt.tmpl", Content: []byte(text)},
 	}}
 	tpl, err := p.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	r, err := templates.Render(tpl, given, funcs)
 	if err != nil {
 		t.Fatalf("render %q: %v", text, err)
@@ -161,9 +157,7 @@ func TestPlanInit(t *testing.T) {
 		{Value: "nowhere", Input: "region", Type: templates.TypeString},
 		{Value: "eu-west", Input: "region2", Type: templates.TypeString},
 	}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	// Only paths a replacement changed: the escaped {{cookiecutter.x}} isn't.
 	if want := []Rename{
 		{From: "billing-api/main.go", To: "{{ .name }}/main.go"},
@@ -221,18 +215,14 @@ func TestPlanInit(t *testing.T) {
 		{Value: "billing-api", Input: "name", Type: templates.TypeString},
 		{Value: "eu-west", Input: "region", Type: templates.TypeString},
 	}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if slices.ContainsFunc(manyPlan.Warnings, func(w string) bool { return strings.Contains(w, `"eu-west"`) }) {
 		t.Errorf("one directory warned as frequent: %v", manyPlan.Warnings)
 	}
 
 	// The plan loads, and reproduces its source.
 	rep, err := CheckPlan(plan, src, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if !rep.RoundTrip.OK() {
 		t.Errorf("round trip = %+v", rep.RoundTrip)
 	}
@@ -278,17 +268,13 @@ func TestPlanInitRefuses(t *testing.T) {
 		{Value: "billing-api", Input: "name", Type: templates.TypeString},
 		{Value: "billing", Input: "a#b", Type: templates.TypeString},
 	}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if _, err := CheckPlan(plan, src, nil, nil); err == nil || !strings.Contains(err.Error(), `"a#b"`) {
 		t.Errorf("bad input name: %v", err)
 	}
 	// A template name the loader refuses fails the check, not the plan.
 	plan, err = PlanInit(src, InitOptions{Name: "Bad Name", Replacements: []Replacement{{Value: "billing-api", Input: "name", Type: templates.TypeString}}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if _, err := CheckPlan(plan, src, nil, nil); err == nil || !strings.Contains(err.Error(), "doesn't load") {
 		t.Errorf("bad name: %v", err)
 	}
@@ -302,9 +288,7 @@ func TestManifest(t *testing.T) {
 	}}
 	rs, err := checkReplacements(opts.Replacements, nil)
 	given := rs.given
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	b, warnings := manifestFor(opts, given)
 	m, err := templates.ParseManifest(b)
 	if err != nil {
@@ -338,9 +322,7 @@ func TestWritePlan(t *testing.T) {
 		{Path: "files/bin/run.sh", Content: []byte("#!/bin/sh\n"), Executable: true},
 	}}
 	sc := Sidecar{Source: "/src", Given: map[string]string{"name": "x"}, Keeps: []Keep{{Value: "a", Path: "b"}}}
-	if err := WritePlan(dir, plan, sc); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, WritePlan(dir, plan, sc))
 	info, err := os.Stat(filepath.Join(dir, "files/bin/run.sh"))
 	if err != nil || info.Mode().Perm()&0o111 == 0 {
 		t.Errorf("run.sh: %v, %v", info, err)
@@ -352,9 +334,7 @@ func TestWritePlan(t *testing.T) {
 	}
 
 	// A rerun replaces it whole: a file the new plan lacks is gone.
-	if err := WritePlan(dir, InitPlan{Files: plan.Files[:1]}, sc); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, WritePlan(dir, InitPlan{Files: plan.Files[:1]}, sc))
 	if _, err := os.Stat(filepath.Join(dir, "files")); !os.IsNotExist(err) {
 		t.Errorf("rerun kept an old file: %v", err)
 	}
@@ -439,16 +419,12 @@ func TestPlanInitInputs(t *testing.T) {
 		},
 	}
 	plan, err := PlanInit(src, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if want := map[string]any{"name": "guestbook", "owner": "platform-team", "with_docker": "true", "replicas": "3"}; fmt.Sprint(plan.Given) != fmt.Sprint(want) {
 		t.Errorf("given = %v, want %v", plan.Given, want)
 	}
 	tpl, err := plan.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	inputs := map[string]templates.Input{}
 	for _, in := range tpl.Manifest.Inputs {
 		inputs[in.Name] = in
@@ -480,9 +456,7 @@ func TestPlanInitInputs(t *testing.T) {
 		"env.sh":     {Content: []byte("TEAM=PLATFORM_TEAM\n")},
 	}}
 	plan, err = PlanInit(leaky, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if !slices.Equal(plan.Fixed, []string{"owner", "with_docker", "replicas"}) {
 		t.Errorf("fixed = %v", plan.Fixed)
 	}
@@ -539,9 +513,7 @@ func TestPlanInitLiterals(t *testing.T) {
 		Literals: []string{"kargo.akuity.io", "{{akuity}}"},
 	}
 	plan, err := PlanInit(src, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	files := map[string]string{}
 	for _, f := range plan.Files {
 		files[f.Path] = string(f.Content)
@@ -571,9 +543,7 @@ func TestPlanInitLiterals(t *testing.T) {
 	// A literal kept nowhere, or holding no value, is a warning.
 	opts.Literals = []string{"absent.akuity.io", "guestbook"}
 	plan, err = PlanInit(src, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if len(plan.Warnings) != 2 || !strings.Contains(plan.Warnings[0], "kept nowhere") || !strings.Contains(plan.Warnings[1], "protects nothing") {
 		t.Errorf("warnings = %q", plan.Warnings)
 	}
@@ -590,9 +560,7 @@ func TestPlanInitLiterals(t *testing.T) {
 	opts.Literals = []string{"kargo.akuity.io", "kargo.akuity.io", "{{kargo.akuity}}"}
 	opts.Inputs = []Replacement{{Value: "kargo.akuity", Input: "group", Type: templates.TypeString}}
 	plan, err = PlanInit(dirs, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if want := []LiteralUse{{Text: "kargo.akuity.io", Count: 3}, {Text: "{{kargo.akuity}}", Count: 1}}; !slices.Equal(plan.Literals, want) {
 		t.Errorf("literals = %+v, want %+v", plan.Literals, want)
 	}
