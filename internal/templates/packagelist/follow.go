@@ -59,6 +59,7 @@ type Follower struct {
 	synced  bool  // the Source has been set from the database at least once
 	started bool  // the Source has been set at all, if only to nothing
 	served  int64 // the revision the Source serves; 0 for none
+	listed  int   // how many packages revision served lists
 	problem string
 }
 
@@ -135,20 +136,33 @@ func (f *Follower) set(ctx context.Context, n int64) error {
 	if !f.synced || n != f.served {
 		slog.Info("package list", "revision", n, "packages", len(pkgs))
 	}
-	f.synced, f.started, f.served = true, true, n
+	f.synced, f.started, f.served, f.listed = true, true, n, len(pkgs)
 	return nil
 }
 
-// Read reports whether the database has been read: when not, Revision's 0
-// means "unknown", not "no revision".
-func (f *Follower) Read() bool {
+// Readable reports whether the last check read the database: when not, the
+// revision read before (if any) is still served, and Latest's 0 may mean
+// "unknown" rather than "no revision".
+func (f *Follower) Readable() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.synced
+	return f.synced && f.problem == ""
+}
+
+// Packages is how many packages the latest revision read lists.
+func (f *Follower) Packages() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.listed
+}
+
+// Describe says where the list is kept and how a package is added to it.
+func (*Follower) Describe() (where, add string) {
+	return "the package list in its database", "feanor packages add REF (or, into a database never given a list, feanor packages import FILE)"
 }
 
 // Latest is the latest revision read from the database, which the Source
-// may not serve yet (Revision): 0 for none, or none read (Read).
+// may not serve yet (Revision): 0 for none, or none read (Readable).
 func (f *Follower) Latest() int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()

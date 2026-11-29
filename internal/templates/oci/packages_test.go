@@ -179,7 +179,7 @@ func TestFileFollower(t *testing.T) {
 	writeFile(t, path, first)
 	clk := newClock()
 	src := mustNew(t, Options{Refs: []string{goRef}, Open: (&registryFake{}).open, Now: clk.now})
-	f := NewFileFollower(path, src.Source, []byte(first))
+	f := NewFileFollower(path, src.Source, []string{goRef}, []byte(first))
 	f.Now, f.Every = clk.now, time.Minute
 	refs := func() []string {
 		src.mu.Lock()
@@ -191,6 +191,9 @@ func TestFileFollower(t *testing.T) {
 		return out
 	}
 
+	if !f.Readable() || f.Packages() != 1 {
+		t.Errorf("at the start: readable %v, %d packages; want readable, 1", f.Readable(), f.Packages())
+	}
 	f.Sync(t.Context()) // unchanged: nothing set
 	writeFile(t, path, "packages:\n  - ref: "+goRef+"\n  - ref: "+pyRef+"\n")
 	f.Sync(t.Context()) // within Every: the last read is reused
@@ -202,12 +205,27 @@ func TestFileFollower(t *testing.T) {
 	if got := refs(); !slices.Equal(got, []string{goRef, pyRef}) {
 		t.Errorf("after Every: %v; want python-service added", got)
 	}
+	if !f.Readable() || f.Packages() != 2 {
+		t.Errorf("after the change: readable %v, %d packages; want readable, 2", f.Readable(), f.Packages())
+	}
 	// A broken edit keeps the last good set (the rest is TestFollowNext's).
 	writeFile(t, path, "packages: [")
 	clk.advance(time.Minute)
 	f.Sync(t.Context())
 	if got := refs(); !slices.Equal(got, []string{goRef, pyRef}) {
 		t.Errorf("after a broken edit: %v; want the last good set", got)
+	}
+	if f.Readable() || f.Packages() != 2 {
+		t.Errorf("after a broken edit: readable %v, %d packages; want unreadable, still 2", f.Readable(), f.Packages())
+	}
+	writeFile(t, path, "packages: []\n")
+	clk.advance(time.Minute)
+	f.Sync(t.Context())
+	if !f.Readable() || f.Packages() != 0 {
+		t.Errorf("after emptying the file: readable %v, %d packages; want readable, 0", f.Readable(), f.Packages())
+	}
+	if where, add := f.Describe(); where != "its packages file" || !strings.Contains(add, "packages file") || strings.Contains(add, "feanor packages") {
+		t.Errorf("Describe: %q, %q; want the file named, and no database command", where, add)
 	}
 }
 

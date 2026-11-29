@@ -208,18 +208,26 @@ func TestPV2PreviewWhileCurrent(t *testing.T) {
 }
 
 // fakePackages is a database follower serving revision rev, having read
-// latest (rev when 0), refusing previews revoke says; unread when the
-// database couldn't be read.
+// latest (rev when 0) naming pkgs packages, refusing previews revoke says;
+// unreadable when the last check failed.
 type fakePackages struct {
-	rev    int64
-	latest int64
-	unread bool
-	revoke func(preview.Record) error
+	rev        int64
+	latest     int64
+	pkgs       int
+	unreadable bool
+	revoke     func(preview.Record) error
 }
 
 func (f fakePackages) Revision() int64 { return f.rev }
 
-func (f fakePackages) Read() bool { return !f.unread }
+func (f fakePackages) Readable() bool { return !f.unreadable }
+
+func (f fakePackages) Packages() int { return f.pkgs }
+
+func (fakePackages) Describe() (where, add string) {
+	// As packagelist.Follower says it.
+	return "the package list in its database", "feanor packages add REF (or, into a database never given a list, feanor packages import FILE)"
+}
 
 func (f fakePackages) Latest() int64 {
 	if f.latest != 0 {
@@ -293,10 +301,33 @@ func TestListTemplatesDefaults(t *testing.T) {
 	}
 }
 
-// list_templates reports the package list revision served in database mode,
-// and says why an empty list is empty there.
+// fileList is a packages file follower naming pkgs packages; unreadable
+// when the last read failed.
+type fileList struct {
+	pkgs       int
+	unreadable bool
+}
+
+func (fileList) Revision() int64 { return 0 }
+
+func (fileList) Latest() int64 { return 0 }
+
+func (f fileList) Readable() bool { return !f.unreadable }
+
+func (f fileList) Packages() int { return f.pkgs }
+
+func (fileList) Describe() (where, add string) {
+	// As oci.FileFollower says it.
+	return "its packages file", "a reference added to the packages file (or the ConfigMap it is mounted from)"
+}
+
+func (fileList) CheckPreview(context.Context, preview.Record) error { return nil }
+
+// list_templates reports the package list revision served, and says why an
+// empty list is empty, whichever follower keeps the list.
 func TestListTemplatesRevision(t *testing.T) {
 	ctx := t.Context()
+	nothing := []string{"other"}
 	for _, tc := range []struct {
 		name     string
 		packages PackageList
@@ -306,15 +337,22 @@ func TestListTemplatesRevision(t *testing.T) {
 		note     string // a substring; "" wants no note
 		absent   string // a substring the note must not contain
 	}{
-		{name: "not database mode", listed: 1},
-		{name: "database mode", packages: fakePackages{rev: 7}, revision: 7, listed: 1},
-		{name: "no list yet", packages: fakePackages{}, allowed: []string{"other"}, note: "feanor packages import"},
-		{name: "database unreadable", packages: fakePackages{unread: true}, allowed: []string{"other"}, note: "can't read right now"},
-		{name: "nothing available", packages: fakePackages{rev: 3}, allowed: []string{"other"}, revision: 3, note: "Package list revision 3 is served, but none of its templates is available here: it may list none (feanor packages list"},
-		{name: "first list not yet published", packages: fakePackages{latest: 5}, allowed: []string{"other"}, note: "serves no package list yet and is taking up revision 5", absent: "feanor packages"},
-		{name: "refresh catching up", packages: fakePackages{rev: 3, latest: 6}, allowed: []string{"other"}, revision: 3, note: "serves package list revision 3 and is taking up revision 6", absent: "feanor packages"},
-		{name: "database unreadable, something listed", packages: fakePackages{unread: true}, listed: 1},
-		{name: "not database mode, nothing allowed", allowed: []string{"other"}},
+		{name: "no package list", listed: 1},
+		{name: "no package list, nothing allowed", allowed: nothing},
+		{name: "database", packages: fakePackages{rev: 7, pkgs: 1}, revision: 7, listed: 1},
+		{name: "database with no list yet", packages: fakePackages{}, allowed: nothing, note: "come from the package list in its database, which names none. Tell the user an administrator must add one: feanor packages add REF (or, into a database never given a list, feanor packages import FILE)."},
+		{name: "database revision naming none", packages: fakePackages{rev: 4}, allowed: nothing, revision: 4, note: "which names none"},
+		{name: "database unreadable", packages: fakePackages{unreadable: true}, allowed: nothing, note: "come from the package list in its database, which it can't use right now"},
+		{name: "database unreadable, something listed", packages: fakePackages{unreadable: true, pkgs: 1}, listed: 1},
+		{name: "database revision, nothing available", packages: fakePackages{rev: 3, pkgs: 2}, allowed: nothing, revision: 3, note: "come from the package list in its database (revision 3), which names 2 packages, but none of their templates is available here: still loading"},
+		{name: "one package, nothing available", packages: fakePackages{rev: 3, pkgs: 1}, allowed: nothing, revision: 3, note: "which names 1 package, but its template is not available here"},
+		{name: "latest names none, an older revision served", packages: fakePackages{rev: 3, latest: 4}, allowed: nothing, revision: 3, note: "serves package list revision 3 and is taking up revision 4", absent: "names none"},
+		{name: "first list not yet published", packages: fakePackages{latest: 5, pkgs: 2}, allowed: nothing, note: "serves no package list yet and is taking up revision 5", absent: "feanor packages"},
+		{name: "refresh catching up", packages: fakePackages{rev: 3, latest: 6, pkgs: 2}, allowed: nothing, revision: 3, note: "serves package list revision 3 and is taking up revision 6", absent: "feanor packages"},
+		{name: "file", packages: fileList{pkgs: 1}, listed: 1},
+		{name: "file naming none", packages: fileList{}, allowed: nothing, note: "come from its packages file, which names none. Tell the user an administrator must add one: a reference added to the packages file (or the ConfigMap it is mounted from)."},
+		{name: "file unreadable", packages: fileList{unreadable: true, pkgs: 2}, allowed: nothing, note: "come from its packages file, which it can't use right now"},
+		{name: "file, nothing available", packages: fileList{pkgs: 2}, allowed: nothing, note: "come from its packages file, which names 2 packages, but none", absent: "revision"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, _, _, _ := newService(t)
@@ -352,7 +390,11 @@ func (m *movingPackages) Revision() int64 { return m.rev }
 
 func (m *movingPackages) CheckPreview(context.Context, preview.Record) error { return nil }
 
-func (m *movingPackages) Read() bool { return true }
+func (m *movingPackages) Readable() bool { return true }
+
+func (m *movingPackages) Packages() int { return 1 }
+
+func (m *movingPackages) Describe() (where, add string) { return "", "" }
 
 func (m *movingPackages) Latest() int64 { return m.rev }
 

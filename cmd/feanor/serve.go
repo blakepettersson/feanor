@@ -331,7 +331,9 @@ func (o *serveOptions) run(ctx context.Context) error {
 	}
 
 	var src templates.Source = templates.DirSource{Root: o.templatesDir}
-	var packageList *packagelist.Follower
+	// Set only once there is a list (a packages file or the database), so
+	// a nil interface means none.
+	var packageList scaffold.PackageList
 	if len(o.templateRefs) > 0 || o.packagesFile != "" || o.databaseMode() {
 		opts := oci.Options{
 			Refs: o.templateRefs, AllowUnsigned: o.allowUnsigned, ResolveInterval: o.resolveInterval,
@@ -387,24 +389,26 @@ func (o *serveOptions) run(ctx context.Context) error {
 				return err
 			}
 			log.Info("templates: packages file", "path", o.packagesFile, "packages", len(listed))
-			f := oci.NewFileFollower(o.packagesFile, s, listedBytes)
+			f := oci.NewFileFollower(o.packagesFile, s, listed, listedBytes)
+			packageList = f
 			src = oci.Synced{Source: s, Sync: f.Sync}
 		case o.databaseMode():
-			packageList = &packagelist.Follower{Store: pg.PackageList(), Source: s}
+			f := &packagelist.Follower{Store: pg.PackageList(), Source: s}
+			packageList = f
 			// Read now, so a fresh database (no revision yet) answers at
 			// once that there is nothing to serve, rather than wait.
-			packageList.Sync(ctx)
+			f.Sync(ctx)
 			switch {
-			case !packageList.Read():
+			case !f.Readable():
 				log.Warn("templates: the package list in the database can't be read yet; none are served until it can")
 			// Latest, not Revision: the Source publishes the list only once
 			// Run's first refresh has loaded it.
-			case packageList.Latest() == 0:
+			case f.Latest() == 0:
 				log.Warn("templates: the package list in the database is empty; none are served until one is imported (feanor packages import)")
 			default:
-				log.Info("templates: the package list in the database", "revision", packageList.Latest())
+				log.Info("templates: the package list in the database", "revision", f.Latest())
 			}
-			src = oci.Synced{Source: s, Sync: packageList.Sync}
+			src = oci.Synced{Source: s, Sync: f.Sync}
 		}
 	} else {
 		log.Info("templates: directory", "dir", o.templatesDir)
@@ -421,9 +425,7 @@ func (o *serveOptions) run(ctx context.Context) error {
 		Allowed:  o.allowed,
 		DraftTTL: o.draftTTL,
 		Previews: previews,
-	}
-	if packageList != nil {
-		svc.Packages = packageList
+		Packages: packageList,
 	}
 
 	// Discovery starts once the catalog, providers and templates are set
