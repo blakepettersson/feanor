@@ -279,6 +279,42 @@ func TestPackagesImportIfEmptySkipsTheRegistry(t *testing.T) {
 	}
 }
 
+// --if-empty with a file listing nothing writes no revision, so a seed
+// from a ConfigMap not yet filled in doesn't block the real one later.
+func TestPackagesImportIfEmptyEmptyFile(t *testing.T) {
+	ctx := t.Context()
+	store := &packagelist.MemoryStore{}
+	p, out, _ := newPackageCLI(store)
+	if err := p.importFile(ctx, packagesFile(t, "packages: []\n"), true); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := store.LatestNumber(ctx); err != nil || n != 0 || !strings.Contains(out.String(), "lists no packages") {
+		t.Fatalf("revision %d (%v), output %q", n, err, out.String())
+	}
+	// So the filled-in file seeds it afterwards.
+	if err := p.importFile(ctx, packagesFile(t, "packages:\n  - ref: "+pkgRepo+"web:1.0.0\n"), true); err != nil {
+		t.Fatal(err)
+	}
+	if r := latest(t, store); r.Number != 1 || len(r.Entries) != 1 {
+		t.Errorf("after the filled-in file: %+v", r)
+	}
+	// Without --if-empty, an empty file is a list like any other: it clears.
+	if err := p.importFile(ctx, packagesFile(t, "packages: []\n"), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := latest(t, store); r.Number != 2 || len(r.Entries) != 0 {
+		t.Errorf("importing an empty file: %+v", r)
+	}
+	// Once there is a list, --if-empty says so, whatever the file lists.
+	out.Reset()
+	if err := p.importFile(ctx, packagesFile(t, "packages: []\n"), true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "already has a package list (revision 2)") {
+		t.Errorf("--if-empty of an empty file into a listed database: %q", out.String())
+	}
+}
+
 func TestRecordedAs(t *testing.T) {
 	cases := []struct {
 		as, user, reason string

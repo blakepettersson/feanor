@@ -228,7 +228,7 @@ func (o *serveOptions) validate() error {
 			dir = "the default, " + dir
 		}
 		return fmt.Errorf("--addr %s listens beyond loopback, and a template directory (%s) is a local, unsigned dev mode: "+
-			"serve template packages instead (--packages or --template-ref, with a registry, even a local one), listen on 127.0.0.1, "+
+			"serve template packages instead (the package list in the database with DATABASE_URL, --packages or --template-ref, with a registry, even a local one), listen on 127.0.0.1, "+
 			"or pass --allow-local-on-network if only you can reach this server", o.addr, dir)
 	}
 	// A local provider writes to this machine's disk, which is wrong for a

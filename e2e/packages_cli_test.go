@@ -107,8 +107,16 @@ func TestPackagesCLI(t *testing.T) {
 	if out = feanor(t, dbURL, true, "packages", "import", file, "--if-empty"); !strings.Contains(out, "already has a package list (revision 5)") {
 		t.Errorf("import --if-empty:\n%s", out)
 	}
-	// Into a fresh one, it seeds revision 1.
+	// Into a fresh one, a file listing nothing (deploy/k8s's ConfigMap before
+	// it is filled in) writes nothing, so the real file still seeds revision 1.
 	fresh := newDB(t)
+	empty := filepath.Join(t.TempDir(), "empty.yaml")
+	if err := os.WriteFile(empty, []byte("packages: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out = feanor(t, fresh, true, "packages", "import", empty, "--if-empty"); !strings.Contains(out, "lists no packages; nothing imported") {
+		t.Errorf("import --if-empty of an empty file:\n%s", out)
+	}
 	if out = feanor(t, fresh, true, "packages", "import", file, "--if-empty"); !strings.Contains(out, "revision 1 (import)") {
 		t.Errorf("import --if-empty into a fresh database:\n%s", out)
 	}
