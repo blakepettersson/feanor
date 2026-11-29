@@ -173,7 +173,7 @@ func TestGitHubList(t *testing.T) {
 
 	var pages [][]string
 	var all []catalog.Observation
-	cost, err := g.List(context.Background(), "acme", func(obs []catalog.Observation) error {
+	cost, err := g.List(t.Context(), "acme", func(obs []catalog.Observation) error {
 		var names []string
 		for _, o := range obs {
 			names = append(names, catalog.ObservedName(o))
@@ -207,7 +207,7 @@ func TestGitHubList(t *testing.T) {
 	// Forks in, private out.
 	g.Filter = Filter{Forks: true, SkipPrivate: true}
 	var names []string
-	if _, err := g.List(context.Background(), "acme", func(obs []catalog.Observation) error {
+	if _, err := g.List(t.Context(), "acme", func(obs []catalog.Observation) error {
 		for _, o := range obs {
 			names = append(names, catalog.ObservedName(o))
 		}
@@ -216,11 +216,11 @@ func TestGitHubList(t *testing.T) {
 		t.Errorf("filtered = %v, %v", names, err)
 	}
 
-	if _, err := g.List(context.Background(), "nobody", func([]catalog.Observation) error { return nil }); err == nil || !strings.Contains(err.Error(), "not found") {
+	if _, err := g.List(t.Context(), "nobody", func([]catalog.Observation) error { return nil }); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Errorf("unknown org: %v", err)
 	}
 	stop := errors.New("store down")
-	if _, err := g.List(context.Background(), "acme", func([]catalog.Observation) error { return stop }); !errors.Is(err, stop) {
+	if _, err := g.List(t.Context(), "acme", func([]catalog.Observation) error { return stop }); !errors.Is(err, stop) {
 		t.Errorf("page error: %v", err)
 	}
 }
@@ -283,7 +283,7 @@ func TestGitHubRetries(t *testing.T) {
 			defer srv.Close()
 			var waits []time.Duration
 			g := GitHub{API: srv.URL, Token: "tok", Sleep: func(_ context.Context, d time.Duration) error { waits = append(waits, d); return nil }}
-			_, err := g.List(context.Background(), "acme", func([]catalog.Observation) error { return nil })
+			_, err := g.List(t.Context(), "acme", func([]catalog.Observation) error { return nil })
 			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Errorf("err = %v, want %q", err, tc.wantErr)
 			}
@@ -349,7 +349,7 @@ func obs(t *testing.T, id, name string) catalog.Observation {
 }
 
 func TestScanner(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := catalog.NewMemoryStore()
 	clock := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
 	now := func() time.Time { clock = clock.Add(time.Second); return clock }
@@ -413,7 +413,7 @@ func (c nsConnector) List(ctx context.Context, ns string, _ func([]catalog.Obser
 // A scan cut short reaches the namespaces it missed first next time: the
 // least recently attempted go first.
 func TestScannerLeastRecentFirst(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := catalog.NewMemoryStore()
 	clock := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
 	now := func() time.Time { clock = clock.Add(time.Second); return clock }
@@ -471,7 +471,7 @@ func TestScannerCutShortKeepsUnreachedFirst(t *testing.T) {
 	clock := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
 	now := func() time.Time { clock = clock.Add(time.Second); return clock }
 	var order []string
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	nc := nsConnector{namespaces: []string{"a", "b", "c"}, order: &order}
 	s := Scanner{Store: store, Connectors: []Connector{cancelConnector{nc, "a", cancel}}, Now: now}
 	if _, err := s.ScanOnce(ctx); err != nil {
@@ -481,13 +481,13 @@ func TestScannerCutShortKeepsUnreachedFirst(t *testing.T) {
 		t.Errorf("scan cut short in a listed %s, want a", got)
 	}
 	for _, ns := range []string{"b", "c"} {
-		if last, err := store.LastScans(context.Background(), "github", ns); err != nil || !last.Attempted.IsZero() {
+		if last, err := store.LastScans(t.Context(), "github", ns); err != nil || !last.Attempted.IsZero() {
 			t.Errorf("%s, never reached, recorded as attempted at %v (%v)", ns, last.Attempted, err)
 		}
 	}
 	order = nil
 	s.Connectors = []Connector{nc}
-	if _, err := s.ScanOnce(context.Background()); err != nil {
+	if _, err := s.ScanOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(order, ","); got != "b,c,a" {
@@ -547,7 +547,7 @@ func TestGitHubListStopsOnRepeatedCursor(t *testing.T) {
 		}}
 		srv := httptest.NewServer(f)
 		gh := GitHub{ConnectorName: "github", API: srv.URL, Token: "tok", Orgs: []string{"acme"}, Sleep: noSleep}
-		_, err := gh.List(context.Background(), "acme", func([]catalog.Observation) error { return nil })
+		_, err := gh.List(t.Context(), "acme", func([]catalog.Observation) error { return nil })
 		srv.Close()
 		if err == nil || !strings.Contains(err.Error(), "repeats or is empty") {
 			t.Errorf("%s: err = %v", tc.name, err)

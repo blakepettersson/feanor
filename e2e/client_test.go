@@ -1,7 +1,6 @@
 package e2e
 
 import (
-	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -135,7 +134,7 @@ func TestClientProvider(t *testing.T) {
 }
 
 func TestPostgresDrafts(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s := openStore(t, newDB(t))
 	// Postgres expires drafts by its own clock, so these are relative to now.
 	future, past := time.Now().Add(24*time.Hour), time.Now().Add(-time.Minute)
@@ -178,7 +177,7 @@ func TestPostgresDrafts(t *testing.T) {
 }
 
 func TestPostgresDeliveries(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s := openStore(t, newDB(t))
 	put := func(h, preview string, created time.Time) {
 		t.Helper()
@@ -234,7 +233,7 @@ func TestPostgresDeliveries(t *testing.T) {
 // Both stores decide claims alike, and with Postgres two replicas claiming
 // one link at once get it once.
 func TestDeliveryClaims(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	for name, s := range map[string]delivery.Store{"postgres": openStore(t, newDB(t)), "memory": delivery.NewMemoryStore()} {
 		put := func(h string) {
 			if err := s.PutDelivery(ctx, delivery.Delivery{HandleHash: h, PreviewID: "pv2_" + h, Digest: "sha256:" + h, CreatedAt: base, ExpiresAt: base.Add(time.Hour)}); err != nil {

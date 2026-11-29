@@ -3,7 +3,6 @@
 package e2e
 
 import (
-	"context"
 	"fmt"
 	"net/url"
 	"os"
@@ -30,7 +29,7 @@ func TestMain(m *testing.M) {
 }
 
 func run(m *testing.M) int {
-	ctx := context.Background()
+	ctx := t.Context()
 
 	_, file, _, _ := runtime.Caller(0)
 	repoRoot = filepath.Dir(filepath.Dir(file))
@@ -77,7 +76,7 @@ func run(m *testing.M) int {
 // share a container but not state.
 func newDB(t *testing.T) string {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	name := fmt.Sprintf("t%d", dbCounter.Add(1))
 	conn, err := pgx.Connect(ctx, adminURL)
 	if err != nil {

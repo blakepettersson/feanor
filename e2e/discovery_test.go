@@ -122,7 +122,7 @@ func discover(t *testing.T, dbURL, api string) (string, error) {
 // byName lists the catalog, gone projects too, by name.
 func byName(t *testing.T, s *postgres.Store) map[string]catalog.Project {
 	t.Helper()
-	ps, err := s.ListProjects(context.Background(), catalog.Filter{IncludeGone: true})
+	ps, err := s.ListProjects(t.Context(), catalog.Filter{IncludeGone: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func byName(t *testing.T, s *postgres.Store) map[string]catalog.Project {
 // gone only after two complete scans, an incomplete one between them not
 // counting.
 func TestDiscoverGitHub(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dbURL := newDB(t)
 	s := openStore(t, dbURL)
 	if err := s.PutProject(ctx, project("prj_mine", "billing", "payments", "go-service", "1.0.0", time.Hour)); err != nil {
@@ -246,7 +246,7 @@ func TestDiscoverGitHub(t *testing.T) {
 // A scan that records a repository between Feanor creating it and
 // registering it: the registration absorbs the discovered project.
 func TestPostgresAbsorbsOwnRepository(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s := openStore(t, newDB(t))
 	name, err := catalog.NewClaim(catalog.FromGitHubRepo, catalog.AttrName, "payments")
 	if err != nil {
@@ -280,7 +280,7 @@ func TestPostgresAbsorbsOwnRepository(t *testing.T) {
 // then, though not yet by the database's clock, is deleted rather than left
 // holding the name for the unique index to refuse the page on.
 func TestPostgresObserveExpiresDraftsByPageTime(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dbURL := newDB(t)
 	s := openStore(t, dbURL)
 	expires := time.Now().Add(time.Hour)
@@ -306,7 +306,7 @@ func TestPostgresObserveExpiresDraftsByPageTime(t *testing.T) {
 // A row written by a release before claims, matched by its repository: its
 // owner and template are kept as Feanor's claims, not cleared.
 func TestPostgresObservesClaimlessRow(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dbURL := newDB(t)
 	s := openStore(t, dbURL)
 	sqlExec(t, dbURL, `
@@ -329,7 +329,7 @@ func TestPostgresObservesClaimlessRow(t *testing.T) {
 // A repository pushed from a client provider's draft claims it, through its
 // answers.json: link_repo isn't needed.
 func TestDiscoverClaimsDraft(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dbURL := newDB(t)
 	s := openStore(t, dbURL)
 	expires := time.Now().Add(time.Hour)
@@ -399,10 +399,10 @@ func TestServeDiscoversInMemory(t *testing.T) {
 		!strings.HasSuffix(found[0].ExternalID, ":R_1") || found[0].Description != "ledger service" || found[0].Language != "Go" || strings.Join(found[0].Topics, ",") != "kafka" {
 		t.Errorf("query = %+v", found)
 	}
-	if res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "list_projects", Arguments: map[string]any{"query": strings.Repeat("w ", 9)}}); err != nil || !res.IsError {
+	if res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_projects", Arguments: map[string]any{"query": strings.Repeat("w ", 9)}}); err != nil || !res.IsError {
 		t.Errorf("a nine-word query: %+v, %v", res, err)
 	}
-	if res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "get_context_for", Arguments: map[string]any{"ref": "ledger", "path": strings.Repeat("a", 1025)}}); err != nil || !res.IsError {
+	if res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_context_for", Arguments: map[string]any{"ref": "ledger", "path": strings.Repeat("a", 1025)}}); err != nil || !res.IsError {
 		t.Errorf("a path over 1 KiB: %+v, %v", res, err)
 	}
 
@@ -446,7 +446,7 @@ func TestServeDiscoversInMemory(t *testing.T) {
 // One replica scans at a time: the lease is a Postgres advisory lock,
 // freed when its holder releases it.
 func TestPostgresScanLease(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dbURL := newDB(t)
 	a, b := openStore(t, dbURL), openStore(t, dbURL)
 	release, err := a.TryScanLease(ctx)
@@ -467,7 +467,7 @@ func TestPostgresScanLease(t *testing.T) {
 // LastScans reads the latest scan of a namespace, complete or cut short,
 // and the latest complete one, apart; the same as MemoryStore.
 func TestPostgresLastScans(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	t0 := time.Now().UTC().Truncate(time.Microsecond) // Postgres' precision
 	stores := map[string]interface {
 		FinishScan(context.Context, catalog.Scan) (int, error)
@@ -496,7 +496,7 @@ func TestPostgresLastScans(t *testing.T) {
 // An expired draft still holds its name in the unique index: a repository
 // with that name is recorded, the draft dropped, instead of the page failing.
 func TestObserveOverExpiredDraft(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s := openStore(t, newDB(t))
 	expired := time.Now().Add(-time.Hour)
 	draft := project("prj_draft", "ledger", "payments", "go-service", "1.0.0", time.Hour)

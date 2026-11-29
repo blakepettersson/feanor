@@ -24,7 +24,7 @@ func (c *clock) now() time.Time { return c.t }
 // A preview is stored: its ID is opaque, and a second replica sharing the
 // store and catalog creates what the first previewed.
 func TestStoredPreviewOnAnotherReplica(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	a, src, store, out := newService(t)
 	shared := preview.NewMemoryStore()
 	a.Previews = shared
@@ -52,7 +52,7 @@ func TestStoredPreviewOnAnotherReplica(t *testing.T) {
 // A preview is creatable for preview.Lifetime, and a download link made
 // from it re-renders it for the link's lifetime, beyond that.
 func TestPreviewLifetime(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	svc, _, _, _ := newService(t)
 	clk := &clock{svc.Now()}
 	svc.Now = clk.now
@@ -70,7 +70,7 @@ func TestPreviewLifetime(t *testing.T) {
 }
 
 func TestDownloadLinkKeepsItsPreview(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	svc, _, _, _ := newService(t)
 	clk := &clock{svc.Now()}
 	svc.Now = clk.now
@@ -100,7 +100,7 @@ func TestDownloadLinkKeepsItsPreview(t *testing.T) {
 }
 
 func TestPreviewBound(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	svc, _, _, _ := newService(t)
 	svc.MaxPreviews = -1 // not positive: the default bound
 	if _, err := svc.Preview(ctx, who, "svc", in2("zero"), PreviewOptions{}); err != nil {
@@ -160,7 +160,7 @@ func (b *buildMapSource) GetBuild(_ context.Context, o templates.Origin) (*templ
 // Create fetches the exact build a preview recorded, even once the source
 // has moved on to another, and not once the template is revoked.
 func TestCreateUsesThePreviewedBuild(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	svc, src, _, _ := newService(t)
 	bs := &buildMapSource{mapSource: src, byDigest: map[string]*templates.Template{}}
 	svc.Templates = bs
@@ -192,7 +192,7 @@ func TestCreateUsesThePreviewedBuild(t *testing.T) {
 // A pv2_ ID from the previous release still works while its build is
 // current, and has nothing stored to keep.
 func TestPV2PreviewWhileCurrent(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	svc, src, _, _ := newService(t)
 	cur, err := src.Get(ctx, "svc")
 	if err != nil {
@@ -226,7 +226,7 @@ func (f fakePackages) CheckPreview(_ context.Context, rec preview.Record) error 
 // In database mode a preview records the revision served, and create asks
 // the package list whether a remove revoked it since.
 func TestPreviewsInDatabaseMode(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	svc, _, _, _ := newService(t)
 	store := preview.NewMemoryStore()
 	svc.Previews = store
@@ -258,7 +258,7 @@ func TestPreviewsInDatabaseMode(t *testing.T) {
 // list_templates marks each template's default and lists it first: as the
 // source says when it lists one, else the latest stable version.
 func TestListTemplatesDefaults(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	svc, src, _, _ := newService(t)
 	older := newFS()
 	older["feanor.json"] = &fstest.MapFile{Data: []byte(strings.Replace(string(older["feanor.json"].Data), `"version": "1.0.0"`, `"version": "0.9.0"`, 1))}
@@ -312,7 +312,7 @@ func (m movingSource) Get(ctx context.Context, ref string) (*templates.Template,
 // list published after it (a remove, say) is still in the history checked
 // from there; with none served before, the revision the read made current.
 func TestPreviewRecordsRevisionBeforeTheTemplate(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	for _, tc := range []struct {
 		name            string
 		before, publish int64

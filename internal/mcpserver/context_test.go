@@ -1,7 +1,6 @@
 package mcpserver
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -66,7 +65,7 @@ func TestContextPath(t *testing.T) {
 // The handler finds a project through the catalog by name, then owner.
 func TestGetContextFor(t *testing.T) {
 	store := catalog.NewMemoryStore()
-	ctx := context.Background()
+	ctx := t.Context()
 	for _, p := range []catalog.Project{
 		{ID: "1", Name: "my-svc", RepoURL: "https://github.com/acme/my-svc"},
 		{ID: "2", Name: "other", RepoURL: "https://github.com/acme/other"},
@@ -105,7 +104,7 @@ func TestGetContextFor(t *testing.T) {
 // A discovered repository's CODEOWNERS answers for a path, and sources that
 // disagree on the owner are shown, in get_context_for and get_project.
 func TestContextPathOwnersAndConflicts(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := catalog.NewMemoryStore()
 	if err := store.PutProject(ctx, catalog.Project{ID: "prj_1", Name: "ledger", Owner: "payments", RepoURL: "https://github.com/acme/ledger", Source: catalog.SourceFeanor}); err != nil {
 		t.Fatal(err)
@@ -176,14 +175,14 @@ func TestContextPathOwnersAndConflicts(t *testing.T) {
 func TestListProjectsQueryBounds(t *testing.T) {
 	h := &handlers{d: Deps{Catalog: catalog.NewMemoryStore()}}
 	for _, q := range []string{strings.Repeat("a ", catalog.MaxQueryTerms+1), strings.Repeat("a", catalog.MaxQueryBytes+1)} {
-		if _, _, err := h.listProjects(context.Background(), nil, listProjectsIn{Query: q}); err == nil {
+		if _, _, err := h.listProjects(t.Context(), nil, listProjectsIn{Query: q}); err == nil {
 			t.Errorf("query of %d bytes accepted", len(q))
 		}
 	}
-	if _, _, err := h.listProjects(context.Background(), nil, listProjectsIn{Language: strings.Repeat("g", catalog.MaxQueryBytes+1)}); err == nil {
+	if _, _, err := h.listProjects(t.Context(), nil, listProjectsIn{Language: strings.Repeat("g", catalog.MaxQueryBytes+1)}); err == nil {
 		t.Error("an oversized language was accepted")
 	}
-	if _, out, err := h.listProjects(context.Background(), nil, listProjectsIn{Query: strings.Repeat("a ", catalog.MaxQueryTerms)}); err != nil || out.Projects == nil {
+	if _, out, err := h.listProjects(t.Context(), nil, listProjectsIn{Query: strings.Repeat("a ", catalog.MaxQueryTerms)}); err != nil || out.Projects == nil {
 		t.Errorf("%d words: %+v, %v", catalog.MaxQueryTerms, out, err)
 	}
 }

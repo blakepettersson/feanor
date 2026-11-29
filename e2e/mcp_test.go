@@ -139,7 +139,7 @@ func startHTTPWith(t *testing.T, dbURL, outDir string, extra func(addr string) [
 
 func connect(t *testing.T, transport mcp.Transport) *mcp.ClientSession {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	client := mcp.NewClient(&mcp.Implementation{Name: "feanor-e2e", Version: "test"}, nil)
 	cs, err := client.Connect(ctx, transport, nil)
@@ -171,7 +171,7 @@ func call[T any](t *testing.T, cs *mcp.ClientSession, tool string, args map[stri
 
 func callRaw(t *testing.T, cs *mcp.ClientSession, tool string, args map[string]any) *mcp.CallToolResult {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
 	if err != nil {

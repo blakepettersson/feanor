@@ -85,7 +85,7 @@ func (s *failingStore) LatestNumber(ctx context.Context) (int64, error) {
 }
 
 func TestFollower(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	mem := &packagelist.MemoryStore{}
 	store := &failingStore{Store: mem}
 	set := &fakeSetter{}
@@ -138,14 +138,14 @@ func (s *deadlineStore) LatestNumber(ctx context.Context) (int64, error) {
 func TestFollowerBoundsTheCheck(t *testing.T) {
 	store := &deadlineStore{Store: &packagelist.MemoryStore{}}
 	f := &packagelist.Follower{Store: store, Source: &fakeSetter{}}
-	f.Sync(context.Background()) // no deadline of its own, as under stdio
+	f.Sync(t.Context()) // no deadline of its own, as under stdio
 	if !store.hadDeadline {
 		t.Error("the database was read with no deadline; a hung database would hang every request")
 	}
 }
 
 func TestFollowerCheckPreview(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	mem := &packagelist.MemoryStore{}
 	f := &packagelist.Follower{Store: mem, Source: &fakeSetter{}}
 	v1, v2 := e("web", "1.0.0", false), e("web", "2.0.0", true)
@@ -179,7 +179,7 @@ func TestFollowerCheckPreview(t *testing.T) {
 // the latest read while a refresh runs: a remove read but not yet served is
 // still after the preview, and revokes it.
 func TestFollowerRevisionIsWhatIsServed(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	mem := &packagelist.MemoryStore{}
 	set := &fakeSetter{}
 	now := time.Unix(1000, 0)
@@ -211,7 +211,7 @@ func TestFollowerRevisionIsWhatIsServed(t *testing.T) {
 // A database unreadable at startup: the Source serves nothing at once, so
 // reads don't wait out the first load, and a later request reads it.
 func TestFollowerUnreadableAtStartup(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	mem := &packagelist.MemoryStore{}
 	if _, err := mem.Write(ctx, packagelist.Write{Kind: packagelist.KindImport, CreatedBy: "a", Entries: []packagelist.Entry{e("web", "1.0.0", true)}}); err != nil {
 		t.Fatal(err)

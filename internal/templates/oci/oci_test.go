@@ -742,24 +742,24 @@ func TestReadsDoNotWaitOnARefresh(t *testing.T) {
 	blocking.Store(true)
 	clk.advance(time.Hour)
 	done := make(chan struct{})
-	go func() { defer close(done); src.refresh(context.Background()) }()
+	go func() { defer close(done); src.refresh(t.Context()) }()
 	<-entered // the refresh is now inside a registry call
 	defer func() { close(release); <-done }()
 
 	got := make(chan error, 3)
 	go func() {
-		t, err := src.Source.Get(context.Background(), "svc@"+cur.Digest)
+		t, err := src.Source.Get(t.Context(), "svc@"+cur.Digest)
 		if err == nil && t != cur {
 			err = fmt.Errorf("by digest: got %s", t.Ref())
 		}
 		got <- err
 	}()
 	go func() {
-		_, err := src.Source.Get(context.Background(), "svc")
+		_, err := src.Source.Get(t.Context(), "svc")
 		got <- err
 	}()
 	go func() {
-		_, err := src.Source.List(context.Background())
+		_, err := src.Source.List(t.Context())
 		got <- err
 	}()
 	for range 3 {
@@ -946,7 +946,7 @@ func TestRefChangeKeepsServingDuringFetch(t *testing.T) {
 	var fetching atomic.Bool
 	open := func(repository string) (oras.Target, error) {
 		if fetching.Load() {
-			if got, err := s.Get(context.Background(), "svc"); err != nil {
+			if got, err := s.Get(t.Context(), "svc"); err != nil {
 				during = append(during, err.Error())
 			} else {
 				during = append(during, got.Manifest.Version)
@@ -988,7 +988,7 @@ func TestRefChangeAmongOthersKeepsServing(t *testing.T) {
 	var during []string
 	open := func(repository string) (oras.Target, error) {
 		if repository == "registry.test/moved/svc" {
-			if got, err := s.Get(context.Background(), "svc"); err != nil {
+			if got, err := s.Get(t.Context(), "svc"); err != nil {
 				during = append(during, err.Error())
 			} else {
 				during = append(during, got.Manifest.Version)
@@ -1027,7 +1027,7 @@ func TestFailedPromotionDropsTheFallback(t *testing.T) {
 	var during []string
 	open := func(repository string) (oras.Target, error) {
 		if repository == "registry.test/next/svc" {
-			if got, err := s.Get(context.Background(), "svc"); err != nil {
+			if got, err := s.Get(t.Context(), "svc"); err != nil {
 				during = append(during, "error")
 			} else {
 				during = append(during, got.Manifest.Version)
