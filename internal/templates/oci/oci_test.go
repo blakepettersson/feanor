@@ -1321,3 +1321,187 @@ func TestInspect(t *testing.T) {
 		assert.Equal(t, []string{repo + ":1.2"}, refs, "FormatPackages doesn't round-trip: %q", b)
 	}
 }
+
+// A version that isn't its template's default, with the version the list
+// records, loads only when asked for by it: listed as unloaded until then,
+// fetched by the request, which waits for it.
+func TestLoadsVersionsOnRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := &registryFake{}
+		reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
+		reg.push(t, repo, templateFS("2.0.0", "two\n"), "2.0.0")
+		s, err := New(Options{AllowUnsigned: true, Open: reg.open})
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go s.Run(ctx)
+		pushes := reg.opens
+		require.NoError(t, s.SetPackages([]Package{
+			{Ref: repo + ":1.0.0", Default: true, Version: "1.0.0"},
+			{Ref: repo + ":2.0.0", Version: "2.0.0"},
+			{Ref: repo + ":3.0.0", Version: "3.0.0"}, // never pushed
+		}))
+		synctest.Wait()
+
+		list, err := s.List(t.Context())
+		require.NoError(t, err)
+		require.Len(t, list, 1, "before any request")
+		assert.Equal(t, "1.0.0", list[0].Manifest.Version)
+		assert.Equal(t, []templates.Unloaded{{Name: "svc", Version: "2.0.0"}, {Name: "svc", Version: "3.0.0"}}, s.Unloaded())
+		assert.Equal(t, 1, reg.opens-pushes, "only the default was fetched")
+
+		start := time.Now()
+		got, err := s.Get(t.Context(), "svc@2.0.0")
+		require.NoError(t, err, "on request")
+		assert.Equal(t, "2.0.0", got.Manifest.Version)
+		assert.Equal(t, []templates.Unloaded{{Name: "svc", Version: "3.0.0"}}, s.Unloaded(), "after the request")
+		list, err = s.List(t.Context())
+		require.NoError(t, err)
+		assert.Len(t, list, 2, "after the request")
+
+		// A version that fails to load says why, once its fetch has failed.
+		_, err = s.Get(t.Context(), "svc@3.0.0")
+		require.ErrorContains(t, err, "svc@3.0.0 failed to load")
+		require.NotErrorIs(t, err, templates.ErrTemplateNotFound, "listed, so failed rather than not found")
+		assert.NotContains(t, err.Error(), "still loading")
+		assert.Empty(t, s.Unloaded(), "a failed version is no longer unloaded")
+		_, err = s.Get(t.Context(), "svc@3.0.0")
+		require.ErrorContains(t, err, "svc@3.0.0 failed to load", "asked again")
+		// One not listed at all is refused at once, without waiting.
+		_, err = s.Get(t.Context(), "svc@9.9.9")
+		require.ErrorIs(t, err, templates.ErrTemplateNotFound)
+		assert.Equal(t, time.Duration(0), time.Since(start), "no request waited on the clock")
+	})
+}
+
+// A request for a version still loading gives up after loadWait, saying to
+// try again, and the load carries on.
+func TestLoadOnRequestWaitsAtMostLoadWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := &registryFake{}
+		reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
+		reg.push(t, "registry.test/slow/svc", templateFS("2.0.0", "two\n"), "2.0.0")
+		release := make(chan struct{})
+		open := func(repository string) (oras.Target, error) {
+			if repository == "registry.test/slow/svc" {
+				<-release
+			}
+			return reg.open(repository)
+		}
+		s, err := New(Options{AllowUnsigned: true, Open: open})
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go s.Run(ctx)
+		require.NoError(t, s.SetPackages([]Package{
+			{Ref: repo + ":1.0.0", Default: true, Version: "1.0.0"},
+			{Ref: "registry.test/slow/svc:2.0.0", Version: "2.0.0"},
+		}))
+		synctest.Wait()
+
+		start := time.Now()
+		_, err = s.Get(t.Context(), "svc@2.0.0")
+		require.ErrorContains(t, err, "svc@2.0.0 is still loading; try again shortly")
+		assert.Equal(t, loadWait, time.Since(start))
+
+		close(release)
+		synctest.Wait()
+		got, err := s.Get(t.Context(), "svc@2.0.0")
+		require.NoError(t, err, "once loaded")
+		assert.Equal(t, "2.0.0", got.Manifest.Version)
+	})
+}
+
+// A request made while a refresh that read the earlier list runs survives
+// that refresh's cleanup, so the next refresh loads the version.
+func TestLoadOnRequestDuringARefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const slow = "registry.test/slow/other"
+		reg := &registryFake{}
+		reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
+		reg.push(t, repo, templateFS("2.0.0", "two\n"), "2.0.0")
+		reg.push(t, slow, otherFS(), "2.0.0")
+		release := make(chan struct{})
+		open := func(repository string) (oras.Target, error) {
+			if repository == slow {
+				<-release
+			}
+			return reg.open(repository)
+		}
+		s, err := New(Options{AllowUnsigned: true, Open: open})
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go s.Run(ctx)
+		svc := Package{Ref: repo + ":1.0.0", Default: true, Version: "1.0.0"}
+		require.NoError(t, s.SetPackages([]Package{svc}))
+		synctest.Wait()
+		// A refresh blocked fetching other, with a list without svc 2.0.0.
+		other := Package{Ref: slow + ":2.0.0", Default: true, Version: "2.0.0"}
+		require.NoError(t, s.SetPackages([]Package{svc, other}))
+		synctest.Wait()
+		require.NoError(t, s.SetPackages([]Package{svc, other, {Ref: repo + ":2.0.0", Version: "2.0.0"}}))
+		done := make(chan error, 1)
+		go func() {
+			got, err := s.Get(t.Context(), "svc@2.0.0")
+			if err == nil && got.Manifest.Version != "2.0.0" {
+				err = fmt.Errorf("got %s", got.Manifest.Version)
+			}
+			done <- err
+		}()
+		synctest.Wait()
+		close(release)
+		require.NoError(t, <-done)
+	})
+}
+
+// When a template's default failed, its versions loaded on request are
+// still listed, and the error names them as the way out.
+func TestFailedDefaultKeepsUnloadedVersionsListed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := &registryFake{}
+		reg.push(t, repo, templateFS("2.0.0", "two\n"), "2.0.0")
+		s, err := New(Options{AllowUnsigned: true, Open: reg.open})
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go s.Run(ctx)
+		require.NoError(t, s.SetPackages([]Package{
+			{Ref: repo + ":1.0.0", Default: true, Version: "1.0.0"}, // never pushed
+			{Ref: repo + ":2.0.0", Version: "2.0.0"},
+		}))
+		synctest.Wait()
+
+		list, err := s.List(t.Context())
+		require.NoError(t, err, "a version is still to load on request")
+		assert.Empty(t, list)
+		assert.Equal(t, []templates.Unloaded{{Name: "svc", Version: "2.0.0"}}, s.Unloaded())
+		_, err = s.Get(t.Context(), "svc")
+		require.ErrorContains(t, err, "name another version")
+	})
+}
+
+// A version loaded on request is found however the request spells it, as
+// a loaded one is.
+func TestLoadOnRequestMatchesVersionSpelling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := &registryFake{}
+		reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
+		reg.push(t, repo, templateFS("2.0.0", "two\n"), "2.0.0")
+		s, err := New(Options{AllowUnsigned: true, Open: reg.open})
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go s.Run(ctx)
+		require.NoError(t, s.SetPackages([]Package{
+			{Ref: repo + ":1.0.0", Default: true, Version: "1.0.0"},
+			{Ref: repo + ":2.0.0", Version: "2.0.0"},
+		}))
+		synctest.Wait()
+
+		got, err := s.Get(t.Context(), "svc@v2.0.0")
+		require.NoError(t, err, "requested as v2.0.0")
+		assert.Equal(t, "2.0.0", got.Manifest.Version)
+		assert.Empty(t, s.Unloaded())
+	})
+}

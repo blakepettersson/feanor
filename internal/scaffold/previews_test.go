@@ -2,6 +2,7 @@ package scaffold
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -178,6 +179,60 @@ func TestPV2PreviewWhileCurrent(t *testing.T) {
 	require.NoError(t, err)
 	_, err = svc.Create(ctx, who, id)
 	assert.NoError(t, err, "create from a current pv2_ ID")
+}
+
+// onRequestSource is a mapSource whose builds load only when asked for by
+// version, as oci.Source loads a non-default version: until then, a digest
+// finds nothing.
+type onRequestSource struct {
+	*mapSource
+	loaded  bool
+	loadErr error // what asking by version answers instead, when set
+}
+
+func (o *onRequestSource) Get(ctx context.Context, ref string) (*templates.Template, error) {
+	if _, version, _ := strings.Cut(ref, "@"); strings.HasPrefix(version, templates.DigestPrefix) && !o.loaded {
+		return nil, fmt.Errorf("%w: %s", templates.ErrTemplateNotFound, ref)
+	}
+	if ref == "svc@1.0.0" {
+		if o.loadErr != nil {
+			return nil, o.loadErr
+		}
+		o.loaded = true
+	}
+	return o.mapSource.Get(ctx, ref)
+}
+
+// A pv2_ ID made on a replica that had loaded its version creates on one
+// that loads it only on request, and only for the content it previewed.
+func TestPV2PreviewOfAVersionLoadedOnRequest(t *testing.T) {
+	ctx := t.Context()
+	svc, src, _, _ := newService(t)
+	cur, err := src.Get(ctx, "svc")
+	require.NoError(t, err)
+	id, err := encodePreview(previewToken{V: previewVersion, Template: "svc", Version: "1.0.0", Digest: cur.Digest, Inputs: in2("billing"), Provider: "local"})
+	require.NoError(t, err)
+	svc.Templates = &onRequestSource{mapSource: src}
+	_, err = svc.Create(ctx, who, id)
+	require.NoError(t, err, "create from a pv2_ ID of a version loaded on request")
+
+	other, err := encodePreview(previewToken{V: previewVersion, Template: "svc", Version: "1.0.0", Digest: "sha256:" + strings.Repeat("0", 64), Inputs: in2("ledger"), Provider: "local"})
+	require.NoError(t, err)
+	svc.Templates = &onRequestSource{mapSource: src}
+	_, err = svc.Create(ctx, who, other)
+	require.ErrorIs(t, err, templates.ErrTemplateNotFound, "the version loaded, but with other content")
+
+	// Still loading: the create says so, rather than to preview again.
+	svc.Templates = &onRequestSource{mapSource: src, loadErr: errors.New("svc@1.0.0 is still loading; try again shortly")}
+	_, err = svc.Create(ctx, who, id)
+	require.ErrorContains(t, err, "still loading")
+	require.NotErrorIs(t, err, ErrTemplateChanged, "still loading")
+
+	// Failed: the create says why, rather than to preview again.
+	svc.Templates = &onRequestSource{mapSource: src, loadErr: errors.New("svc@1.0.0 failed to load: unauthorized")}
+	_, err = svc.Create(ctx, who, id)
+	require.ErrorContains(t, err, "unauthorized")
+	require.NotErrorIs(t, err, ErrTemplateChanged, "failed")
 }
 
 // fakePackages is a database follower serving revision rev, having read
@@ -403,4 +458,30 @@ func TestPreviewRecordsRevisionBeforeTheTemplate(t *testing.T) {
 			assert.Equal(t, tc.want, rec.Revision, "stored preview's revision")
 		})
 	}
+}
+
+// unloadingSource is a mapSource that also lists versions it loads only on
+// request.
+type unloadingSource struct {
+	*mapSource
+	unloaded []templates.Unloaded
+}
+
+func (u unloadingSource) Unloaded() []templates.Unloaded { return u.unloaded }
+
+// list_templates names a version loaded only on request with loaded false
+// and no files' details, after the loaded ones, and only when allowed.
+func TestListTemplatesUnloadedVersions(t *testing.T) {
+	svc, src, _, _ := newService(t)
+	svc.Templates = unloadingSource{mapSource: src, unloaded: []templates.Unloaded{{Name: "svc", Version: "2.0.0"}, {Name: "other", Version: "1.0.0"}}}
+	svc.Allowed = []string{"svc"}
+	l, err := svc.ListTemplates(t.Context())
+	require.NoError(t, err)
+	require.Len(t, l.Templates, 2, "the loaded svc and its unloaded 2.0.0; other isn't allowed")
+	loaded, unloaded := l.Templates[0], l.Templates[1]
+	assert.Equal(t, "1.0.0", loaded.Version)
+	assert.True(t, loaded.Loaded)
+	assert.NotEmpty(t, loaded.Digest)
+	assert.Equal(t, TemplateInfo{Name: "svc", Version: "2.0.0", Inputs: []templates.Input{}}, unloaded)
+	assert.Empty(t, l.Note, "something is listed")
 }

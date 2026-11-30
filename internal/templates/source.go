@@ -77,6 +77,12 @@ var ErrTemplateNotFound = errors.New("template not found")
 // from a version ref: semver versions can't contain a colon.
 const DigestPrefix = "sha256:"
 
+// Unloaded is a version a source lists but loads only when asked for (see
+// oci.Package.Version): its name and version are known, its files not yet.
+type Unloaded struct {
+	Name, Version string
+}
+
 // Source lists and fetches templates: DirSource from a directory, oci.Source
 // from OCI registries.
 type Source interface {

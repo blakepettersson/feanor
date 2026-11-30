@@ -111,10 +111,16 @@ func TestNextWake(t *testing.T) {
 	}
 	// A bad ref has no entry. The earliest is neither first nor last, so only
 	// a minimum finds it.
-	assert.WithinDuration(t, now.Add(30*time.Second), nextWake([]reference{cached, failed, loaded, bad, pin}, current), 0, "want the failed tag's retry")
-	assert.WithinDuration(t, now.Add(2*time.Minute), nextWake([]reference{loaded, cached}, current), 0, "want the cached build's retry")
-	got := nextWake([]reference{loaded}, current)
+	assert.WithinDuration(t, now.Add(30*time.Second), nextWake([]reference{cached, failed, loaded, bad, pin}, current, nil), 0, "want the failed tag's retry")
+	assert.WithinDuration(t, now.Add(2*time.Minute), nextWake([]reference{loaded, cached}, current, nil), 0, "want the cached build's retry")
+	got := nextWake([]reference{loaded}, current, nil)
 	assert.True(t, got.IsZero(), "only a loaded build: next = %v, want none", got)
+	// A version loaded only on request waits for the request, even failed.
+	lazy := failed
+	lazy.lazy = true
+	got = nextWake([]reference{lazy}, current, nil)
+	assert.True(t, got.IsZero(), "an unrequested version: next = %v, want none", got)
+	assert.WithinDuration(t, now.Add(30*time.Second), nextWake([]reference{lazy}, current, map[string]bool{lazy.key(): true}), 0, "a requested version's retry")
 }
 
 func TestView(t *testing.T) {
@@ -170,6 +176,34 @@ func TestView(t *testing.T) {
 
 // A template listing several versions: only the default keeps a previous
 // build while it loads, and defaults says which build a bare name gets.
+// A version loaded only on request is listed as unloaded until it loads,
+// not as loading; one that failed is reported as failed.
+func TestViewListsUnloadedVersions(t *testing.T) {
+	def, lazy, failed := ref(t, "r.example/svc:1.0.0"), ref(t, "r.example/svc:2.0.0"), ref(t, "r.example/svc:3.0.0")
+	lazy.def, lazy.lazy, lazy.version = false, true, "2.0.0"
+	failed.def, failed.lazy, failed.version = false, true, "3.0.0"
+	boom := errors.New("boom")
+	current := map[string]*entry{
+		def.key():    {tpl: tpl("svc", "1.0.0", "sha256:one")},
+		failed.key(): {err: boom},
+	}
+	p := view([]reference{def, lazy, failed}, current, nil)
+	assert.Equal(t, []templates.Unloaded{{Name: "svc", Version: "2.0.0"}}, p.unloaded)
+	assert.Len(t, p.view, 1)
+	assert.Equal(t, []error{boom}, p.errs, "only the failed version is an error")
+	assert.Equal(t, map[string]error{failed.key(): boom}, p.lazyErrs, "only the failed version loaded on request")
+
+	current[lazy.key()] = &entry{tpl: tpl("svc", "2.0.0", "sha256:two")}
+	p = view([]reference{def, lazy, failed}, current, nil)
+	assert.Empty(t, p.unloaded, "once loaded")
+	assert.Len(t, p.view, 2, "once loaded")
+
+	// A version loaded at start that failed isn't one loaded on request.
+	current[def.key()] = &entry{err: boom}
+	p = view([]reference{def, lazy}, current, nil)
+	assert.Empty(t, p.lazyErrs, "failed default")
+}
+
 func TestViewVersions(t *testing.T) {
 	v1, v2 := tpl("svc", "1.0.0", "sha256:one"), tpl("svc", "2.0.0", "sha256:two")
 	old, cur := ref(t, "r.example/svc:1.0.0"), ref(t, "r.example/svc:2.0.0")
