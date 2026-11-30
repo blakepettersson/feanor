@@ -331,7 +331,7 @@ A server others use serves OCI template packages: listed in its database (`DATAB
 
 **A directory** (`--templates`) is for developing templates on your own machine: edit a file and the next preview uses it, with nothing to push. It is a local, unsigned dev mode, so `feanor serve` allows it only over stdio or on a loopback address (or with `--allow-local-on-network`, for a container published to localhost). To run the whole package flow locally, `make dev` pushes the bundled templates to a local registry as you edit them.
 
-**The bundled templates** are published with each Feanor release, as signed packages on GHCR, with a `packages.yaml` listing them pinned by digest; `deploy/k8s` trusts their signer (see the README, Releases). Your own templates follow the same path from your own pipeline: `push --packages`, `cosign sign`, and your workflow added as a signer in the trust policy.
+**The bundled templates** are published with each Feanor release, as signed packages on GHCR, with a `packages.yaml` listing them pinned by digest; `deploy/k8s` trusts their signer (see [Deploying to a cluster](reference.md#deploying-to-a-cluster)). Your own templates follow the same path from your own pipeline: `push --packages`, `cosign sign`, and your workflow added as a signer in the trust policy.
 
 **Your own OCI template packages** are published independently of Feanor releases:
 

@@ -140,13 +140,14 @@ Branch and open PRs. [Conventional Commits](https://www.conventionalcommits.org/
 | --- | --- |
 | The schema | A new migration; `make test-e2e` |
 | SQL in `catalog/postgres` | Same behaviour in `MemoryStore` (`catalog.Filter.Matches`); `make test-e2e` |
-| A tool, its inputs or outputs | README tools table; e2e decode structs (`e2e/mcp_test.go`) |
-| A prompt | README prompts table; an e2e test through the binary |
+| A tool, its inputs or outputs | `docs/reference.md` tools table; e2e decode structs (`e2e/mcp_test.go`) |
+| A prompt | `docs/reference.md` prompts table; an e2e test through the binary |
 | Manifest format or template rules | `docs/templates.md`; `templates.Check` if `validate` should catch it; `make schema` and a `TestSchemaAgreesWithLoader` case if `templates.Manifest` changed |
-| A flag or env var | README flags table, `cmd/feanor/main.go`'s doc comment, `serve`'s help; `deploy/k8s/feanor.yaml` and the `Dockerfile` CMD if in-cluster needs it |
+| A flag or env var | `docs/reference.md` flags and environment tables, `cmd/feanor/main.go`'s doc comment, `serve`'s help; `deploy/k8s/feanor.yaml` and the `Dockerfile` CMD if in-cluster needs it |
 | A bundled template | Bump its `version` (earlier previews stop being creatable); `feanor templates validate` |
 | Dependencies | `make tidy` (all three modules) |
-| The Go version | `go.mod` in all three modules, the `Dockerfile` base image tag and digest (`docker buildx imagetools inspect golang:<version>`), the README |
+| The Go version | `go.mod` in all three modules, the `Dockerfile` base image tag and digest (`docker buildx imagetools inspect golang:<version>`), `docs/development.md` |
+| `README.md`'s quick start | Keep each runnable shell block marked `<!-- readme-test: NAME -->`; `TestReadme` (`e2e/readme_test.go`) runs them, so a new block needs a step there |
 | Architecture or a design decision | This file, `docs/design.md` and the design doc it changes |
 
 ## Before you finish

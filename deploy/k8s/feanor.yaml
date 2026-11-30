@@ -22,7 +22,7 @@ stringData:
 ---
 # Who may sign the template packages this server serves. The bundled
 # templates are signed by this repository's release workflow on a v* tag
-# (see README, Releases). To serve your own, add the signer of your
+# (see docs/development.md, Releases). To serve your own, add the signer of your
 # publishing workflow. The server reads this at start, so restart it after a
 # change (kubectl rollout restart deployment/feanor).
 apiVersion: v1
@@ -40,7 +40,7 @@ data:
 # against the trust policy above. Put a release's packages.yaml here before
 # the first apply to serve the bundled templates. Once the database has a
 # list, editing this changes nothing: change the list with `feanor packages`
-# (add, remove, default, rollback; see README, Releases) or `feanor templates
+# (add, remove, default, rollback; see docs/reference.md, Changing the package list) or `feanor templates
 # push --publish`, each a revision recording who made it and why.
 #
 # To keep the list in Git instead (file mode, promoted by GitOps), give the
