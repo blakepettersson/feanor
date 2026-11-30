@@ -7,7 +7,7 @@ updates:
     directory: /
     schedule: { interval: weekly }
     # A new Go minor is a Go version change: go.mod in all three modules,
-    # the Dockerfile and the README move together (AGENTS.md), by hand.
+    # the Dockerfile and docs/development.md move together (AGENTS.md), by hand.
     ignore:
       - dependency-name: golang
         update-types: ["version-update:semver-major", "version-update:semver-minor"]

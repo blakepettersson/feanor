@@ -36,7 +36,7 @@ checksum:
   name_template: checksums.txt
 
 # Keyless: the release workflow's OIDC identity signs checksums.txt, so an
-# install can check who built what it downloaded (see README, Releases).
+# install can check who built what it downloaded (see docs/reference.md, Installing a release).
 signs:
   - cmd: cosign
     artifacts: checksum
