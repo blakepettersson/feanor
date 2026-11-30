@@ -352,7 +352,7 @@ feanor templates push templates/python-service ghcr.io/acme/feanor-templates/pyt
   --packages deploy/feanor/packages.yaml
 ```
 
-**`--publish`** instead adds the pushed version to the package list in the database (`DATABASE_URL`), as its template's default, for a server in database mode (`DATABASE_URL` and no source flag). The list is managed with `feanor packages`: `import` a packages file, `add`, `remove` (which revokes previews already made of a version at once), `default`, `list`, `history`, `rollback` and `export` back to a packages file. Every change is a numbered revision recording who made it and why (`--reason`, `--as`).
+**`--publish`** instead adds the pushed version to the package list in the database (`DATABASE_URL`), as its template's default, for a server in database mode (`DATABASE_URL` and no source flag). The list is managed with `feanor packages`: `import` a packages file, `add`, `remove` (which revokes previews already made of a version at once), `default`, `list`, `history`, `rollback` and `export` back to a packages file. Every change is a numbered revision recording who made it and why (`--reason`, `--as`). A version that isn't its template's default loads only when a request names it (`python-service@1.4.0`), which waits a few seconds for it; until then `list_templates` lists it with `loaded: false`.
 
 ```sh
 feanor templates push templates/python-service ghcr.io/acme/feanor-templates/python-service --publish --reason "1.4: Python 3.13"

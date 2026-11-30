@@ -97,13 +97,22 @@ func TestDatabaseMode(t *testing.T) {
 	require.True(t, ts[0].Default, "list_templates = %+v; want 1.0.0 (the default) then 2.0.0", ts)
 	require.Equal(t, "2.0.0", ts[1].Version, "list_templates = %+v; want 1.0.0 (the default) then 2.0.0", ts)
 	require.False(t, ts[1].Default, "list_templates = %+v; want 1.0.0 (the default) then 2.0.0", ts)
+	// 2.0.0 isn't the default, so it loads only when asked for.
+	assert.True(t, ts[0].Loaded, "the default is loaded")
+	assert.False(t, ts[1].Loaded, "2.0.0 before any request")
+	assert.Empty(t, ts[1].Digest, "2.0.0 before any request")
 	inputs := map[string]any{"name": "orders", "owner": "payments"}
 	bare := call[previewOut](t, a, "preview_project", map[string]any{"template": "go-service", "inputs": inputs})
 	for _, f := range bare.Files {
 		assert.NotEqual(t, "MOVED.md", f.Path, "served the build the 1.0.0 tag moved to, not the recorded %s", older.digest)
 	}
 	assert.Equal(t, ts[0].Digest, bare.Digest, "a bare name previews the default")
+	// Asking for 2.0.0 loads it, and the preview waits for that.
 	kept := call[previewOut](t, a, "preview_project", map[string]any{"template": "go-service@2.0.0", "inputs": map[string]any{"name": "billing", "owner": "payments"}})
+	ts = call[listTemplatesOut](t, a, "list_templates", nil).Templates
+	require.Len(t, ts, 2, "after the request")
+	assert.True(t, ts[1].Loaded, "2.0.0 after the request")
+	assert.Equal(t, kept.Digest, ts[1].Digest, "2.0.0 after the request")
 
 	// Revisions 2 and 3 move the default away and back; revision 4 removes
 	// 2.0.0, revoking the preview made of it, on every replica.

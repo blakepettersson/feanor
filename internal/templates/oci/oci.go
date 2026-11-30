@@ -18,7 +18,8 @@
 //
 // Registry calls happen in Run, in the background: List and Get read what
 // the last refresh loaded, so a preview never waits on a registry. Only
-// GetBuild, for a create, fetches a build it doesn't have.
+// GetBuild, for a create, fetches a build it doesn't have, and Get waits
+// for a version listed to load only on request (Package.Version).
 // The set of references can change while running (SetRefs), as a packages
 // file is edited.
 //
@@ -36,6 +37,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"path"
@@ -75,6 +77,10 @@ const (
 	// cache last used more than an hour ago. Only reads touch, so a server
 	// nobody asks for templates lets its builds age like any other.
 	touchEvery = time.Hour
+	// loadWait bounds how long Get waits for a version loaded only on
+	// request: long enough for one package's fetch, short enough for a
+	// tool call, which then says to try again.
+	loadWait = 10 * time.Second
 	// maxReadyWait bounds how long a read waits for the first refresh: long
 	// enough for a first pass over a few packages, short enough for a tool call.
 	maxReadyWait = 20 * time.Second
@@ -118,6 +124,10 @@ type reference struct {
 	def bool
 	// listedTag is the tag the list named before it was pinned (Package.Tag).
 	listedTag string
+	// version is the version the list records (Package.Version), and lazy
+	// marks a reference loaded only when asked for by it.
+	version string
+	lazy    bool
 }
 
 // key identifies a reference's entry. The name comes from raw, so raw alone
@@ -188,6 +198,18 @@ type Source struct {
 
 	// nextTouch is when keepWarm next marks served builds used on disk.
 	nextTouch time.Time
+	// unloaded is the published list's versions loaded only on request
+	// that haven't loaded (see view), and requested the keys of those Get
+	// has asked for, which the next refresh fetches.
+	unloaded  []templates.Unloaded
+	requested map[string]bool
+	// lazyErrs is why each such version that failed to load did, by key.
+	lazyErrs map[string]error
+	// publishedKeys is the keys of the references the last publish read.
+	publishedKeys map[string]bool
+	// changed is closed, and replaced, by each publish, so a Get waiting
+	// for a requested version wakes to look again.
+	changed chan struct{}
 
 	ready     chan struct{} // closed after the first refresh with refs known
 	readyOnce sync.Once
@@ -211,6 +233,8 @@ func New(o Options) (*Source, error) {
 		now:       o.Now,
 		current:   map[string]*entry{},
 		previous:  map[string]*templates.Template{},
+		requested: map[string]bool{},
+		changed:   make(chan struct{}),
 		builds:    map[digest.Digest]*build{},
 		ready:     make(chan struct{}),
 		kick:      make(chan struct{}, 1),
@@ -257,6 +281,12 @@ type Package struct {
 	Ref string
 	// Default marks the version a bare template name gets.
 	Default bool
+	// Version is the version the list records for Ref, when it does (the
+	// database's list). A package that isn't its template's default and
+	// has one loads only when it is asked for by that version (Get
+	// "name@version"), not up front: a template may list several versions,
+	// and most requests want its default.
+	Version string
 	// Tag is the tag a list named before its caller pinned Ref to the digest
 	// it recorded (the database's list): under a trust policy it must still
 	// be the package's version, as an unpinned tag must. Empty when the
@@ -276,7 +306,8 @@ func (s *Source) SetPackagesAt(revision int64, pkgs []Package) error {
 	var errs []error
 	for _, p := range pkgs {
 		pr := parseRef(p.Ref)
-		pr.def, pr.listedTag = p.Default, p.Tag
+		pr.def, pr.listedTag, pr.version = p.Default, p.Tag, p.Version
+		pr.lazy = !p.Default && p.Version != ""
 		if pr.parseErr != nil {
 			errs = append(errs, pr.parseErr)
 		}
@@ -452,16 +483,19 @@ func (s *Source) waitReady(ctx context.Context) error {
 }
 
 // List returns the build each reference resolved to in the last refresh. A
-// reference with no build is skipped (Run logs why), unless none loaded.
+// reference with no build is skipped (Run logs why), unless none loaded
+// and none waits to load on request.
 func (s *Source) List(ctx context.Context) ([]*templates.Template, error) {
 	if err := s.waitReady(ctx); err != nil {
 		return nil, err
 	}
 	s.keepWarm()
 	s.mu.Lock()
-	current, errs := slices.Clone(s.view), slices.Clone(s.viewErrs)
+	current, errs, unloaded := slices.Clone(s.view), slices.Clone(s.viewErrs), len(s.unloaded)
 	s.mu.Unlock()
-	if len(current) == 0 && len(errs) > 0 {
+	// Versions still to load on request are listed (Unloaded) beside an
+	// empty list, so they stay discoverable when every loaded one failed.
+	if len(current) == 0 && len(errs) > 0 && unloaded == 0 {
 		return nil, errors.Join(errs...)
 	}
 	return current, nil
@@ -477,7 +511,7 @@ func (s *Source) Get(ctx context.Context, ref string) (*templates.Template, erro
 	}
 	s.keepWarm()
 	s.mu.Lock()
-	current, errs := slices.Clone(s.view), slices.Clone(s.viewErrs)
+	current, errs, unloaded := slices.Clone(s.view), slices.Clone(s.viewErrs), slices.Clone(s.unloaded)
 	name, _, versioned := strings.Cut(ref, "@")
 	def, hasDef := s.defaults[name]
 	// The published failure only describes the default listed now when
@@ -498,14 +532,91 @@ func (s *Source) Get(ctx context.Context, ref string) (*templates.Template, erro
 		if defErr != nil {
 			// errs holds why; this says what to do, rather than to wait.
 			hint := fmt.Errorf("%s's default version failed to load", name)
-			if slices.ContainsFunc(current, func(t *templates.Template) bool { return t.Manifest.Name == name }) {
+			if slices.ContainsFunc(current, func(t *templates.Template) bool { return t.Manifest.Name == name }) ||
+				slices.ContainsFunc(unloaded, func(u templates.Unloaded) bool { return u.Name == name }) {
 				hint = fmt.Errorf("%s's default version failed to load; name another version (list_templates lists them)", name)
 			}
 			return templates.Find(nil, ref, append(errs, hint))
 		}
 		return templates.Find(nil, ref, append(errs, fmt.Errorf("%s: its default version is still loading; try again shortly", name)))
 	}
-	return templates.Find(current, ref, errs)
+	if t, err := templates.Find(current, ref, errs); err == nil || !versioned {
+		return t, err
+	}
+	return s.load(ctx, ref)
+}
+
+// load requests ref ("name@version") when the list names that version but
+// loads it only on request, and waits up to loadWait for it: the build, why
+// it failed, or that it is still loading. Otherwise, or once loaded, it
+// answers as Get does from what is published.
+func (s *Source) load(ctx context.Context, ref string) (*templates.Template, error) {
+	name, version, _ := strings.Cut(ref, "@")
+	// However the version is spelt (v1.0.0, 1.0.0), as templates.Find matches.
+	listedLazy := func(r reference) bool {
+		return r.lazy && r.name == name && !strings.HasPrefix(version, templates.DigestPrefix) && templates.CompareVersions(r.version, version) == 0
+	}
+	s.mu.Lock()
+	i := slices.IndexFunc(s.refs, listedLazy)
+	// Run is woken only by a new request: once requested, a version is
+	// fetched, and a failed one retried, as Run's own schedule says.
+	fresh := i >= 0 && !s.requested[s.refs[i].key()]
+	if fresh {
+		s.requested[s.refs[i].key()] = true
+	}
+	s.mu.Unlock()
+	if fresh {
+		select {
+		case s.kick <- struct{}{}:
+		default: // a wake-up is already pending
+		}
+	}
+	timer := time.NewTimer(loadWait)
+	defer timer.Stop()
+	for {
+		s.mu.Lock()
+		current, errs, changed := slices.Clone(s.view), slices.Clone(s.viewErrs), s.changed
+		// Still listed, and either not yet published (a refresh that read
+		// the list before it was set is running) or published as unloaded.
+		j := slices.IndexFunc(s.refs, listedLazy)
+		var waiting bool
+		var failed error
+		if j >= 0 {
+			k := s.refs[j].key()
+			waiting = !s.publishedKeys[k] || slices.Contains(s.unloaded, templates.Unloaded{Name: name, Version: s.refs[j].version})
+			if s.publishedKeys[k] {
+				failed = s.lazyErrs[k]
+			}
+		}
+		s.mu.Unlock()
+		t, err := templates.Find(current, ref, errs)
+		switch {
+		case err == nil || i < 0:
+			return t, err
+		case failed != nil:
+			// Not ErrTemplateNotFound: the version is listed, and Run
+			// retries it, so a caller says why rather than that it's gone.
+			return nil, fmt.Errorf("%s failed to load: %w", ref, failed)
+		case !waiting:
+			return t, err
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%s is still loading; try again shortly: %w", ref, ctx.Err())
+		case <-timer.C:
+			return nil, fmt.Errorf("%s is still loading; try again shortly", ref)
+		}
+	}
+}
+
+// Unloaded is the versions listed but loaded only on request (see
+// Package.Version) that haven't loaded yet: list_templates names them
+// without their files.
+func (s *Source) Unloaded() []templates.Unloaded {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.unloaded)
 }
 
 // defaultKey is the key of the reference refs list as name's default, if
@@ -636,10 +747,13 @@ func (s *Source) refresh(ctx context.Context) time.Time {
 		s.publish(refs, revision)
 	}
 	now := s.now()
+	s.mu.Lock()
+	requested := maps.Clone(s.requested)
+	s.mu.Unlock()
 	keep := map[string]bool{}
 	for _, r := range refs {
 		keep[r.key()] = true
-		if r.parseErr != nil {
+		if r.parseErr != nil || (r.lazy && !requested[r.key()]) {
 			continue
 		}
 		e := s.current[r.key()]
@@ -663,18 +777,33 @@ func (s *Source) refresh(ctx context.Context) time.Time {
 		}
 		s.publish(refs, revision)
 	}
-	// A reference that was removed stops pinning its build in the cache.
+	// A reference that was removed stops pinning its build in the cache,
+	// and a request for it lapses.
 	for k := range s.current {
 		if !keep[k] {
 			delete(s.current, k)
 		}
 	}
+	// Against the references listed now, not refs: a request Get made for
+	// a reference set after this refresh read refs must survive for the
+	// next refresh, which the set kicked.
+	s.mu.Lock()
+	listed := map[string]bool{}
+	for _, r := range s.refs {
+		listed[r.key()] = true
+	}
+	for k := range s.requested {
+		if !listed[k] {
+			delete(s.requested, k)
+		}
+	}
+	s.mu.Unlock()
 	s.publish(refs, revision)
 	s.mu.Lock()
 	s.evict()
 	s.mu.Unlock()
 	s.readyOnce.Do(func() { close(s.ready) })
-	return nextWake(refs, s.current)
+	return nextWake(refs, s.current, requested)
 }
 
 // revoke drops the cached builds of every installation that is gone (see
@@ -716,8 +845,15 @@ func (s *Source) publish(refs []reference, revision int64) {
 	}
 	s.mu.Lock()
 	s.view, s.viewErrs, s.defaults, s.defaultErrs = p.view, p.errs, p.defaults, p.defaultErrs
+	s.unloaded, s.lazyErrs = p.unloaded, p.lazyErrs
+	s.publishedKeys = map[string]bool{}
+	for _, r := range refs {
+		s.publishedKeys[r.key()] = true
+	}
 	s.publishedRevision, s.publishedDefaults = revision, defs
 	s.published = true
+	close(s.changed)
+	s.changed = make(chan struct{})
 	s.mu.Unlock()
 }
 

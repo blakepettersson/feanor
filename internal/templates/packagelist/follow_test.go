@@ -106,8 +106,10 @@ func TestFollower(t *testing.T) {
 	// Each tag pinned to the digest recorded when it was written, so a tag
 	// moved since changes nothing.
 	pinned := func(x packagelist.Entry) string { return x.Ref + "@" + x.Digest }
-	// The tag listed goes along, held to the trust policy's version rule.
-	want := []oci.Package{{Ref: pinned(e("web", "2.0.0", true)), Default: true, Tag: "2.0.0"}, {Ref: pinned(e("web", "1.0.0", false)), Tag: "1.0.0"}}
+	// The tag listed goes along, held to the trust policy's version rule,
+	// and the version recorded, so a version that isn't the default loads
+	// only when asked for.
+	want := []oci.Package{{Ref: pinned(e("web", "2.0.0", true)), Default: true, Tag: "2.0.0", Version: "2.0.0"}, {Ref: pinned(e("web", "1.0.0", false)), Tag: "1.0.0", Version: "1.0.0"}}
 	require.Len(t, set.sets, 2, "after revision 1")
 	require.Equal(t, want, set.sets[1], "after revision 1")
 	require.Equal(t, int64(1), f.Revision(), "after revision 1")
@@ -241,6 +243,6 @@ func TestFollowerServesPinnedEntriesAsWritten(t *testing.T) {
 	set := &fakeSetter{}
 	(&packagelist.Follower{Store: mem, Source: set}).Sync(ctx)
 	if assert.Len(t, set.sets, 1) {
-		assert.Equal(t, []oci.Package{{Ref: x.Ref, Default: true}}, set.sets[0], "want %s as written", x.Ref)
+		assert.Equal(t, []oci.Package{{Ref: x.Ref, Default: true, Version: "1.0.0"}}, set.sets[0], "want %s as written", x.Ref)
 	}
 }

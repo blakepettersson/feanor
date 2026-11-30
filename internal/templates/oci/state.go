@@ -90,12 +90,13 @@ func afterFetch(e entry, tpl *templates.Template, err error, pinned, shuttingDow
 }
 
 // nextWake is when the earliest reference still to fetch comes due, or
-// zero when none is (see due).
-func nextWake(refs []reference, current map[string]*entry) time.Time {
+// zero when none is (see due): one loaded only on request isn't, until
+// requested.
+func nextWake(refs []reference, current map[string]*entry, requested map[string]bool) time.Time {
 	var next time.Time
 	for _, r := range refs {
 		e := current[r.key()]
-		if r.parseErr != nil || e == nil || (e.tpl != nil && !e.stale) {
+		if r.parseErr != nil || e == nil || (e.tpl != nil && !e.stale) || (r.lazy && !requested[r.key()]) {
 			continue
 		}
 		if next.IsZero() || e.next.Before(next) {
@@ -116,6 +117,11 @@ type published struct {
 	// defaultErrs why a template's default has none.
 	defaults    map[string]*templates.Template
 	defaultErrs map[string]error
+	// unloaded is each version loaded only on request (reference.lazy)
+	// that hasn't loaded yet, nor failed; lazyErrs is why each one that
+	// failed did, by key.
+	unloaded []templates.Unloaded
+	lazyErrs map[string]error
 }
 
 // view decides what refs serve, given what each one's entry holds and the
@@ -126,10 +132,10 @@ type published struct {
 // loads. A new default ref that failed is reported as failed, and the
 // previous build is forgotten, so moving the ref again can't bring it back.
 // A ref that isn't its template's default has no previous build: until it
-// loads, it is reported as loading. References to the same files are listed
-// once.
+// loads, it is reported as loading, or, when it loads only on request, as
+// unloaded. References to the same files are listed once.
 func view(refs []reference, current map[string]*entry, previous map[string]*templates.Template) published {
-	p := published{previous: maps.Clone(previous), defaults: map[string]*templates.Template{}, defaultErrs: map[string]error{}}
+	p := published{previous: maps.Clone(previous), defaults: map[string]*templates.Template{}, defaultErrs: map[string]error{}, lazyErrs: map[string]error{}}
 	if p.previous == nil { // maps.Clone keeps nil, and view writes to it
 		p.previous = map[string]*templates.Template{}
 	}
@@ -160,10 +166,15 @@ func view(refs []reference, current map[string]*entry, previous map[string]*temp
 			}
 		}
 		switch {
+		case tpl == nil && err == nil && r.lazy:
+			p.unloaded = append(p.unloaded, templates.Unloaded{Name: r.name, Version: r.version})
 		case tpl == nil && err == nil:
 			p.errs = append(p.errs, fmt.Errorf("%s: still loading; try again shortly", r.raw))
 		case tpl == nil:
 			p.errs = append(p.errs, err)
+			if r.lazy {
+				p.lazyErrs[r.key()] = err
+			}
 		case !slices.ContainsFunc(p.view, func(t *templates.Template) bool { return t.Digest == tpl.Digest }):
 			// A tag and its pinned digest, one ref repeated, or two manifests
 			// packing the same files (each push stamps its own creation time,

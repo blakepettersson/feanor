@@ -137,7 +137,7 @@ func (f *Follower) set(ctx context.Context, n int64) error {
 			return err
 		}
 		for _, e := range r.Entries {
-			pkgs = append(pkgs, oci.Package{Ref: servedRef(e), Default: e.Default, Tag: oci.RefTag(e.Ref)})
+			pkgs = append(pkgs, oci.Package{Ref: servedRef(e), Default: e.Default, Tag: oci.RefTag(e.Ref), Version: e.Version})
 		}
 	}
 	// Each ref was validated when written, so none fails to parse.

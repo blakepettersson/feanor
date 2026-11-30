@@ -162,7 +162,7 @@ After a task that produced a diff, ask once whether to run `/code-review`. Never
 
 ## Next steps (build order)
 
-1. **OCI template source**: done (packages from the database list, a packages file or `--template-ref`; Sigstore verification; `list_templates` reports the revision and why a list is empty). Next: load non-default versions on first request. Later: per-package state through MCP, key-based signatures, overlay `base`, a signed CI run proving keyless verification.
+1. **OCI template source**: done (packages from the database list, a packages file or `--template-ref`; Sigstore verification; `list_templates` reports the revision and why a list is empty; the database list's non-default versions load on first request). Todo: render from the disk cache rather than holding every served build in memory (read per render, its digest checked; this revisits "templates are read once into memory" below). Later: evicting idle versions, per-package state through MCP, key-based signatures, overlay `base`, a signed CI run proving keyless verification.
 2. **GitHub polish**: branch protection, team permissions from `owner`, a GitHub App token.
 3. **Discovery**: done (claims, resolution, the GitHub connector). Next: team owners (GitHub Teams), `catalog-info.yaml`, then GitLab.
 4. **Drift and upgrades**: `propose_upgrade` re-renders old and new versions with stored inputs and opens the diff as a PR. Needs each project's package repository and manifest digest stored (catalog and/or `answers.json`) to fetch the old build.

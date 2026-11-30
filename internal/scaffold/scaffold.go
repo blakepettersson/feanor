@@ -122,6 +122,12 @@ type PackageList interface {
 	CheckPreview(ctx context.Context, rec preview.Record) error
 }
 
+// unloadedSource is a templates.Source that lists versions it loads only on
+// request (oci.Source, for the database's list).
+type unloadedSource interface {
+	Unloaded() []templates.Unloaded
+}
+
 // defaultSource is a templates.Source that says which build of a template a
 // bare name gets (oci.Source, whose list names one per template).
 type defaultSource interface {
@@ -145,6 +151,10 @@ type TemplateInfo struct {
 	// Default marks the version a bare template name gets; a template's
 	// default is listed first.
 	Default bool `json:"default"`
+	// Loaded is false for a version the server loads only when asked for
+	// (name@version): its digest (empty until then), title, description and
+	// inputs are known once a request has loaded it.
+	Loaded bool `json:"loaded"`
 }
 
 // FileInfo summarises a rendered file in a preview.
@@ -289,8 +299,15 @@ func (s *Service) ListTemplates(ctx context.Context) (*TemplateList, error) {
 		out = append(out, TemplateInfo{
 			Name: m.Name, Version: m.Version, Title: m.Title,
 			Description: m.Description, Digest: t.Digest, Inputs: inputs,
-			Default: s.isDefault(all, t),
+			Default: s.isDefault(all, t), Loaded: true,
 		})
+	}
+	if us, ok := s.Templates.(unloadedSource); ok {
+		for _, u := range us.Unloaded() {
+			if s.allowed(u.Name) {
+				out = append(out, TemplateInfo{Name: u.Name, Version: u.Version, Inputs: []templates.Input{}})
+			}
+		}
 	}
 	// Each template's default first, otherwise in the source's order.
 	slices.SortStableFunc(out, func(a, b TemplateInfo) int {
@@ -588,7 +605,19 @@ func (s *Service) build(ctx context.Context, rec preview.Record) (*templates.Tem
 	if bs, ok := s.Templates.(buildSource); ok && rec.ManifestDigest != "" {
 		return bs.GetBuild(ctx, templates.Origin{Repository: rec.Repository, ManifestDigest: rec.ManifestDigest})
 	}
-	return s.Templates.Get(ctx, rec.Template+"@"+rec.ContentDigest)
+	t, err := s.Templates.Get(ctx, rec.Template+"@"+rec.ContentDigest)
+	if errors.Is(err, templates.ErrTemplateNotFound) && rec.Version != "" {
+		// A version this replica loads only on request (a pv2_ preview made
+		// elsewhere names no manifest digest): asking for it by version
+		// loads it, and only that same content is accepted.
+		switch v, verr := s.Templates.Get(ctx, rec.Template+"@"+rec.Version); {
+		case verr == nil && v.Digest == rec.ContentDigest:
+			return v, nil
+		case verr != nil && !errors.Is(verr, templates.ErrTemplateNotFound):
+			return nil, verr // still loading, or failed: says so, not "preview again"
+		}
+	}
+	return t, err
 }
 
 // Delivery is a client provider's project, ready for the caller to

@@ -28,6 +28,7 @@ type templateOut struct {
 	Version string `json:"version"`
 	Digest  string `json:"digest"`
 	Default bool   `json:"default"`
+	Loaded  bool   `json:"loaded"`
 }
 
 type listTemplatesOut struct {
