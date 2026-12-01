@@ -1,0 +1,10 @@
+Feanor
+Copyright 2026 The Feanor Authors
+
+This product includes software developed by The Feanor Authors
+(https://github.com/blakepettersson/feanor), licensed under the Apache
+License, Version 2.0 (see LICENSE).
+
+internal/templatise/gitleaks.json is derived from the default rules of
+gitleaks (https://github.com/gitleaks/gitleaks), Copyright (c) 2019 Zachary
+Rice, used under the MIT License; see internal/templatise/gitleaks.LICENSE.

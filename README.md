@@ -81,3 +81,7 @@ GITHUB_TOKEN=... feanor serve --transport http --addr :8080 --allowed-host feano
 Teammates add it with `claude mcp add --transport http feanor http://feanor.internal:8080/mcp`. Editing `packages.yaml` (another `push`, or by hand) changes what the server offers while it runs.
 
 For signing (`--trust-policy`), keeping the list of templates in Postgres with history and rollback (`feanor packages`), discovering the org's existing repositories, and deploying to a cluster (`deploy/k8s`), see the [reference](docs/reference.md).
+
+## License
+
+[Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for third-party attributions.
