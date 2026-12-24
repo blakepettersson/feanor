@@ -114,7 +114,7 @@ Discovery lists every repository in the orgs and records what GitHub says about 
 Each release publishes the binaries with a `checksums.txt` signed keyless by the release workflow. To install one and check who built it:
 
 ```sh
-v=v0.4.0; os=darwin; arch=arm64   # or linux with arm64 or amd64; windows amd64 (.exe)
+v=v0.5.0; os=darwin; arch=arm64   # or linux with arm64 or amd64; windows amd64 (.exe)
 base=https://github.com/blakepettersson/feanor/releases/download/$v
 curl -fsSL -O "$base/feanor_${v}_${os}_${arch}" -O "$base/checksums.txt" -O "$base/checksums.txt.sigstore.json"
 cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \
@@ -131,7 +131,7 @@ chmod +x "feanor_${v}_${os}_${arch}" && mkdir -p ~/bin && mv "feanor_${v}_${os}_
 To install the bundled templates, work from a checkout of the release's tag (its `deploy/k8s` holds the trust policy that release expects). Download and check the release's `packages.yaml`, then edit `deploy/k8s/feanor.yaml`: the image (the Deployment's and the `feanor-packages-import` Job's), `DATABASE_URL` and `--github-org`, and paste `packages.yaml` in as the `feanor-packages` ConfigMap's `packages.yaml`. Then apply it once. The `feanor-packages-import` Job seeds the database's list from the ConfigMap (`feanor packages import --if-empty`) unless the database already has one. Verifying signatures needs egress to the public Sigstore TUF repository.
 
 ```sh
-v=v0.4.0; base=https://github.com/blakepettersson/feanor/releases/download/$v
+v=v0.5.0; base=https://github.com/blakepettersson/feanor/releases/download/$v
 curl -fsSL -O "$base/packages.yaml" -O "$base/packages.yaml.sigstore.json"
 cosign verify-blob packages.yaml --bundle packages.yaml.sigstore.json \
   --certificate-identity-regexp '^https://github\.com/blakepettersson/feanor/\.github/workflows/release\.yml@refs/tags/v' \

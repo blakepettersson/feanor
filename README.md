@@ -12,7 +12,7 @@ Download the binary for your platform (`darwin` or `linux`, `arm64` or `amd64`) 
 
 <!-- readme-test: install -->
 ```sh
-v=v0.4.0; os=darwin; arch=arm64
+v=v0.5.0; os=darwin; arch=arm64
 curl -fsSLo feanor "https://github.com/blakepettersson/feanor/releases/download/$v/feanor_${v}_${os}_${arch}"
 chmod +x feanor && mkdir -p ~/bin && mv feanor ~/bin/
 export PATH="$HOME/bin:$PATH"   # if ~/bin isn't on it yet; add this to your shell's profile to keep it
