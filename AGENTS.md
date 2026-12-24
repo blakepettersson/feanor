@@ -105,7 +105,7 @@ For a future reader with only this repository: why, not what; the invariant reli
 - Templates are read once into memory (`templates.LoadDir`), so the digest covers what renders.
 - Validate and bound every input at the boundary (`templates.MaxStringInput`). Inputs are data, never template code.
 - No credential over plain HTTP to a non-loopback host.
-- Text others wrote (a template's author, a repository's editors) goes out through `untrusted.Text`/`Line`/`Value`, bounded; `templates.Check` refuses hidden characters in a manifest.
+- Text others wrote (a template's author, a repository's editors) goes out through `untrusted.Text`/`Line`/`Value`, bounded, with its output field's `jsonschema` saying it is data; `templates.Check` refuses hidden characters in a manifest.
 
 ### Database
 

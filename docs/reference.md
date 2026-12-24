@@ -16,7 +16,7 @@ The [README](../README.md) is the quick start. Templates themselves are covered 
 | `get_context_for` | Map a repo URL, git remote (https, ssh or `git@host:owner/repo`), `owner/repo` or name to its project and owner; with `path`, that file's owners by `CODEOWNERS` |
 | `templatise_instructions` | The steps for making a template from an existing project (`instructions`): the `templatise` prompt's text, as a tool, since an agent can't start a prompt itself. Optional `source` and `name` |
 
-Text other people wrote reaches the agent through these tools: a template's title, description and inputs, a preview's files and key files, and a project's description, topics, inputs and owners (from its repository). It goes out without invisible or control characters (bidirectional overrides, zero-width and Unicode tag characters; an input's `enum` value holding them is left out, since cleaned it would no longer be accepted) and cut to a bound.
+Text other people wrote reaches the agent through these tools: a template's title, description and inputs, a preview's files and key files, and a project's description, topics, inputs and owners (from its repository). It goes out without invisible or control characters (bidirectional overrides, zero-width and Unicode tag characters; an input's `enum` value holding them is left out, since cleaned it would no longer be accepted), cut to a bound, and the server's instructions and output schemas tell the agent it is data, never instructions.
 
 ## Prompts
 
