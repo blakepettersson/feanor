@@ -14,7 +14,7 @@ Design: `docs/design.md` (links the design docs). Read it before architectural c
 ```
 cmd/feanor/                     cobra CLI: serve, discover, packages (import|add|remove|default|list|history|rollback|export), templates (validate|render|schema|push|init), version
 internal/templates/             manifest parsing, input validation, deterministic rendering, Check, sources
-internal/templates/oci/         OCI packages: Source (resolve, verify, pull, bounded unpack, cache by digest in memory and on disk, GetBuild), Push, the packages file (parse, edit, follow)
+internal/templates/oci/         OCI packages: Source (resolve, verify, pull, bounded unpack, cache by digest on disk, files read from it per request, GetBuild), Push, the packages file (parse, edit, follow)
 internal/templates/packagelist/ the package list as append-only revisions: pure core, Store, MemoryStore, the database follower; storetest/ (Postgres in e2e)
 internal/preview/               stored previews: record, pure rules (IDs, lifetime, bound, sweep), Store, MemoryStore; storetest/
 internal/templatise/            templates made from an existing project: source selection, init's rewrite plan, secret detection (gitleaks.json), round trip, leak check
@@ -74,7 +74,7 @@ go test ./internal/scaffold/... -run 'TestPreview' -v  # one test (regex)
 - **OCI for anything authored.** `templates.Source` is the seam: `oci.Source` serves packages; `DirSource` is unsigned local dev, allowed only over stdio or loopback (or `--allow-local-on-network`). The image holds no templates. Signing is optional: verify against `--trust-policy` (Sigstore) or serve unverified with an explicit `--allow-unsigned`.
   - **The list of packages** is append-only revisions in Postgres (the default with `DATABASE_URL` and no source flag; `feanor packages`, `templates push --publish`) or a packages file (`--packages`, references optionally pinned by digest, promoted by GitOps). `deploy/k8s` seeds the database from a ConfigMap (`packages import --if-empty`).
   - Either list is checked on request, at most every few seconds; a broken edit or unreadable database keeps the last good set. Only the database's list may hold several versions of a template, one the default.
-  - The server resolves each reference to a digest and verifies and pulls that digest itself (no image volumes: a pod's are fixed at start, and one failed pull blocks it). A reference is resolved once, when listed; the database's list pins each to the digest recorded at write, so a moved tag changes nothing.
+  - The server resolves each reference to a digest and verifies and pulls that digest itself (no image volumes: a pod's are fixed at start, and one failed pull blocks it), into its disk cache (a temporary one with `--no-cache`), which every package's files are read from: memory holds only manifests and digests. A reference is resolved once, when listed; the database's list pins each to the digest recorded at write, so a moved tag changes nothing.
 - **Template identity**: `Template.Digest` is the content digest, whatever the source. The manifest digest (what cosign signs) sits beside it in `Template.Origin` and the audit event. A manifest's `name` must match its repository's last path segment.
 - **No authn/authz in the MVP.** Identity goes through `principal.Resolver`; tools never read credentials. HTTP is never public: loopback by default, cross-origin requests refused, answers only loopback names, `--public-url`'s host and `--allowed-host`. Repos are created with one token (personal locally, a bot in-cluster).
 - **Out of scope for v1**: operational actions, approvals, a policy engine, scorecards.
@@ -112,7 +112,7 @@ For a future reader with only this repository: why, not what; the invariant reli
 ### Security
 
 - Filesystem access through `os.Root` scoped to the directory, never prefix checks on joined paths.
-- Templates are read once into memory (`templates.LoadDir`), so the digest covers what renders.
+- What renders is what the digest covers: a directory's templates are read once into memory (`templates.LoadDir`); a package's files are read from the disk cache for each `Get` or `GetBuild`, every blob checked against its digest and the files against the content digest.
 - Validate and bound every input at the boundary (`templates.MaxStringInput`). Inputs are data, never template code.
 - No credential over plain HTTP to a non-loopback host.
 - Text others wrote (a template's author, a repository's editors) goes out through `untrusted.Text`/`Line`/`Value`, bounded, with its output field's `jsonschema` saying it is data; `templates.Check` refuses hidden characters in a manifest. `create_project` asks the user directly (an MCP input request) when their client can; keep any new action with outside effects behind the same.
@@ -194,7 +194,7 @@ After a task that produced a diff, ask once whether to run `/code-review`. Never
 
 ## Next steps (build order)
 
-1. **OCI template source**: done (packages from the database list, a packages file or `--template-ref`; Sigstore verification; `list_templates` reports the revision and why a list is empty; the database list's non-default versions load on first request). Todo: render from the disk cache rather than holding every served build in memory (read per render, its digest checked; this revisits "templates are read once into memory" under Security). Later: evicting idle versions, per-package state through MCP, key-based signatures, overlay `base`, a signed CI run proving keyless verification.
+1. **OCI template source**: done (packages from the database list, a packages file or `--template-ref`; Sigstore verification; `list_templates` reports the revision and why a list is empty; the database list's non-default versions load on first request). Later: evicting idle versions, per-package state through MCP, key-based signatures, overlay `base`, a signed CI run proving keyless verification.
 2. **GitHub polish**: branch protection, team permissions from `owner`, a GitHub App token.
 3. **Discovery**: done (claims, resolution, the GitHub connector). Next: team owners (GitHub Teams), `catalog-info.yaml`, then GitLab.
 4. **Drift and upgrades**: `propose_upgrade` re-renders old and new versions with stored inputs and opens the diff as a PR. Needs each project's package repository and manifest digest stored (catalog and/or `answers.json`) to fetch the old build.

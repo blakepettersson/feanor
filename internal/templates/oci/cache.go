@@ -43,7 +43,8 @@ import (
 // Entries are written to a temporary directory and renamed into place, so
 // processes sharing the directory (one stdio server per session) never read
 // half an entry. The cache also records the digest each tag last resolved
-// to, served when the registry can't be reached.
+// to, served when the registry can't be reached. A Source reads its
+// builds' files from here for every request, holding none in memory.
 type DiskCache struct {
 	dir  string
 	root *os.Root // dir, through which every file is reached
@@ -116,6 +117,25 @@ func OpenDiskCache(root string) (*DiskCache, error) {
 	return &DiskCache{dir: dir, root: r, now: time.Now}, nil
 }
 
+// OpenTempDiskCache opens a cache in a new temporary directory, for a server
+// that keeps no packages between runs (--no-cache) or whose cache directory
+// can't be used: packages are always served from a disk cache. remove
+// deletes the directory.
+func OpenTempDiskCache() (c *DiskCache, remove func(), err error) {
+	dir, err := os.MkdirTemp("", "feanor-cache-")
+	if err != nil {
+		return nil, nil, err
+	}
+	if c, err = OpenDiskCache(dir); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, nil, err
+	}
+	return c, func() {
+		_ = c.root.Close()
+		_ = os.RemoveAll(dir)
+	}, nil
+}
+
 // checkCacheDir is OpenDiskCache's check of its directory.
 func checkCacheDir(dir string, fi os.FileInfo) error {
 	if !fi.IsDir() {
@@ -147,11 +167,22 @@ type cached struct {
 	manifest ocispec.Descriptor
 }
 
-// load is the cached entry for manifest digest d, or an error wrapping
+// load is read, marking the entry used: for a build being loaded or fetched.
+func (c *DiskCache) load(ctx context.Context, d digest.Digest) (cached, error) {
+	e, err := c.read(ctx, d)
+	if err == nil {
+		c.touch(d)
+	}
+	return e, err
+}
+
+// read is the cached entry for manifest digest d, or an error wrapping
 // fs.ErrNotExist when there is none. One that is broken in any other way is
 // deleted, so it can be written again. Each blob is checked against its
-// digest as it is pushed, so nothing read here is trusted.
-func (c *DiskCache) load(ctx context.Context, d digest.Digest) (cached, error) {
+// digest as it is pushed, so nothing read here is trusted. It doesn't mark
+// the entry used: a served build's files are read for every request, and
+// Source.keepWarm marks those at most every touchEvery.
+func (c *DiskCache) read(ctx context.Context, d digest.Digest) (cached, error) {
 	dir := c.entryDir(d)
 	b, err := c.readFileBounded(filepath.Join(dir, entryFile), maxEntryFile)
 	if err != nil {
@@ -195,7 +226,6 @@ func (c *DiskCache) load(ctx context.Context, d digest.Digest) (cached, error) {
 			return cached{}, c.broken(d, err)
 		}
 	}
-	c.touch(d)
 	return cached{target: store, manifest: e.Manifest}, nil
 }
 

@@ -41,7 +41,8 @@ func CompareVersions(a, b string) int { return semver.Compare(semverOf(a), semve
 // Template is a loaded, validated template.
 type Template struct {
 	Manifest *Manifest
-	// FS is rooted at the template directory (it contains feanor.yaml and files/).
+	// FS is rooted at the template directory (it contains feanor.yaml and
+	// files/); nil for a template listed without its files (Source.List).
 	FS fs.FS
 	// Digest is a content digest over every file in the template, so a project
 	// can record exactly what it was generated from. It depends only on the
@@ -86,6 +87,8 @@ type Unloaded struct {
 // Source lists and fetches templates: DirSource from a directory, oci.Source
 // from OCI registries.
 type Source interface {
+	// List returns the templates served. A source may list them without
+	// their files (FS nil), so render what Get returns.
 	List(ctx context.Context) ([]*Template, error)
 	// Get resolves "name" (latest, preferring stable releases), "name@version", or "name@sha256:…",
 	// which matches only the template whose Digest is exactly that. Create uses

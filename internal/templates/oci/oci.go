@@ -11,6 +11,12 @@
 // GetBuild fetches one exact build, by manifest digest, for a stored preview
 // made of it: on another replica, before a tag moved, or since evicted.
 //
+// Only a build's manifest and digests are held in memory. Its files are
+// read from the disk cache (Options.Cache) each time Get or GetBuild returns
+// it, every blob checked against its digest and the files against the
+// build's content digest, so what renders is the build that was verified; a
+// build the cache has lost is fetched again by its manifest digest.
+//
 // With a Verifier, a package is used only once a Sigstore bundle attached
 // to its manifest digest verifies against the trust policy, and a tag it
 // follows must be the package's version (see followedTag); otherwise
@@ -101,9 +107,10 @@ type Options struct {
 	Verifier *Verifier
 	// AllowUnsigned serves packages without any signature check.
 	AllowUnsigned bool
-	// Cache keeps packages on disk too, so a restart starts warm and a
-	// registry outage on the first load serves what was cached; nil keeps
-	// them in memory only.
+	// Cache holds the packages, whose files are read from it for each Get
+	// and GetBuild. Required: OpenTempDiskCache makes one that keeps
+	// nothing between runs. A lasting one lets a restart start warm, and a
+	// registry outage on the first load serve what was cached.
 	Cache *DiskCache
 	// Open opens repositories; nil means Remote.
 	Open Opener
@@ -225,6 +232,9 @@ var _ templates.Source = (*Source)(nil)
 func New(o Options) (*Source, error) {
 	if (o.Verifier == nil) == !o.AllowUnsigned {
 		return nil, errors.New("choose one: a trust policy to verify template packages, or allow unsigned packages")
+	}
+	if o.Cache == nil {
+		return nil, errors.New("template packages are served from a disk cache, and none was given")
 	}
 	s := &Source{
 		open:      o.Open,
@@ -428,13 +438,10 @@ func (s *Source) Run(ctx context.Context) {
 }
 
 // keepWarm marks the builds being served as used in the disk cache, at most
-// every touchEvery: a loaded build is never fetched again, so without this
-// another process's saves could evict it from under a long-running server,
-// which then restarts cold.
+// every touchEvery: reading a build's files doesn't, so without this another
+// process's saves could evict it from under a long-running server, which
+// then fetches it again for each request until it is cached again.
 func (s *Source) keepWarm() {
-	if s.disk == nil {
-		return
-	}
 	now := s.now()
 	s.mu.Lock()
 	if now.Before(s.nextTouch) {
@@ -504,8 +511,18 @@ func (s *Source) List(ctx context.Context) ([]*templates.Template, error) {
 // Get resolves ref as templates.Source documents, among the builds
 // references currently point at: a digest ref too, so repeated previews by
 // digest can't keep a build a reference moved off (a bad release) alive. A
-// stored preview reaches such a build through GetBuild instead.
+// stored preview reaches such a build through GetBuild instead. The build
+// comes with its files, read from the disk cache (see files).
 func (s *Source) Get(ctx context.Context, ref string) (*templates.Template, error) {
+	t, err := s.get(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	return s.files(ctx, t)
+}
+
+// get is Get's build, without its files.
+func (s *Source) get(ctx context.Context, ref string) (*templates.Template, error) {
 	if err := s.waitReady(ctx); err != nil {
 		return nil, err
 	}
@@ -674,35 +691,14 @@ func (s *Source) GetBuild(ctx context.Context, o templates.Origin) (*templates.T
 		return nil, fmt.Errorf("%w: template %q is no longer served", templates.ErrTemplateNotFound, r.name)
 	}
 	if b != nil {
-		return fromRepository(b.tpl, r.repository), nil
+		return s.files(ctx, fromRepository(b.tpl, r.repository))
 	}
-	ctx, cancel := context.WithTimeout(ctx, registryTimeout)
+	lctx, cancel := context.WithTimeout(ctx, registryTimeout)
 	defer cancel()
 	// A digest names the same build wherever it is kept, so the disk cache
 	// answers without the registry.
-	if b = s.fromDisk(ctx, d, r); b == nil {
-		target, err := s.open(r.repository)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", r.raw, err)
-		}
-		desc, err := target.Resolve(ctx, r.ref)
-		if errors.Is(err, errdef.ErrNotFound) {
-			// Deleted from the registry: no retry brings it back, so the
-			// caller is told to preview again.
-			return nil, fmt.Errorf("%w: %s: %w", templates.ErrTemplateNotFound, r.raw, err)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("%s: resolve: %w", r.raw, err)
-		}
-		if desc.Digest != d {
-			return nil, fmt.Errorf("%s: the registry returned %s", r.raw, desc.Digest)
-		}
-		b, err = s.obtain(ctx, target, desc, r)
-		if errors.Is(err, errdef.ErrNotFound) {
-			// Its blobs deleted from the registry: as above.
-			return nil, fmt.Errorf("%w: %w", templates.ErrTemplateNotFound, err)
-		}
-		if err != nil {
+	if b = s.fromDisk(lctx, d, r); b == nil {
+		if b, err = s.download(lctx, r, d); err != nil {
 			return nil, err
 		}
 	}
@@ -710,9 +706,9 @@ func (s *Source) GetBuild(ctx context.Context, o templates.Origin) (*templates.T
 		return nil, fmt.Errorf("%s: %w", r.raw, err)
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	// Removed while it loaded: revoked all the same.
 	if !s.serves(r) {
+		s.mu.Unlock()
 		return nil, fmt.Errorf("%w: template %q is no longer served", templates.ErrTemplateNotFound, r.name)
 	}
 	// Left for the next refresh to evict, which holds the locks eviction
@@ -720,7 +716,87 @@ func (s *Source) GetBuild(ctx context.Context, o templates.Origin) (*templates.T
 	// creates fetched, which are builds the server served.
 	b.used = now
 	s.builds[d] = b
-	return b.tpl, nil
+	s.mu.Unlock()
+	return s.files(ctx, b.tpl)
+}
+
+// download fetches the build manifest digest d names from r's repository,
+// verified and cached on disk as a refresh would. A build the registry no
+// longer has is templates.ErrTemplateNotFound: no retry brings it back, so
+// the caller is told to preview again.
+func (s *Source) download(ctx context.Context, r reference, d digest.Digest) (*build, error) {
+	target, err := s.open(r.repository)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", r.raw, err)
+	}
+	desc, err := target.Resolve(ctx, d.String())
+	if errors.Is(err, errdef.ErrNotFound) {
+		return nil, fmt.Errorf("%w: %s: %w", templates.ErrTemplateNotFound, r.raw, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: resolve: %w", r.raw, err)
+	}
+	if desc.Digest != d {
+		return nil, fmt.Errorf("%s: the registry returned %s", r.raw, desc.Digest)
+	}
+	b, err := s.obtain(ctx, target, desc, r)
+	if errors.Is(err, errdef.ErrNotFound) {
+		// Its blobs deleted from the registry: as above.
+		return nil, fmt.Errorf("%w: %w", templates.ErrTemplateNotFound, err)
+	}
+	return b, err
+}
+
+// files is t, a build this source serves, with its files read from the disk
+// cache for this caller alone: every blob is checked against its digest and
+// the files against t's content digest, so what renders is the build that
+// was verified. A build the cache no longer has (evicted by another process
+// sharing it, or deleted as broken) is fetched again and verified.
+func (s *Source) files(ctx context.Context, t *templates.Template) (*templates.Template, error) {
+	d, err := digest.Parse(t.Origin.ManifestDigest)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", t.Manifest.Name, err)
+	}
+	fsys, err := s.readFiles(ctx, d, t.Digest)
+	if err != nil && ctx.Err() == nil {
+		r := parseRef(t.Origin.Repository + "@" + d.String())
+		if !errors.Is(err, fs.ErrNotExist) {
+			slog.Warn("cached template package unusable; fetching it again", "ref", r.raw, "err", err)
+		}
+		dctx, cancel := context.WithTimeout(ctx, registryTimeout)
+		defer cancel()
+		if _, err = s.download(dctx, r, d); err == nil {
+			fsys, err = s.readFiles(ctx, d, t.Digest)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	c := *t
+	c.FS = fsys
+	return &c, nil
+}
+
+// readFiles is the files of the build the disk cache holds for manifest
+// digest d, which must have content digest want, or an error wrapping
+// fs.ErrNotExist when the cache has none. An entry whose files don't load
+// or match is deleted.
+func (s *Source) readFiles(ctx context.Context, d digest.Digest, want string) (fs.FS, error) {
+	c, err := s.disk.read(ctx, d)
+	if err != nil {
+		return nil, err
+	}
+	tpl, err := load(ctx, c.target, c.manifest)
+	if err == nil && tpl.Digest != want {
+		err = fmt.Errorf("its files have digest %s, not %s", tpl.Digest, want)
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			s.disk.remove(d)
+		}
+		return nil, fmt.Errorf("cached %s: %w", d, err)
+	}
+	return tpl.FS, nil
 }
 
 // refresh fetches the references that are due and publishes each one's
@@ -893,12 +969,10 @@ func (s *Source) fetch(parent context.Context, r reference, now time.Time) (*tem
 	}
 	// Recorded only once the build is served, so an outage serves the last
 	// good build rather than a digest that never loaded.
-	if s.disk != nil {
-		s.disk.touch(desc.Digest)
-		if !r.pinned {
-			if err := s.disk.recordTag(r.repository, r.ref, desc.Digest); err != nil {
-				slog.Warn("template package tag not recorded in the disk cache", "ref", r.raw, "err", err)
-			}
+	s.disk.touch(desc.Digest)
+	if !r.pinned {
+		if err := s.disk.recordTag(r.repository, r.ref, desc.Digest); err != nil {
+			slog.Warn("template package tag not recorded in the disk cache", "ref", r.raw, "err", err)
 		}
 	}
 	// Named for r's repository, so a preview made of it records a repository
@@ -935,7 +1009,7 @@ func (s *Source) stale(ctx context.Context, r reference, now time.Time, err erro
 	// package) was reached: neither is served from the cache. Nor is a
 	// reference this process already serves a build of: the refresh keeps
 	// serving that last good build, which the disk's record may not be.
-	if s.disk == nil || ctx.Err() != nil || registryAnswered(err) {
+	if ctx.Err() != nil || registryAnswered(err) {
 		return nil, err
 	}
 	if e := s.current[r.key()]; e != nil && e.tpl != nil {
@@ -1002,12 +1076,11 @@ func (e staleError) Unwrap() error { return e.err }
 
 // obtain verifies and loads the package desc names, reached through r: from
 // the disk cache when it has it, else from target, caching what was read.
+// A package that can't be cached isn't served, since its files are read
+// from the cache.
 func (s *Source) obtain(ctx context.Context, target oras.ReadOnlyTarget, desc ocispec.Descriptor, r reference) (*build, error) {
 	if b := s.fromDisk(ctx, desc.Digest, r); b != nil {
 		return b, nil
-	}
-	if s.disk == nil {
-		return s.loadBuild(ctx, target, desc, r)
 	}
 	rec := newRecorder(target)
 	b, err := s.loadBuild(ctx, rec, desc, r)
@@ -1015,7 +1088,7 @@ func (s *Source) obtain(ctx context.Context, target oras.ReadOnlyTarget, desc oc
 		return nil, err
 	}
 	if err := s.disk.save(desc, rec.recordedBlobs()); err != nil {
-		slog.Warn("template package not cached on disk", "ref", r.raw, "digest", desc.Digest, "err", err)
+		return nil, fmt.Errorf("%s (%s): caching on disk, which its files are served from: %w", r.raw, desc.Digest, err)
 	}
 	return b, nil
 }
@@ -1024,9 +1097,6 @@ func (s *Source) obtain(ctx context.Context, target oras.ReadOnlyTarget, desc oc
 // verified and loaded as a fetch through r would; nil when it has none. One
 // that fails is deleted, to be fetched again.
 func (s *Source) fromDisk(ctx context.Context, d digest.Digest, r reference) *build {
-	if s.disk == nil {
-		return nil
-	}
 	c, err := s.disk.load(ctx, d)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
@@ -1047,10 +1117,11 @@ func (s *Source) fromDisk(ctx context.Context, d digest.Digest, r reference) *bu
 	return b
 }
 
-// loadBuild verifies and loads the package desc names, reached through r.
-// It verifies before downloading the layer, so an unsigned package's
-// contents are never read; a cached build was verified when loaded, and the
-// signature covers the digest, wherever it was found.
+// loadBuild verifies and loads the package desc names, reached through r,
+// keeping only its manifest and digests: files reads its files when it is
+// served. It verifies before downloading the layer, so an unsigned
+// package's contents are never read; a cached build was verified when
+// loaded, and the signature covers the digest, wherever it was found.
 func (s *Source) loadBuild(ctx context.Context, target oras.ReadOnlyTarget, desc ocispec.Descriptor, r reference) (*build, error) {
 	var signer string
 	if s.verifier != nil {
@@ -1065,6 +1136,7 @@ func (s *Source) loadBuild(ctx context.Context, target oras.ReadOnlyTarget, desc
 		return nil, fmt.Errorf("%s (%s): %w", r.raw, desc.Digest, err)
 	}
 	tpl.Origin = templates.Origin{Repository: r.repository, ManifestDigest: desc.Digest.String(), Signer: signer}
+	tpl.FS = nil
 	return &build{tpl: tpl}, nil
 }
 

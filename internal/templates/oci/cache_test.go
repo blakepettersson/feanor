@@ -92,10 +92,11 @@ func TestDiskCacheServesWhenTheRegistryIsDown(t *testing.T) {
 		assert.Equal(t, want.Digest, b.Digest, "GetBuild with the registry down: want the cached build")
 	}
 
-	// Without a cache, nothing is served.
-	bare := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now})
-	_, err = bare.Get(t.Context(), "svc")
-	assert.Error(t, err, "served with the registry down and no cache")
+	// From a cache that keeps nothing between runs (--no-cache), nothing is
+	// served.
+	fresh := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, Cache: newCache(t)})
+	_, err = fresh.Get(t.Context(), "svc")
+	assert.Error(t, err, "served with the registry down from an empty cache")
 }
 
 // A tampered entry fails like a tampered download: it is deleted and the
@@ -373,4 +374,115 @@ func TestDiskCacheEvictsOrphanTagRecords(t *testing.T) {
 	got, ok := c.tag(repo, "2.0")
 	assert.True(t, ok, "tag record of a cached build: want it kept")
 	assert.Equal(t, desc.Digest, got, "tag record of a cached build: want it kept")
+}
+
+// A build's files aren't held in memory: List's templates and the cached
+// builds have none, and each Get reads them from the disk cache, checked
+// against the build's content digest.
+func TestBuildFilesAreReadFromDisk(t *testing.T) {
+	reg, clk := &registryFake{}, newClock()
+	desc := reg.push(t, repo, templateFS("1.0.0", "from disk\n"), "1.0")
+	cache := newCache(t)
+	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, Cache: cache})
+	list, err := src.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	assert.Nil(t, list[0].FS, "List's template holds its files")
+	for d, b := range src.builds {
+		assert.Nil(t, b.tpl.FS, "cached build %s holds its files", d)
+	}
+	got, err := src.Get(t.Context(), "svc")
+	require.NoError(t, err)
+	readme, err := fs.ReadFile(got.FS, "files/README.md.tmpl")
+	require.NoError(t, err, "Get's files")
+	assert.Equal(t, "from disk\n", string(readme), "Get's files")
+
+	// Files that don't match the build's content digest are refused, and
+	// the entry deleted.
+	_, err = src.readFiles(t.Context(), desc.Digest, "sha256:"+digest.FromString("another build").Encoded())
+	require.ErrorContains(t, err, "its files have digest")
+	_, err = os.Stat(filepath.Join(cache.Dir(), cache.entryDir(desc.Digest)))
+	require.ErrorIs(t, err, fs.ErrNotExist, "mismatched entry not deleted")
+
+	// With the entry gone and the registry down, nothing in memory stands in.
+	reg.down = true
+	_, err = src.Source.Get(t.Context(), "svc")
+	require.Error(t, err, "Get with its files neither on disk nor in the registry")
+	list, err = src.Source.List(t.Context())
+	require.NoError(t, err)
+	assert.Len(t, list, 1, "a build whose files are lost is still listed")
+}
+
+// A served build the disk cache has lost, evicted by another process
+// sharing it or tampered with, is fetched again by digest, cached again,
+// and served with its own files.
+func TestBuildFilesLostFromDiskAreFetchedAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		lose func(t *testing.T, entry string)
+	}{
+		{"evicted", func(t *testing.T, entry string) {
+			t.Helper()
+			require.NoError(t, os.RemoveAll(entry))
+		}},
+		{"tampered", func(t *testing.T, entry string) {
+			t.Helper()
+			blobs, err := filepath.Glob(filepath.Join(entry, "sha256-*"))
+			require.NoError(t, err)
+			require.NotEmpty(t, blobs)
+			for _, b := range blobs {
+				require.NoError(t, os.WriteFile(b, []byte("tampered"), 0o600))
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg, clk := &registryFake{}, newClock()
+			desc := reg.push(t, repo, templateFS("1.0.0", "honest\n"), "1.0")
+			cache := newCache(t)
+			src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, Cache: cache})
+			_, err := src.Get(t.Context(), "svc")
+			require.NoError(t, err)
+			entry := filepath.Join(cache.Dir(), cache.entryDir(desc.Digest))
+			tc.lose(t, entry)
+
+			opens := reg.opens
+			got, err := src.Source.Get(t.Context(), "svc")
+			require.NoError(t, err)
+			readme, err := fs.ReadFile(got.FS, "files/README.md.tmpl")
+			require.NoError(t, err)
+			assert.Equal(t, "honest\n", string(readme))
+			assert.Greater(t, reg.opens, opens, "not fetched again")
+			_, err = os.Stat(filepath.Join(entry, entryFile))
+			assert.NoError(t, err, "not cached again")
+		})
+	}
+}
+
+// A package that can't be cached isn't served: its files would have nowhere
+// to be read from.
+func TestUncacheablePackageIsNotServed(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a directory this user can't write")
+	}
+	reg, clk := &registryFake{}, newClock()
+	reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0")
+	cache := newCache(t)
+	builds := filepath.Join(cache.Dir(), buildsDir)
+	require.NoError(t, os.Chmod(builds, 0o500))       //nolint:gosec // a directory: read and search, no write
+	t.Cleanup(func() { _ = os.Chmod(builds, 0o700) }) //nolint:gosec // a directory, as OpenDiskCache makes it
+	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, Cache: cache})
+	_, err := src.Get(t.Context(), "svc")
+	require.ErrorContains(t, err, "caching on disk")
+}
+
+func TestOpenTempDiskCache(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	c, remove, err := OpenTempDiskCache()
+	require.NoError(t, err)
+	fi, err := os.Stat(c.Dir())
+	require.NoError(t, err)
+	assert.True(t, fi.IsDir(), "cache directory")
+	remove()
+	_, err = os.Stat(filepath.Dir(c.Dir()))
+	assert.ErrorIs(t, err, fs.ErrNotExist, "temporary directory not removed")
 }

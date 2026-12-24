@@ -134,7 +134,7 @@ create_project returns a single-use link (under --public-url, served at
 	f.StringVar(&o.trustPolicy, "trust-policy", "", "YAML file of signers whose Sigstore signatures template packages (the database's package list, --packages or --template-ref) must carry")
 	f.BoolVar(&o.allowUnsigned, "allow-unsigned", false, "serve template packages (the database's package list, --packages or --template-ref) without checking signatures (instead of --trust-policy)")
 	f.StringVar(&o.cacheDir, "cache-dir", "", "where template packages (the database's package list, --packages or --template-ref) are cached on disk, in its feanor subdirectory (default: the user cache directory, else the temp directory); a restart starts warm, and a registry outage serves what was cached")
-	f.BoolVar(&o.noCache, "no-cache", false, "keep template packages in memory only, not on disk")
+	f.BoolVar(&o.noCache, "no-cache", false, "keep no template packages between runs: they are cached in a temporary directory, removed on exit")
 	f.StringSliceVar(&o.allowed, "allow", nil, "template allow-list, comma-separated or repeated (empty allows all)")
 	f.StringArrayVar(&o.providers, "provider", []string{"local"}, "where projects can be created, as [name=]kind[,key=value...]: local, or github (settings org, api, token-env). Repeat for more; the first is the default. E.g. --provider local --provider work=github,org=acme")
 	f.StringVar(&o.outDir, "out", "./out", "default directory for local providers (projects go to <out>/<name>)")
@@ -336,14 +336,24 @@ func (o *serveOptions) run(ctx context.Context) error {
 		if !o.noCache {
 			// A cache that can't be used (a read-only home, a directory
 			// another user owns) costs only warm restarts, so it doesn't
-			// stop the server.
+			// stop the server: a temporary one serves instead.
 			root := cmp.Or(o.cacheDir, oci.DefaultCacheRoot())
 			if c, err := oci.OpenDiskCache(root); err != nil {
-				log.Warn("template package disk cache unavailable; caching in memory only", "root", root, "err", err)
+				log.Warn("template package disk cache unusable; using a temporary one, removed on exit", "root", root, "err", err)
 			} else {
 				opts.Cache = c
 				log.Info("template package disk cache", "dir", c.Dir())
 			}
+		}
+		if opts.Cache == nil {
+			// Packages' files are only ever read from a disk cache.
+			c, remove, err := oci.OpenTempDiskCache()
+			if err != nil {
+				return fmt.Errorf("template packages are served from a disk cache, and no temporary directory could hold one (set TMPDIR, or --cache-dir, to a writable directory): %w", err)
+			}
+			defer remove()
+			opts.Cache = c
+			log.Info("template package disk cache, temporary", "dir", c.Dir())
 		}
 		// Read before anything starts, so a missing or broken file fails
 		// startup; once running, a bad edit keeps the last good set.

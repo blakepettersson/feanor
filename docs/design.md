@@ -24,7 +24,7 @@ Distribution: open source, installed by each organisation on its own cluster (pl
 2. Derive, don't declare: facts come from systems of record, each with provenance.
 3. Intent-level tools, not CRUD.
 4. Preview before create: a preview is stored, so any replica can create it within the hour.
-5. Package everything reusable as signed OCI artifacts. Postgres holds what the system observes or records, plus the list of template packages to serve (the packages themselves stay in OCI).
+5. Package everything reusable as signed OCI artifacts. Postgres holds what the system observes or records, plus the list of template packages to serve (the packages themselves stay in OCI). A server keeps only their manifests and digests in memory, and reads their files from its disk cache for each preview and create, checked against their digests.
 6. Templates are versioned products: every project records the template version it came from.
 7. Degrade gracefully: every rich UI also returns useful text and structured content.
 8. Text from templates and repositories is data, not instructions: it reaches agents cleaned of invisible characters, bounded and labelled as written by others, and creating a project asks the user directly (MCP elicitation) when their client can, so an agent steered by that text can't confirm for them.
