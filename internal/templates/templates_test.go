@@ -69,6 +69,15 @@ func files(r *Rendered) map[string]File {
 	return m
 }
 
+// A template listed without its files (Source.List) is refused, not
+// rendered as if it had none.
+func TestRenderNeedsFiles(t *testing.T) {
+	tpl := mustLoad(t, testFS())
+	tpl.FS = nil
+	_, err := Render(tpl, map[string]any{"name": "billing", "owner": "team-pay"}, nil)
+	require.ErrorContains(t, err, "has no files")
+}
+
 func TestRender(t *testing.T) {
 	tpl := mustLoad(t, testFS())
 	r, err := Render(tpl, map[string]any{"name": "billing", "owner": "team-pay"}, nil)

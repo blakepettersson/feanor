@@ -94,6 +94,9 @@ var repoNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
 
 // renderResolved renders with inputs that ResolveInputs has already checked.
 func renderResolved(t *Template, resolved map[string]any, funcs template.FuncMap) (*Rendered, error) {
+	if t.FS == nil {
+		return nil, fmt.Errorf("template %s has no files: render what its source's Get returns, not what List does", t.Manifest.Name)
+	}
 	m := t.Manifest
 	data := make(map[string]any, len(resolved)+1)
 	maps.Copy(data, resolved)

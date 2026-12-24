@@ -111,6 +111,9 @@ func newClock() *clock                   { return &clock{t: time.Date(2026, 11, 
 func mustNew(t *testing.T, o Options) testSource {
 	t.Helper()
 	o.AllowUnsigned = true
+	if o.Cache == nil {
+		o.Cache = newCache(t)
+	}
 	s, err := New(o)
 	require.NoError(t, err)
 	return testSource{s}
@@ -221,7 +224,7 @@ func TestTagIsResolvedOnce(t *testing.T) {
 	require.NoError(t, src.SetRefs([]string{repo + ":1.0"}))
 	got, err := src.Get(ctx, "svc")
 	require.NoError(t, err, "a day after the tag moved")
-	require.Same(t, old, got, "a day after the tag moved: want the build first resolved")
+	require.Equal(t, old.Origin, got.Origin, "a day after the tag moved: want the build first resolved")
 	assert.Equal(t, before, reg.opens, "a loaded tag went back to the registry")
 
 	// Listed anew, pinned to the moved build.
@@ -237,7 +240,7 @@ func TestTagIsResolvedOnce(t *testing.T) {
 	require.ErrorIs(t, err, templates.ErrTemplateNotFound, "by old version")
 	list, err := src.List(ctx)
 	if assert.NoError(t, err) && assert.Len(t, list, 1, "want only the current build") {
-		assert.Same(t, cur, list[0], "want only the current build")
+		assert.Equal(t, cur.Origin, list[0].Origin, "want only the current build")
 	}
 }
 
@@ -388,12 +391,12 @@ func TestUnpackRejects(t *testing.T) {
 }
 
 func TestNewRequiresAllowUnsigned(t *testing.T) {
-	_, err := New(Options{Refs: []string{repo + ":1"}, Open: (&registryFake{}).open})
+	_, err := New(Options{Cache: newCache(t), Refs: []string{repo + ":1"}, Open: (&registryFake{}).open})
 	assert.ErrorContains(t, err, "unsigned", "want an error about unsigned packages")
 }
 
 func TestNewRejectsRefsWithoutTagOrDigest(t *testing.T) {
-	_, err := New(Options{Refs: []string{repo, "not a ref"}, AllowUnsigned: true, Open: (&registryFake{}).open})
+	_, err := New(Options{Cache: newCache(t), Refs: []string{repo, "not a ref"}, AllowUnsigned: true, Open: (&registryFake{}).open})
 	for _, want := range []string{"add a tag or digest", `"not a ref"`} {
 		assert.ErrorContains(t, err, want)
 	}
@@ -418,7 +421,7 @@ func TestEvictionKeepsCurrentBuilds(t *testing.T) {
 	assert.Len(t, src.builds, maxCachedBuilds, "cache holds builds")
 	got, err := src.Get(t.Context(), "svc@"+last.Digest)
 	if assert.NoError(t, err, "current build evicted") {
-		assert.Same(t, last, got, "current build evicted")
+		assert.Equal(t, last.Origin, got.Origin, "current build evicted")
 	}
 	_, err = src.Get(t.Context(), "svc@"+first.Digest)
 	assert.ErrorIs(t, err, templates.ErrTemplateNotFound, "least recently used build should be evicted")
@@ -509,7 +512,7 @@ func TestSetRefsAddsAndRemoves(t *testing.T) {
 		reg := &registryFake{}
 		reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0.0")
 		reg.push(t, "registry.test/acme/other", otherFS(), "2.0.0")
-		s, err := New(Options{AllowUnsigned: true, Open: reg.open})
+		s, err := New(Options{Cache: newCache(t), AllowUnsigned: true, Open: reg.open})
 		require.NoError(t, err)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -543,7 +546,7 @@ func otherFS() fstest.MapFS {
 
 // A reference that doesn't parse is reported by reads, not dropped silently.
 func TestSetRefsKeepsBadRefsAsErrors(t *testing.T) {
-	s, err := New(Options{AllowUnsigned: true, Open: (&registryFake{}).open})
+	s, err := New(Options{Cache: newCache(t), AllowUnsigned: true, Open: (&registryFake{}).open})
 	require.NoError(t, err)
 	require.Error(t, s.SetRefs([]string{"registry.test/acme/svc"}), "SetRefs accepted a reference without a tag or digest")
 	_, err = testSource{s}.Get(t.Context(), "svc")
@@ -572,7 +575,7 @@ func TestGetByDigestUsesCacheWithoutRegistry(t *testing.T) {
 	before := reg.opens
 	got, err := src.Source.Get(t.Context(), "svc@"+cur.Digest)
 	if assert.NoError(t, err, "by digest") {
-		assert.Same(t, cur, got, "by digest")
+		assert.Equal(t, cur.Origin, got.Origin, "by digest")
 	}
 	assert.Equal(t, before, reg.opens, "a cached digest went to the registry")
 	_, err = src.Get(t.Context(), "svc@sha256:"+strings.Repeat("0", 64))
@@ -651,7 +654,7 @@ func TestReadsDoNotWaitOnARefresh(t *testing.T) {
 	got := make(chan error, 3)
 	go func() {
 		t, err := src.Source.Get(t.Context(), "svc@"+cur.Digest)
-		if err == nil && t != cur {
+		if err == nil && t.Origin != cur.Origin {
 			err = fmt.Errorf("by digest: got %s", t.Ref())
 		}
 		got <- err
@@ -680,7 +683,7 @@ func TestRemovedRefIsNotServedByDigest(t *testing.T) {
 	reg := &registryFake{}
 	reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0.0")
 	reg.push(t, "registry.test/acme/other", otherFS(), "2.0.0")
-	s, err := New(Options{AllowUnsigned: true, Open: reg.open})
+	s, err := New(Options{Cache: newCache(t), AllowUnsigned: true, Open: reg.open})
 	require.NoError(t, err)
 	src := testSource{s}
 	require.NoError(t, s.SetRefs([]string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}))
@@ -688,7 +691,7 @@ func TestRemovedRefIsNotServedByDigest(t *testing.T) {
 	require.NoError(t, err)
 	got, err := src.Get(t.Context(), "svc@"+svc.Digest)
 	require.NoError(t, err, "by digest while configured")
-	require.Same(t, svc, got, "by digest while configured")
+	require.Equal(t, svc.Origin, got.Origin, "by digest while configured")
 	require.NoError(t, s.SetRefs([]string{"registry.test/acme/other:2.0.0"}))
 	_, err = src.Get(t.Context(), "svc@"+svc.Digest)
 	require.Error(t, err, "by digest after removal")
@@ -710,7 +713,7 @@ func TestSlowFirstRefreshServesWhatLoaded(t *testing.T) {
 		}
 		return reg.open(repository)
 	}
-	s, err := New(Options{AllowUnsigned: true, Open: open, Refs: []string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}})
+	s, err := New(Options{Cache: newCache(t), AllowUnsigned: true, Open: open, Refs: []string{repo + ":1.0.0", "registry.test/acme/other:2.0.0"}})
 	require.NoError(t, err)
 	s.readyWait = 100 * time.Millisecond
 	ctx, cancel := context.WithCancel(t.Context())
@@ -737,7 +740,7 @@ func TestRefreshBeforeRefsKnownIsNotReady(t *testing.T) {
 		<-release
 		return reg.open(repository)
 	}
-	s, err := New(Options{AllowUnsigned: true, Open: open})
+	s, err := New(Options{Cache: newCache(t), AllowUnsigned: true, Open: open})
 	require.NoError(t, err)
 	s.readyWait = 100 * time.Millisecond
 	s.refresh(t.Context()) // Run's first pass, before the watch has listed anything
@@ -762,7 +765,7 @@ func TestMovedRepositoryStillServesByDigest(t *testing.T) {
 	to, _ := reg.open(moved)
 	_, err := oras.Copy(t.Context(), from, "1.0.0", to, "1.0.0", oras.DefaultCopyOptions)
 	require.NoError(t, err)
-	s, err := New(Options{AllowUnsigned: true, Open: reg.open, Refs: []string{repo + ":1.0.0"}})
+	s, err := New(Options{Cache: newCache(t), AllowUnsigned: true, Open: reg.open, Refs: []string{repo + ":1.0.0"}})
 	require.NoError(t, err)
 	src := testSource{s}
 	svc, err := src.Get(t.Context(), "svc")
@@ -779,7 +782,7 @@ func TestRelistedTemplateDoesNotRestoreRevokedBuilds(t *testing.T) {
 	reg := &registryFake{}
 	reg.push(t, repo, templateFS("1.0.0", "bad\n"), "1.0.0")
 	reg.push(t, "registry.test/fixed/svc", templateFS("1.0.1", "good\n"), "1.0.1")
-	s, err := New(Options{AllowUnsigned: true, Open: reg.open})
+	s, err := New(Options{Cache: newCache(t), AllowUnsigned: true, Open: reg.open})
 	require.NoError(t, err)
 	src := testSource{s}
 	set := func(refs ...string) {
@@ -820,7 +823,7 @@ func TestRefChangeKeepsServingDuringFetch(t *testing.T) {
 		return reg.open(repository)
 	}
 	var err error
-	s, err = New(Options{AllowUnsigned: true, Open: open})
+	s, err = New(Options{Cache: newCache(t), AllowUnsigned: true, Open: open})
 	require.NoError(t, err)
 	require.NoError(t, s.SetRefs([]string{repo + ":1.0.0"}))
 	s.refresh(t.Context())
@@ -856,7 +859,7 @@ func TestRefChangeAmongOthersKeepsServing(t *testing.T) {
 		return reg.open(repository)
 	}
 	var err error
-	s, err = New(Options{AllowUnsigned: true, Open: open, Now: clk.now})
+	s, err = New(Options{Cache: newCache(t), AllowUnsigned: true, Open: open, Now: clk.now})
 	require.NoError(t, err)
 	other := "registry.test/acme/other:2.0.0"
 	_ = s.SetRefs([]string{other, repo + ":1.0.0"})
@@ -892,7 +895,7 @@ func TestFailedPromotionDropsTheFallback(t *testing.T) {
 		return reg.open(repository)
 	}
 	var err error
-	s, err = New(Options{AllowUnsigned: true, Open: open, Now: clk.now})
+	s, err = New(Options{Cache: newCache(t), AllowUnsigned: true, Open: open, Now: clk.now})
 	require.NoError(t, err)
 	other := "registry.test/acme/other:2.0.0"
 	set := func(ref string) {
@@ -1112,7 +1115,7 @@ func TestGetBuild(t *testing.T) {
 	opens := reg.opens
 	cached, err := src.GetBuild(ctx, old.Origin)
 	if assert.NoError(t, err, "GetBuild(old)") {
-		assert.Same(t, old, cached, "GetBuild(old): want the cached old build")
+		assert.Equal(t, old.Origin, cached.Origin, "GetBuild(old): want the cached old build")
 	}
 	assert.Equal(t, opens, reg.opens, "GetBuild of a cached build called the registry")
 
@@ -1124,8 +1127,12 @@ func TestGetBuild(t *testing.T) {
 	require.NoError(t, err, "GetBuild on another replica")
 	require.Equal(t, old.Digest, got.Digest, "GetBuild on another replica")
 	require.Equal(t, old.Origin.ManifestDigest, got.Origin.ManifestDigest, "GetBuild on another replica")
-	again, _ := other.GetBuild(ctx, old.Origin)
-	assert.Same(t, got, again, "a fetched build wasn't cached")
+	opens = reg.opens
+	again, err := other.GetBuild(ctx, old.Origin)
+	if assert.NoError(t, err, "GetBuild again") {
+		assert.Equal(t, got.Origin, again.Origin, "GetBuild again")
+	}
+	assert.Equal(t, opens, reg.opens, "a fetched build wasn't cached")
 
 	// The same manifest copied into another configured repository is the
 	// cached build, named for the repository the preview recorded.
@@ -1330,7 +1337,7 @@ func TestLoadsVersionsOnRequest(t *testing.T) {
 		reg := &registryFake{}
 		reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
 		reg.push(t, repo, templateFS("2.0.0", "two\n"), "2.0.0")
-		s, err := New(Options{AllowUnsigned: true, Open: reg.open})
+		s, err := New(Options{Cache: newCache(t), AllowUnsigned: true, Open: reg.open})
 		require.NoError(t, err)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -1388,7 +1395,7 @@ func TestLoadOnRequestWaitsAtMostLoadWait(t *testing.T) {
 			}
 			return reg.open(repository)
 		}
-		s, err := New(Options{AllowUnsigned: true, Open: open})
+		s, err := New(Options{Cache: newCache(t), AllowUnsigned: true, Open: open})
 		require.NoError(t, err)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -1428,7 +1435,7 @@ func TestLoadOnRequestDuringARefresh(t *testing.T) {
 			}
 			return reg.open(repository)
 		}
-		s, err := New(Options{AllowUnsigned: true, Open: open})
+		s, err := New(Options{Cache: newCache(t), AllowUnsigned: true, Open: open})
 		require.NoError(t, err)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -1461,7 +1468,7 @@ func TestFailedDefaultKeepsUnloadedVersionsListed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reg := &registryFake{}
 		reg.push(t, repo, templateFS("2.0.0", "two\n"), "2.0.0")
-		s, err := New(Options{AllowUnsigned: true, Open: reg.open})
+		s, err := New(Options{Cache: newCache(t), AllowUnsigned: true, Open: reg.open})
 		require.NoError(t, err)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -1488,7 +1495,7 @@ func TestLoadOnRequestMatchesVersionSpelling(t *testing.T) {
 		reg := &registryFake{}
 		reg.push(t, repo, templateFS("1.0.0", "one\n"), "1.0.0")
 		reg.push(t, repo, templateFS("2.0.0", "two\n"), "2.0.0")
-		s, err := New(Options{AllowUnsigned: true, Open: reg.open})
+		s, err := New(Options{Cache: newCache(t), AllowUnsigned: true, Open: reg.open})
 		require.NoError(t, err)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()

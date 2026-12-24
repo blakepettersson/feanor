@@ -217,22 +217,26 @@ func packageLayer(t *testing.T, target oras.Target, desc ocispec.Descriptor) dig
 
 func mustNewVerified(t *testing.T, o Options) testSource {
 	t.Helper()
+	if o.Cache == nil {
+		o.Cache = newCache(t)
+	}
 	s, err := New(o)
 	require.NoError(t, err)
 	return testSource{s}
 }
 
-func TestNewRequiresExactlyOneMode(t *testing.T) {
+func TestNewRequiresOneModeAndACache(t *testing.T) {
 	v := newFakeSigstore(t).verifier(Signer{Issuer: ghIssuer, Subject: ciSubject})
 	for _, tc := range []struct {
 		name string
 		o    Options
 		ok   bool
 	}{
-		{"neither", Options{}, false},
-		{"both", Options{Verifier: v, AllowUnsigned: true}, false},
-		{"trust policy", Options{Verifier: v}, true},
-		{"unsigned", Options{AllowUnsigned: true}, true},
+		{"neither", Options{Cache: newCache(t)}, false},
+		{"both", Options{Verifier: v, AllowUnsigned: true, Cache: newCache(t)}, false},
+		{"trust policy", Options{Verifier: v, Cache: newCache(t)}, true},
+		{"unsigned", Options{AllowUnsigned: true, Cache: newCache(t)}, true},
+		{"no disk cache", Options{AllowUnsigned: true}, false},
 	} {
 		tc.o.Refs, tc.o.Open = []string{repo + ":1"}, (&registryFake{}).open
 		_, err := New(tc.o)
