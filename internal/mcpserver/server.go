@@ -57,9 +57,11 @@ func New(d Deps) *mcp.Server {
 	notDestructive := false
 
 	mcp.AddTool(s, &mcp.Tool{
-		Name:        "list_templates",
-		Title:       "List project templates",
-		Description: "List the standard templates a new project can be created from, with their inputs.",
+		Name:  "list_templates",
+		Title: "List project templates",
+		Description: "List the standard templates a new project can be created from, with their inputs. Call it first when the user wants a new project, and to check a new template's name is free. " +
+			"A template can be listed in several versions: the default (default: true) comes first and is what a bare name in preview_project gets; pass name@version for another. " +
+			"A version with loaded: false has no digest, title, description or inputs until a preview names it. When nothing is listed, note says why.",
 		Annotations: readOnly,
 	}, h.listTemplates)
 

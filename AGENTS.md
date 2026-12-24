@@ -42,7 +42,7 @@ Dependencies: `mcpserver` → `scaffold` → `templates`, `catalog`, `gitprovide
 
 ```sh
 make test              # hermetic: no Docker, network or Postgres
-make test-e2e          # needs Docker; uses bin/feanor
+make test-e2e          # needs Docker; builds its own binary. CI also runs `go test -race ./...`
 make lint              # both modules; `make fmt` applies gofumpt + goimports
 make schema            # templates/feanor.schema.json from templates.Manifest
 make secret-rules      # refresh gitleaks.json (GITLEAKS_VERSION; Python 3.11+)
@@ -51,6 +51,16 @@ make run | run-http    # stdio | :8080/mcp, local provider, in-memory catalog
 make dev               # Tilt, no cluster: in-memory registry, feanor at :8090/mcp (FEANOR_DEV_PACKAGES=release [FEANOR_DEV_VERIFY=1]; FEANOR_DEV_LIST=database FEANOR_DEV_DB=container)
 make build && claude mcp add --transport stdio feanor -- "$PWD/bin/feanor" serve --templates "$PWD/templates" --out "$PWD/out"
 ```
+
+While iterating, run narrow tests; the full targets before finishing:
+
+```sh
+go test ./internal/templates/...                       # one package
+go test ./internal/scaffold/... -run 'TestPreview' -v  # one test (regex)
+(cd e2e && go test -count=1 -run 'TestCreate' ./...)   # one e2e test (separate module, Docker)
+```
+
+**Generated files**: never edit by hand; change the source and regenerate. `templates/feanor.schema.json` (`make schema`, from `templates.Manifest`); `internal/templatise/gitleaks.json` and `gitleaks.LICENSE` (`make secret-rules`).
 
 ## Decisions (don't relitigate without asking)
 
@@ -131,10 +141,28 @@ Tests must be able to fail: distinct values per case, negative cases, the produc
 - Core packages without the SDK, Postgres or network (`httptest`, `MemoryStore`).
 - Docker only in `e2e/`, a fresh database per test (`newDB(t)`).
 - SQL, migrations, tool inputs/outputs and the create flow need e2e coverage; a new tool needs an e2e test through the binary.
+- A bug fix comes with a test that fails without the fix: run it against the old code and say so.
 
-## Commits
+### Run it like a user
 
-Branch and open PRs. [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): summary`, type one of `feat fix refactor test docs build ci chore`, scope the package or area; breaking changes get `!` and a `BREAKING CHANGE:` footer. One change per commit; the body says what, why and how it was verified.
+Passing tests don't show the change does what was meant. For a change an agent or developer would notice (a tool, prompt, flag, template or the create flow), run it: `make run-http` or `make dev`, then call the tools over MCP (an MCP client, or `feanor` registered with `claude mcp add` as above) and walk the path a developer would: `list_templates`, `preview_project`, `create_project`. Reproduce a bug before the fix and confirm it's gone after. A template change: `feanor templates validate` and `templates render` with real inputs.
+
+What counts as proof, for the commit body or PR: the failing-then-passing test for a bug; the tool call and its output for a tool change; the rendered files for a template change. "Tests pass" or "the code looks right" is not proof.
+
+## Ask first
+
+These are public or hard to undo. Prepare them; do them only when the user asks or approves this one:
+
+- Pushing, opening, closing or merging a PR, force-pushing, and comments or reviews on GitHub.
+- Tags (a `v*` tag releases and signs), `templates push` to a registry others pull from, and `feanor packages` edits against a shared database.
+- Anything against a cluster other than a throwaway one (k3d) the user confirmed, including `kubectl`/`oc` applies and deletes and cluster teardown.
+- Changes that break callers: renaming or removing a tool, output field, flag or env var, or tightening validation existing templates or rows fail. Say what breaks in the commit and PR.
+
+## Commits and PRs
+
+Work on a branch. [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): summary`, type one of `feat fix refactor test docs build ci chore`, scope the package or area; breaking changes get `!` and a `BREAKING CHANGE:` footer. One change per commit; the body says what, why and how it was verified (the proof above). A PR title follows the same format; its description says what, why and how verified, and stays accurate as review changes the code.
+
+No invented links, quotes, flags or functions in docs, comments, commits or PRs: check each one exists.
 
 ## After changing X, also do Y
 
@@ -155,7 +183,8 @@ Branch and open PRs. [Conventional Commits](https://www.conventionalcommits.org/
 ## Before you finish
 
 - [ ] `make lint` and `make test` pass; `make test-e2e` too when touching `catalog`, `mcpserver`, `cmd/feanor` or the create flow
-- [ ] New code has tests that can fail
+- [ ] New code has tests that can fail; a bug fix's test failed without the fix
+- [ ] A change users notice was run like a user, and the proof is in the commit body
 - [ ] The table above is done
 - [ ] New comments explain why, without history
 
@@ -165,7 +194,7 @@ After a task that produced a diff, ask once whether to run `/code-review`. Never
 
 ## Next steps (build order)
 
-1. **OCI template source**: done (packages from the database list, a packages file or `--template-ref`; Sigstore verification; `list_templates` reports the revision and why a list is empty; the database list's non-default versions load on first request). Todo: render from the disk cache rather than holding every served build in memory (read per render, its digest checked; this revisits "templates are read once into memory" below). Later: evicting idle versions, per-package state through MCP, key-based signatures, overlay `base`, a signed CI run proving keyless verification.
+1. **OCI template source**: done (packages from the database list, a packages file or `--template-ref`; Sigstore verification; `list_templates` reports the revision and why a list is empty; the database list's non-default versions load on first request). Todo: render from the disk cache rather than holding every served build in memory (read per render, its digest checked; this revisits "templates are read once into memory" under Security). Later: evicting idle versions, per-package state through MCP, key-based signatures, overlay `base`, a signed CI run proving keyless verification.
 2. **GitHub polish**: branch protection, team permissions from `owner`, a GitHub App token.
 3. **Discovery**: done (claims, resolution, the GitHub connector). Next: team owners (GitHub Teams), `catalog-info.yaml`, then GitLab.
 4. **Drift and upgrades**: `propose_upgrade` re-renders old and new versions with stored inputs and opens the diff as a PR. Needs each project's package repository and manifest digest stored (catalog and/or `answers.json`) to fetch the old build.
