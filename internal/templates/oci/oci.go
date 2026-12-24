@@ -11,11 +11,12 @@
 // GetBuild fetches one exact build, by manifest digest, for a stored preview
 // made of it: on another replica, before a tag moved, or since evicted.
 //
-// Only a build's manifest and digests are held in memory. Its files are
-// read from the disk cache (Options.Cache) each time Get or GetBuild returns
-// it, every blob checked against its digest and the files against the
-// build's content digest, so what renders is the build that was verified; a
-// build the cache has lost is fetched again by its manifest digest.
+// Only a build's manifest and digests are held in memory, and its files only
+// while a request holds them: Get and GetBuild read them from the disk cache
+// (Options.Cache) otherwise, every blob checked against its digest and the
+// files against the build's content digest, so what renders is the build
+// that was verified. Requests at the same time share one copy. A build the
+// cache has lost is fetched again by its manifest digest.
 //
 // With a Verifier, a package is used only once a Sigstore bundle attached
 // to its manifest digest verifies against the trust policy, and a tag it
@@ -48,10 +49,12 @@ import (
 	"net"
 	"net/http"
 	"path"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -222,6 +225,12 @@ type Source struct {
 	// manifest digest, so concurrent requests for a build the disk cache
 	// lost share one download.
 	refetching map[string]*refetch
+	// shared is each build's files while a request holds them, by manifest
+	// digest, so concurrent requests render one copy; weak, so the files
+	// go once the last request is done. reading is the reads under way,
+	// shared by requests that miss at the same moment.
+	shared  map[digest.Digest]weak.Pointer[sharedFS]
+	reading map[digest.Digest]*readingFiles
 
 	ready     chan struct{} // closed after the first refresh with refs known
 	readyOnce sync.Once
@@ -253,6 +262,8 @@ func New(o Options) (*Source, error) {
 		builds:     map[digest.Digest]*build{},
 		ready:      make(chan struct{}),
 		refetching: map[string]*refetch{},
+		shared:     map[digest.Digest]weak.Pointer[sharedFS]{},
+		reading:    map[digest.Digest]*readingFiles{},
 		kick:       make(chan struct{}, 1),
 		readyWait:  maxReadyWait,
 	}
@@ -754,24 +765,24 @@ func (s *Source) download(ctx context.Context, r reference, d digest.Digest) (*b
 	return b, err
 }
 
-// files is t, a build this source serves, with its files read from the disk
-// cache for this caller alone: every blob is checked against its digest and
-// the files against t's content digest, so what renders is the build that
-// was verified. A build the cache no longer has (evicted by another process
+// files is t, a build this source serves, with its files: those another
+// request holds, else read from the disk cache, every blob checked against
+// its digest and the files against t's content digest, so what renders is
+// the build that was verified (see sharedFiles). A build the cache no longer has (evicted by another process
 // sharing it, or deleted as broken) is fetched again and verified.
 func (s *Source) files(ctx context.Context, t *templates.Template) (*templates.Template, error) {
 	d, err := digest.Parse(t.Origin.ManifestDigest)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", t.Manifest.Name, err)
 	}
-	fsys, err := s.readFiles(ctx, d, t.Digest)
+	fsys, err := s.sharedFiles(ctx, d, t.Digest)
 	if err != nil && ctx.Err() == nil {
 		r := parseRef(t.Origin.Repository + "@" + d.String())
 		if !errors.Is(err, fs.ErrNotExist) {
 			slog.Warn("cached template package unusable; fetching it again", "ref", r.raw, "err", err)
 		}
 		if err = s.fetchAgain(ctx, r, d); err == nil {
-			fsys, err = s.readFiles(ctx, d, t.Digest)
+			fsys, err = s.sharedFiles(ctx, d, t.Digest)
 		}
 	}
 	if err != nil {
@@ -780,6 +791,73 @@ func (s *Source) files(ctx context.Context, t *templates.Template) (*templates.T
 	c := *t
 	c.FS = fsys
 	return &c, nil
+}
+
+// sharedFS is one build's files, read and verified once and shared by the
+// requests rendering it at the same time. Templates hold it as their FS,
+// which keeps it alive while any of them is in use.
+type sharedFS struct{ fs.FS }
+
+// readingFiles is one read sharedFiles has under way: done closes when it
+// ends, with fsys or err its outcome.
+type readingFiles struct {
+	done chan struct{}
+	fsys *sharedFS
+	err  error
+}
+
+// sharedFiles is the files of the build manifest digest d names, which must
+// have content digest want: those another request holds, else read from the
+// disk cache (readFiles), once for all requests that ask at the same time.
+func (s *Source) sharedFiles(ctx context.Context, d digest.Digest, want string) (*sharedFS, error) {
+	s.mu.Lock()
+	if f := s.shared[d].Value(); f != nil {
+		s.mu.Unlock()
+		return f, nil
+	}
+	r, busy := s.reading[d]
+	if !busy {
+		r = &readingFiles{done: make(chan struct{})}
+		s.reading[d] = r
+	}
+	s.mu.Unlock()
+	if !busy {
+		// Not cut short by this request's cancellation: others may be
+		// waiting on it, and it only reads the local disk.
+		fsys, err := s.readFiles(context.WithoutCancel(ctx), d, want)
+		s.mu.Lock()
+		delete(s.reading, d)
+		if err == nil {
+			r.fsys = &sharedFS{fsys}
+			wp := weak.Make(r.fsys)
+			s.shared[d] = wp
+			// Drop the entry once its files are collected, unless a newer
+			// read has replaced it.
+			runtime.AddCleanup(r.fsys, func(d digest.Digest) {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				if s.shared[d] == wp {
+					delete(s.shared, d)
+				}
+			}, d)
+		}
+		s.mu.Unlock()
+		r.err = err
+		close(r.done)
+	}
+	// Checked first: select chooses at random when both are ready, and a
+	// read that has finished must answer even a caller that has gone.
+	select {
+	case <-r.done:
+		return r.fsys, r.err
+	default:
+	}
+	select {
+	case <-r.done:
+		return r.fsys, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // refetch is one download fetchAgain has under way: done closes when it

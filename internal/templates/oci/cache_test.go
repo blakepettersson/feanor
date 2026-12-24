@@ -410,7 +410,9 @@ func TestBuildFilesAreReadFromDisk(t *testing.T) {
 	_, err = os.Stat(filepath.Join(cache.Dir(), cache.entryDir(desc.Digest)))
 	require.ErrorIs(t, err, fs.ErrNotExist, "mismatched entry not deleted")
 
-	// With the entry gone and the registry down, nothing in memory stands in.
+	// With the entry gone, no request holding the files and the registry
+	// down, nothing in memory stands in.
+	forgetFiles(src.Source)
 	reg.down = true
 	_, err = src.Source.Get(t.Context(), "svc")
 	require.Error(t, err, "Get with its files neither on disk nor in the registry")
@@ -450,6 +452,7 @@ func TestBuildFilesLostFromDiskAreFetchedAgain(t *testing.T) {
 			require.NoError(t, err)
 			entry := filepath.Join(cache.Dir(), cache.entryDir(desc.Digest))
 			tc.lose(t, entry)
+			forgetFiles(src.Source)
 
 			opens := reg.opens
 			got, err := src.Source.Get(t.Context(), "svc")
@@ -556,6 +559,7 @@ func TestBuildFilesLostFromDiskAreFetchedOnce(t *testing.T) {
 		_, err := src.Get(t.Context(), "svc")
 		require.NoError(t, err)
 		require.NoError(t, os.RemoveAll(filepath.Join(cache.Dir(), cache.entryDir(desc.Digest))))
+		forgetFiles(src.Source)
 
 		mu.Lock()
 		release = make(chan struct{})
@@ -603,6 +607,7 @@ func TestFetchAgainReturnsOnCancelAndKeysByRepository(t *testing.T) {
 		_, err := src.Get(t.Context(), "svc")
 		require.NoError(t, err)
 		require.NoError(t, os.RemoveAll(filepath.Join(cache.Dir(), cache.entryDir(desc.Digest))))
+		forgetFiles(src.Source)
 
 		mu.Lock()
 		release = make(chan struct{})
@@ -674,4 +679,56 @@ func TestDiskCacheSaveReplacesUnreadableEntry(t *testing.T) {
 	require.NoError(t, c.save(desc, blobs), "second save")
 	_, err = c.read(t.Context(), desc.Digest)
 	assert.NoError(t, err, "unreadable entry not replaced")
+}
+
+// Requests rendering a build at the same time share one copy of its files,
+// and it goes once no request holds it.
+func TestBuildFilesAreShared(t *testing.T) {
+	reg, clk := &registryFake{}, newClock()
+	desc := reg.push(t, repo, templateFS("1.0.0", "shared\n"), "1.0")
+	src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now})
+	_, err := src.List(t.Context())
+	require.NoError(t, err)
+
+	const n = 8
+	files := make([]fs.FS, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			got, err := src.Source.Get(t.Context(), "svc")
+			if errs[i] = err; err == nil {
+				files[i] = got.FS
+			}
+		})
+	}
+	wg.Wait()
+	for i := range n {
+		require.NoError(t, errs[i], "request %d", i)
+		assert.Same(t, files[0], files[i], "request %d: its own copy of the files", i)
+	}
+	later, err := src.Source.Get(t.Context(), "svc")
+	require.NoError(t, err)
+	assert.Same(t, files[0], later.FS, "a request while others hold the files: its own copy")
+
+	files, later = nil, nil
+	runtime.GC()
+	src.mu.Lock()
+	held := src.shared[desc.Digest].Value()
+	src.mu.Unlock()
+	assert.Nil(t, held, "files kept once no request holds them")
+	again, err := src.Source.Get(t.Context(), "svc")
+	require.NoError(t, err, "after the files were collected")
+	readme, err := fs.ReadFile(again.FS, "files/README.md.tmpl")
+	require.NoError(t, err)
+	assert.Equal(t, "shared\n", string(readme), "after the files were collected")
+}
+
+// forgetFiles drops the files s shares between requests, as if none held
+// them any more, so the next Get reads them from the disk cache: without it
+// a test depends on when the garbage collector runs.
+func forgetFiles(s *Source) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	clear(s.shared)
 }
