@@ -34,7 +34,7 @@ To create a project:
    If more than one provider is configured (list_providers), ask the user where the project should go unless they said; for a local provider they may also name a directory.
    A client provider puts the project on the user's own machine: pass directory, the absolute path of the parent directory there (your working directory unless the user names another); the server adds the repo name.
 3. Show the user the repo name, where it will be created (destination), any warnings, the file list and key files from the preview, and ask them to confirm.
-4. Only after the user confirms, call create_project with the preview_id.
+4. Only after the user confirms, call create_project with the preview_id. If their client supports it, Feanor then asks the user to confirm directly; if they decline, nothing is created.
 5. If create_project returns a command (client provider), run it on the user's machine as given: it downloads the project, checks its archive_digest, unpacks it and makes the git repository. The link works once and expires at expires_at.
    The project is then a draft in the catalog (state "client"), holding its name for a while. When the user pushes it somewhere, call link_repo with its name and the repository URL.
 
@@ -83,7 +83,8 @@ func New(d Deps) *mcp.Server {
 		Name:  "create_project",
 		Title: "Create a project",
 		Description: "Create the repository from a preview and register it in the catalog. " +
-			"Only call this after the user has seen the preview and confirmed.",
+			"Only call this after the user has seen the preview and confirmed. " +
+			"When the user's client can ask them, Feanor also asks them to confirm itself before creating anything.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &notDestructive},
 	}, h.createProject)
 
@@ -208,6 +209,21 @@ type createOut struct {
 }
 
 func (h *handlers) createProject(ctx context.Context, req *mcp.CallToolRequest, in createIn) (*mcp.CallToolResult, createOut, error) {
+	switch confirmation(req.Params.InputResponses) {
+	case declined:
+		return nil, createOut{}, errors.New(errDeclined)
+	case dismissed:
+		return nil, createOut{}, errors.New(errDismissed)
+	case notAsked:
+		if canConfirm(req.ClientCapabilities()) {
+			p, err := h.d.Scaffold.Recall(ctx, in.PreviewID)
+			if err != nil {
+				return nil, createOut{}, err
+			}
+			return &mcp.CallToolResult{InputRequests: confirmRequest(p)}, createOut{}, nil
+		}
+	case accepted:
+	}
 	created, err := h.d.Scaffold.Create(ctx, h.who(req), in.PreviewID)
 	if err != nil {
 		return nil, createOut{}, err

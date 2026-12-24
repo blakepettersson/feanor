@@ -486,6 +486,26 @@ func (s *Service) Preview(ctx context.Context, _ principal.Principal, ref string
 	return newPreview(rec.ID, r, providerName, dest), nil
 }
 
+// Recall is the preview previewID names, rendered and planned again as
+// Create will, for the user to confirm before it: what a caller says the
+// preview was can't stand in for it.
+func (s *Service) Recall(ctx context.Context, previewID string) (*Preview, error) {
+	pv, err := s.rerender(ctx, previewID, false)
+	if err != nil {
+		return nil, err
+	}
+	// Create would refuse a name taken since the preview: say so before the
+	// user is asked to confirm it.
+	if err := s.checkName(ctx, pv.r.Repo.Name); err != nil {
+		return nil, err
+	}
+	dest, err := pv.provider.Plan(ctx, pv.r.Repo, pv.r.Files, gitprovider.Options{Directory: pv.rec.Directory})
+	if err != nil {
+		return nil, err
+	}
+	return newPreview(previewID, pv.r, pv.providerName, dest), nil
+}
+
 // Created is the result of Create.
 type Created struct {
 	// Project is the catalog entry; empty when Download is set.

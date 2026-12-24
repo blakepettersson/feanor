@@ -105,6 +105,14 @@ func startHTTP(t *testing.T, dbURL, outDir string) (*mcp.ClientSession, string) 
 // server listens on (for --public-url).
 func startHTTPWith(t *testing.T, dbURL, outDir string, extra func(addr string) []string) (*mcp.ClientSession, string) {
 	t.Helper()
+	endpoint := serveHTTP(t, dbURL, outDir, extra)
+	return connect(t, &mcp.StreamableClientTransport{Endpoint: endpoint}), endpoint
+}
+
+// serveHTTP runs the feanor binary with Streamable HTTP and returns its MCP
+// endpoint once it is healthy.
+func serveHTTP(t *testing.T, dbURL, outDir string, extra func(addr string) []string) string {
+	t.Helper()
 	l, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	addr := l.Addr().String()
@@ -139,16 +147,22 @@ func startHTTPWith(t *testing.T, dbURL, outDir string, extra func(addr string) [
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	endpoint := "http://" + addr + "/mcp"
-	return connect(t, &mcp.StreamableClientTransport{Endpoint: endpoint}), endpoint
+	return "http://" + addr + "/mcp"
 }
 
 func connect(t *testing.T, transport mcp.Transport) *mcp.ClientSession {
 	t.Helper()
+	return connectWith(t, transport, nil, nil)
+}
+
+// connectWith is connect with client options (an elicitation handler, say)
+// and session options (a protocol version).
+func connectWith(t *testing.T, transport mcp.Transport, copts *mcp.ClientOptions, sopts *mcp.ClientSessionOptions) *mcp.ClientSession {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	client := mcp.NewClient(&mcp.Implementation{Name: "feanor-e2e", Version: "test"}, nil)
-	cs, err := client.Connect(ctx, transport, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "feanor-e2e", Version: "test"}, copts)
+	cs, err := client.Connect(ctx, transport, sopts)
 	require.NoError(t, err, "connect")
 	t.Cleanup(func() { _ = cs.Close() })
 	return cs
