@@ -138,7 +138,7 @@ func get(t *testing.T, url string) (int, string) {
 
 func TestDownloadOnce(t *testing.T) {
 	s := newServer(t)
-	d := s.create("/code", "pv2_a")
+	d := s.create("/code", "pv3_a")
 	want, _ := bundle.Build(sampleFiles())
 	require.Equal(t, want.Digest, d.Digest, "download = %+v", d)
 	require.True(t, d.ExpiresAt.Equal(t0.Add(time.Hour)), "download = %+v", d)
@@ -160,7 +160,7 @@ func TestDownloadOnce(t *testing.T) {
 func TestRegisterFailureStillDelivers(t *testing.T) {
 	s := newServer(t)
 	s.setRegister(errors.New("name taken while it was downloading"))
-	d := s.create("/code", "pv2_reg")
+	d := s.create("/code", "pv3_reg")
 	// The caller gets the project; the failure is in the audit log.
 	code, _ := get(t, d.URL)
 	require.Equal(t, http.StatusOK, code, "download")
@@ -172,7 +172,7 @@ func TestRegisterFailureStillDelivers(t *testing.T) {
 
 func TestHeadDoesNotUseTheLink(t *testing.T) {
 	s := newServer(t)
-	d := s.create("/code", "pv2_head")
+	d := s.create("/code", "pv3_head")
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodHead, d.URL, http.NoBody)
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
@@ -185,7 +185,7 @@ func TestHeadDoesNotUseTheLink(t *testing.T) {
 
 func TestDownloadRefusals(t *testing.T) {
 	s := newServer(t)
-	expired := s.create("/code", "pv2_expired")
+	expired := s.create("/code", "pv3_expired")
 	s.advance(time.Hour)
 	code, body := get(t, expired.URL)
 	assert.Equal(t, http.StatusGone, code, "expired")
@@ -198,8 +198,8 @@ func TestDownloadRefusals(t *testing.T) {
 
 	// Two creates of one preview (two people can share a preview ID) get a
 	// link each; neither cancels the other.
-	first := s.create("/code", "pv2_same")
-	second := s.create("/code", "pv2_same")
+	first := s.create("/code", "pv3_same")
+	second := s.create("/code", "pv3_same")
 	code, _ = get(t, first.URL)
 	assert.Equal(t, http.StatusOK, code, "the first of two links")
 
@@ -241,7 +241,7 @@ func TestDownloadRefusals(t *testing.T) {
 func TestCap(t *testing.T) {
 	s := newServer(t)
 	var first *gitprovider.Download
-	for _, p := range []string{"pv2_1", "pv2_2", "pv2_3"} {
+	for _, p := range []string{"pv3_1", "pv3_2", "pv3_3"} {
 		if d := s.create("/code", p); first == nil {
 			first = d
 		}
@@ -250,11 +250,11 @@ func TestCap(t *testing.T) {
 	// downloading in a loop can't grow the store past the cap.
 	code, _ := get(t, first.URL)
 	require.Equal(t, http.StatusOK, code, "download")
-	_, err := s.client.CreateRepository(t.Context(), templates.RepoSpec{Name: "ledger"}, sampleFiles(), gitprovider.Options{Directory: "/code", Preview: "pv2_4"})
+	_, err := s.client.CreateRepository(t.Context(), templates.RepoSpec{Name: "ledger"}, sampleFiles(), gitprovider.Options{Directory: "/code", Preview: "pv3_4"})
 	require.ErrorIs(t, err, ErrTooManyDeliveries, "over the cap")
 	// Expired links don't count.
 	s.advance(time.Hour)
-	_, err = s.client.CreateRepository(t.Context(), templates.RepoSpec{Name: "ledger"}, sampleFiles(), gitprovider.Options{Directory: "/code", Preview: "pv2_4"})
+	_, err = s.client.CreateRepository(t.Context(), templates.RepoSpec{Name: "ledger"}, sampleFiles(), gitprovider.Options{Directory: "/code", Preview: "pv3_4"})
 	assert.NoError(t, err, "after expiry")
 }
 
@@ -300,7 +300,7 @@ func runCommand(t *testing.T, home, command string, withIdentity bool) (string, 
 func TestCommandUnpacksAndCommits(t *testing.T) {
 	s := newServer(t)
 	home := t.TempDir()
-	d := s.create("~/code/new", "pv2_cmd")
+	d := s.create("~/code/new", "pv3_cmd")
 	out, err := runCommand(t, home, d.Command, true)
 	require.NoError(t, err, "command\n%s", out)
 	project := filepath.Join(home, "code", "new", "ledger")
@@ -321,7 +321,7 @@ func TestCommandUnpacksAndCommits(t *testing.T) {
 	assert.Contains(t, string(ls), "README.md", "committed files")
 
 	// The same directory again: mkdir stops it, and nothing is overwritten.
-	again := s.create("~/code/new", "pv2_cmd_again")
+	again := s.create("~/code/new", "pv3_cmd_again")
 	out, err = runCommand(t, home, again.Command, true)
 	assert.Error(t, err, "an existing project wasn't refused:\n%s", out)
 }
@@ -345,7 +345,7 @@ func TestCommandQuotesHostileDirectories(t *testing.T) {
 			if strings.HasPrefix(dir, "/tmp/") {
 				target = base + dir[len("/tmp"):]
 			}
-			d := s.create(target, "pv2_"+dir)
+			d := s.create(target, "pv3_"+dir)
 			out, err := runCommand(t, home, d.Command, true)
 			require.NoError(t, err, "command\n%s", out)
 			literal := target
@@ -365,7 +365,7 @@ func TestCommandQuotesHostileDirectories(t *testing.T) {
 func TestCommandRefusesAWrongDigest(t *testing.T) {
 	s := newServer(t)
 	home := t.TempDir()
-	d := s.create("~/code", "pv2_digest")
+	d := s.create("~/code", "pv3_digest")
 	bad := Command(d.URL, "sha256:"+strings.Repeat("0", 64), "~/code", "ledger")
 	out, err := runCommand(t, home, bad, true)
 	require.Error(t, err, "a wrong digest wasn't refused:\n%s", out)
@@ -376,7 +376,7 @@ func TestCommandRefusesAWrongDigest(t *testing.T) {
 func TestCommandWithoutGitIdentity(t *testing.T) {
 	s := newServer(t)
 	home := t.TempDir()
-	d := s.create("~/code", "pv2_noid")
+	d := s.create("~/code", "pv3_noid")
 	out, err := runCommand(t, home, d.Command, false)
 	require.Error(t, err, "committed without an identity:\n%s", out)
 	_, err = os.Stat(filepath.Join(home, "code", "ledger", "README.md"))
@@ -451,7 +451,7 @@ func TestClaim(t *testing.T) {
 // in progress, and the project is registered once.
 func TestConcurrentDownloadsSendOnce(t *testing.T) {
 	s := newServer(t)
-	link := s.create("/code", "pv2_race")
+	link := s.create("/code", "pv3_race")
 	// The first render waits for the second request; any later render
 	// (which the hold should prevent) doesn't, so a regression fails rather
 	// than hangs.
@@ -509,7 +509,7 @@ func TestConcurrentDownloadsSendOnce(t *testing.T) {
 // most MaxAttempts times.
 func TestFailedDownloadsReleaseUntilExhausted(t *testing.T) {
 	s := newServer(t)
-	link := s.create("/code", "pv2_flaky")
+	link := s.create("/code", "pv3_flaky")
 	s.setFiles(func() ([]templates.File, error) { return nil, errors.New("catalog: connection reset") })
 	for i := range MaxAttempts - 1 {
 		code, _ := get(t, link.URL)
@@ -519,7 +519,7 @@ func TestFailedDownloadsReleaseUntilExhausted(t *testing.T) {
 	code, _ := get(t, link.URL)
 	assert.Equal(t, http.StatusOK, code, "the last attempt, after failures released the link")
 
-	other := s.create("/code", "pv2_broken")
+	other := s.create("/code", "pv3_broken")
 	s.setFiles(func() ([]templates.File, error) { return nil, errors.New("catalog: connection reset") })
 	for range MaxAttempts {
 		get(t, other.URL)
@@ -555,7 +555,7 @@ func TestCompletedSendKeepsTheHold(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	c := Client{Store: store, PublicURL: srv.URL + "/", TTL: time.Hour, MaxUnexpired: 3, Now: clock}
-	repo, err := c.CreateRepository(t.Context(), templates.RepoSpec{Name: "ledger"}, sampleFiles(), gitprovider.Options{Directory: "/code", Preview: "pv2_x", CreatedBy: "dev"})
+	repo, err := c.CreateRepository(t.Context(), templates.RepoSpec{Name: "ledger"}, sampleFiles(), gitprovider.Options{Directory: "/code", Preview: "pv3_x", CreatedBy: "dev"})
 	require.NoError(t, err)
 	code, _ := get(t, repo.Download.URL)
 	require.Equal(t, http.StatusOK, code, "download")

@@ -129,7 +129,7 @@ Two replicas in-cluster: a rolling deploy runs old and new side by side, and a r
 
 - Migrations work with the previous binary: add columns nullable or defaulted; rename or drop a release later (expand, then contract).
 - Existing data keeps working: before tightening validation, check existing templates and rows, and say in the commit what breaks.
-- `preview_id` is versioned by prefix (`pv3_`: a stored preview's key). A format change bumps it; old IDs fail with "preview again". `pv2_` is accepted for one release while its build is current.
+- `preview_id` is versioned by prefix (`pv3_`: a stored preview's key). A format change bumps it; old IDs fail with "preview again".
 - Tool names and output fields are an API: add, never rename or remove.
 
 ## Testing
