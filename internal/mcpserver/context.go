@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/blakepettersson/feanor/internal/catalog"
+	"github.com/blakepettersson/feanor/internal/untrusted"
 )
 
 // The decisions get_context_for makes, as pure functions: what a ref names,
@@ -75,9 +76,11 @@ func contextOf(p catalog.Project, claims []catalog.Claim, path string) contextOu
 		out.Hint = "No CODEOWNERS rules are recorded for this repository that this server can read (none in it, or discovery hasn't read it yet), so the project's owner is who to ask about " + path + "."
 		return out
 	}
-	out.PathOwners = &pathOwnersDTO{Path: path, Owners: o.Rule.Owners, Rule: o.Rule.Pattern, Source: o.Source}
-	if out.PathOwners.Owners == nil {
-		out.PathOwners.Owners = []string{}
+	// The rule is the repository's CODEOWNERS, cleaned as toDTO cleans.
+	owners := make([]string, len(o.Rule.Owners))
+	for i, w := range o.Rule.Owners {
+		owners[i] = untrusted.Line(w, maxShownField)
 	}
+	out.PathOwners = &pathOwnersDTO{Path: path, Owners: owners, Rule: untrusted.Line(o.Rule.Pattern, maxShownField), Source: o.Source}
 	return out
 }

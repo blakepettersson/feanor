@@ -10,13 +10,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/blakepettersson/feanor/internal/catalog"
 	"github.com/blakepettersson/feanor/internal/gitprovider"
 	"github.com/blakepettersson/feanor/internal/templates"
+	"github.com/blakepettersson/feanor/internal/untrusted"
 )
 
 // nameTaken says why name can't be used, given the catalog's projects of
@@ -45,31 +49,128 @@ func checkPreviewOptions(provider, directory string) error {
 }
 
 // newPreview assembles what preview_project returns from a render and the
-// provider's plan for it.
+// provider's plan for it. Text the template's author or the caller wrote is
+// cleaned for showing (untrusted.Text); files whose name or shown content
+// held hidden characters are named in a warning, since the project itself
+// keeps them.
 func newPreview(id string, r *templates.Rendered, providerName string, dest gitprovider.Destination) *Preview {
-	warnings := dest.Warnings
-	if warnings == nil {
-		warnings = []string{}
+	warnings := append([]string{}, dest.Warnings...)
+	repo := r.Repo
+	repo.Description = untrusted.Line(repo.Description, templates.MaxStringInput)
+	repo.Topics = make([]string, len(r.Repo.Topics))
+	for i, t := range r.Repo.Topics {
+		repo.Topics[i] = untrusted.Line(t, templates.MaxStringInput)
 	}
+	inputs, _ := untrusted.Value(r.Inputs, templates.MaxStringInput).(map[string]any)
 	p := &Preview{
 		PreviewID: id, Template: r.Template, Version: r.Version, Digest: r.Digest,
-		Inputs: r.Inputs, Repo: r.Repo, KeyFiles: map[string]string{},
-		Provider: providerName, Destination: dest.Location, Warnings: warnings,
+		Inputs: inputs, Repo: repo, KeyFiles: map[string]string{},
+		Provider: providerName, Destination: untrusted.Line(dest.Location, maxShownPath),
 		ArchiveDigest: dest.ArchiveDigest,
 	}
+	var hidden []string
 	for _, f := range r.Files {
-		p.Files = append(p.Files, FileInfo{Path: f.Path, Bytes: len(f.Content)})
+		p.Files = append(p.Files, FileInfo{Path: untrusted.Line(f.Path, maxShownPath), Bytes: len(f.Content)})
+		n := untrusted.Count(f.Path)
 		for _, k := range keyFiles {
 			if f.Path == k && len(f.Content) <= maxKeyFile {
-				p.KeyFiles[k] = string(f.Content)
+				p.KeyFiles[k] = untrusted.Text(string(f.Content), maxKeyFile)
+				n += untrusted.CountFile(string(f.Content))
 			}
 		}
+		if n > 0 {
+			hidden = append(hidden, p.Files[len(p.Files)-1].Path)
+		}
 	}
+	// Validation refuses control characters in inputs but not format ones
+	// (category Cf), which still reach files the preview doesn't show.
+	for _, k := range slices.Sorted(maps.Keys(r.Inputs)) {
+		if s, ok := r.Inputs[k].(string); ok && untrusted.Count(s) > 0 {
+			hidden = append(hidden, "input "+untrusted.Line(k, templates.MaxStringInput))
+		}
+	}
+	if n := untrusted.Count(r.Repo.Description) + untrusted.Count(strings.Join(r.Repo.Topics, "")); n > 0 {
+		hidden = append(hidden, "the repository's description or topics")
+	}
+	// The destination holds the caller's directory (a client provider checks
+	// only for control characters), which the user confirms by sight.
+	if untrusted.Count(dest.Location) > 0 {
+		hidden = append(hidden, "the destination")
+	}
+	if len(hidden) > 0 {
+		warnings = append(warnings, "invisible or control characters (such as bidirectional overrides or zero-width characters) were left out of this preview but are in the project: "+
+			strings.Join(hidden, ", ")+". Show the user this warning before they confirm.")
+	}
+	p.Warnings = warnings
 	return p
 }
 
 // maxKeyFile bounds a key file shown inline in a preview.
 const maxKeyFile = 4096
+
+// maxShownPath bounds a file path in a preview: PATH_MAX on Linux.
+const maxShownPath = 4096
+
+// templateInfo is what list_templates shows of a loaded template, its
+// author's text cleaned and bounded (the limits Check holds authors to).
+func templateInfo(t *templates.Template, isDefault bool) TemplateInfo {
+	m := t.Manifest
+	inputs := make([]templates.Input, len(m.Inputs))
+	for i, in := range m.Inputs {
+		in.Description = untrusted.Line(in.Description, templates.MaxInputDescription)
+		in.Example = untrusted.Value(in.Example, templates.MaxStringInput)
+		// The default, pattern and enum values are rules the server applies to
+		// what the agent sends, so one that cleaning would change (hidden
+		// characters, a line separator, over the bound) is left out rather
+		// than shown as something else: the server still applies it. Check
+		// refuses hidden characters, but a package published unvalidated can
+		// hold them.
+		unchanged := func(s string) bool { return untrusted.Text(s, templates.MaxStringInput) == s }
+		var notes []string
+		if d, ok := in.Default.(string); ok && !unchanged(d) {
+			in.Default = nil
+			// ResolveInputs refuses an over-long default or one with a control
+			// character, as it would a given value, so only promise the rest.
+			if len(d) > templates.MaxStringInput || strings.ContainsFunc(d, unicode.IsControl) {
+				notes = append(notes, "(Its default isn't shown: it holds invisible characters or is too long. It isn't valid, so give a value.)")
+			} else {
+				notes = append(notes, "(Its default isn't shown: it holds invisible characters or is too long. It still applies when no value is given.)")
+			}
+		}
+		if !unchanged(in.Pattern) {
+			in.Pattern = ""
+			notes = append(notes, "(Its pattern isn't shown: it holds invisible characters or is too long.)")
+		}
+		if in.Enum != nil {
+			in.Enum = make([]string, 0, len(m.Inputs[i].Enum))
+			for _, e := range m.Inputs[i].Enum {
+				if unchanged(e) {
+					in.Enum = append(in.Enum, e)
+				}
+			}
+			switch {
+			case len(in.Enum) == 0 && len(m.Inputs[i].Enum) > 0:
+				notes = append(notes, "(Its allowed values aren't listed: they hold invisible characters or are too long.)")
+			case len(in.Enum) < len(m.Inputs[i].Enum):
+				notes = append(notes, "(Some allowed values aren't listed: they hold invisible characters or are too long.)")
+			}
+		}
+		if len(notes) > 0 {
+			// The description is cut to make room, so a long one can't push
+			// the notes past the bound and out of sight.
+			note := strings.Join(notes, " ")
+			in.Description = strings.TrimSpace(untrusted.Line(in.Description, max(0, templates.MaxInputDescription-len(note)-1)) + " " + note)
+		}
+		inputs[i] = in
+	}
+	return TemplateInfo{
+		Name: m.Name, Version: m.Version,
+		Title:       untrusted.Line(m.Title, templates.MaxTitle),
+		Description: untrusted.Text(m.Description, templates.MaxDescription),
+		Digest:      t.Digest, Inputs: inputs,
+		Default: isDefault, Loaded: true,
+	}
+}
 
 // owner is the project's owner: by convention templates declare an "owner"
 // input; without one, the caller.

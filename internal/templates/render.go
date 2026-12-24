@@ -18,6 +18,8 @@ import (
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
+
+	"github.com/blakepettersson/feanor/internal/untrusted"
 )
 
 // File is one rendered project file.
@@ -358,6 +360,9 @@ func Check(t *Template, funcs template.FuncMap) error {
 			return err
 		}
 		rel := strings.TrimPrefix(p, FilesDir+"/")
+		if n := untrusted.Count(rel); n > 0 {
+			errs = append(errs, fmt.Errorf("path %q has %d invisible or control character(s): rename it, so the file list a user confirms shows its real name", rel, n))
+		}
 		in := true
 		if _, conditional := m.Conditions[rel]; conditional {
 			in = included[rel]
@@ -394,6 +399,7 @@ func Check(t *Template, funcs template.FuncMap) error {
 			errs = append(errs, err)
 		}
 	}
+	errs = append(errs, checkText(m)...)
 	return errors.Join(errs...)
 }
 

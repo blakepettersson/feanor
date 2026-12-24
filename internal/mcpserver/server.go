@@ -15,6 +15,7 @@ import (
 	"github.com/blakepettersson/feanor/internal/catalog"
 	"github.com/blakepettersson/feanor/internal/principal"
 	"github.com/blakepettersson/feanor/internal/scaffold"
+	"github.com/blakepettersson/feanor/internal/untrusted"
 )
 
 // Deps are the server's collaborators.
@@ -399,11 +400,15 @@ func claimDTOs(claims []catalog.Claim) []claimDTO {
 // claimValue decodes a claim's value for the wire, numbers kept exact (as
 // json.Number) as the catalog keeps them: a template input can be an
 // integer past float64's precision. unreadable reports a value Resolve
-// can't compare either (catalog.DecodeValue), so a conflict never shows two
-// equal values unmarked.
+// can't compare either (catalog.DecodeValue). Its text is cleaned as
+// toDTO's is, so values differing only by hidden characters show as equal:
+// the conflict is listed, and hidden characters are what differ.
 func claimValue(b json.RawMessage) (v any, unreadable bool) {
 	v, err := catalog.DecodeValue(b)
-	return v, err != nil
+	if err != nil {
+		return nil, true
+	}
+	return untrusted.Value(v, maxShownField), false
 }
 
 // conflictDTO is two sources disagreeing on an attribute: the value
@@ -459,13 +464,30 @@ type projectDTO struct {
 	Topics      []string `json:"topics,omitempty"`
 }
 
+// maxShownField bounds a project's text field as shown: GitHub allows 350
+// characters of description, which this fits even when every one is 4 bytes.
+const maxShownField = 1400
+
+// toDTO is p for the wire. Text a repository's editors wrote (its
+// description and topics, and through answers.json and CODEOWNERS its
+// inputs and owner) is cleaned of hidden characters and bounded.
 func toDTO(p catalog.Project) projectDTO {
 	d := projectDTO{
-		ID: p.ID, Name: p.Name, Owner: p.Owner, RepoURL: p.RepoURL,
+		ID: p.ID, Name: p.Name, Owner: untrusted.Line(p.Owner, maxShownField), RepoURL: p.RepoURL,
 		TemplateName: p.TemplateName, TemplateVersion: p.TemplateVersion, TemplateDigest: p.TemplateDigest,
-		Inputs: p.Inputs, Source: p.Source, CreatedBy: p.CreatedBy,
+		Source: p.Source, CreatedBy: p.CreatedBy,
 		CreatedAt: p.CreatedAt.UTC().Format(time.RFC3339), State: p.State,
-		Namespace: p.Namespace, ExternalID: p.ExternalID, Description: p.Description, Language: p.Language, Topics: p.Topics,
+		Namespace: p.Namespace, ExternalID: p.ExternalID,
+		Description: untrusted.Line(p.Description, maxShownField), Language: untrusted.Line(p.Language, maxShownField),
+	}
+	if p.Inputs != nil {
+		d.Inputs, _ = untrusted.Value(p.Inputs, maxShownField).(map[string]any)
+	}
+	if p.Topics != nil {
+		d.Topics = make([]string, len(p.Topics))
+		for i, t := range p.Topics {
+			d.Topics[i] = untrusted.Line(t, maxShownField)
+		}
 	}
 	if p.DraftExpiresAt != nil {
 		d.DraftExpiresAt = p.DraftExpiresAt.UTC().Format(time.RFC3339)

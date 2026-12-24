@@ -103,7 +103,7 @@ The schema catches most mistakes, but `feanor templates validate` is the final w
 | --- | --- | --- |
 | `name` | yes | Lowercase letters, digits and dashes. What developers and agents ask for. |
 | `version` | yes | Semver (`1.2.0`; a leading `v` is optional). See [Versions](#versions). |
-| `title`, `description` | no | Shown by `list_templates`; write them for the developer choosing a template. |
+| `title`, `description` | no | Shown by `list_templates`; write them for the developer choosing a template. At most 200 bytes and 2 KiB. |
 | `inputs` | no | What the developer provides. |
 | `repo` | yes | The repository's settings. `repo.name` is required. |
 | `conditions` | no | Files to include only sometimes. |
@@ -114,7 +114,7 @@ The schema catches most mistakes, but `feanor templates validate` is the final w
 | --- | --- |
 | `name` | Lowercase letters, digits and `_`, starting with a letter (`module_prefix`, not `module-prefix`). This is the name you use in templates: `{{ .module_prefix }}`. |
 | `type` | `string` (the default), `int` or `bool`. Values are converted, so `"8080"` works for an `int` and `"false"` for a `bool`. An `int` is from -1,000,000 to 1,000,000, and a `string` at most 1 KiB. |
-| `description` | The agent shows this to the developer, so say what the input is for and what a good value looks like. |
+| `description` | The agent shows this to the developer, so say what the input is for and what a good value looks like. At most 1 KiB, on one line as shown. |
 | `required` | The developer must give a value. An empty string doesn't count. |
 | `default` | Used when no value is given. It must itself satisfy `pattern` and `enum`. |
 | `example` | A realistic value. It is never filled in for the developer; agents see it in `list_templates`. Every required input without a default or `enum` needs one: `feanor templates validate` renders with it. Like `default`, it must satisfy `type`, `pattern` and `enum`. |
@@ -227,6 +227,7 @@ Each DIR is a template or a directory of templates (default `./templates`). It l
 - template syntax errors, unknown functions and misspelt input names (every template string is tried, and all problems are listed)
 - conditions that don't give `true` or `false`, duplicate output paths, paths inside `.git` or escaping the project, an invalid repository name
 - symlinks and other files that aren't allowed
+- invisible or control characters (bidirectional overrides, zero-width or Unicode tag characters) in the title, descriptions, input values or file names, which would make agents read something other than what users see; a title or description over its limit; and a `pattern`, `enum` value or `default` over 1 KiB or holding a line or paragraph separator (U+2028, U+2029), which `list_templates` would leave out rather than show changed
 - two templates with the same name and version
 
 It only tries one set of values, so it can't catch a problem that shows up for other values (an optional input that is given, a condition that breaks for one tier, a path that escapes for some input). Files a render would skip with these values are still checked for syntax. Use `render` to try other values:

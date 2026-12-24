@@ -31,6 +31,16 @@ import (
 	"unicode"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/blakepettersson/feanor/internal/untrusted"
+)
+
+// Bounds on the manifest text list_templates shows, which is cut there and
+// refused by Check: a title is a few words, a description a paragraph.
+const (
+	MaxTitle            = 200
+	MaxDescription      = 2048
+	MaxInputDescription = 1024
 )
 
 // MaxStringInput bounds a string input. Inputs are names, slugs and one-line
@@ -453,4 +463,48 @@ func echo(s string) string {
 		n++
 	}
 	return strconv.Quote(s)
+}
+
+// checkText reports manifest text an agent and its user would read
+// differently, because it holds characters the user can't see
+// (untrusted.Hidden), and text longer than list_templates shows.
+func checkText(m *Manifest) []error {
+	var errs []error
+	text := func(field, s string, limit int) {
+		if n := untrusted.Count(s); n > 0 {
+			errs = append(errs, fmt.Errorf("%s has %d invisible or control character(s) (such as bidirectional overrides, zero-width or tag characters): remove them, so agents read what users see", field, n))
+		}
+		if limit > 0 && len(s) > limit {
+			errs = append(errs, fmt.Errorf("%s is %d bytes, over %d: list_templates shows only the first %d", field, len(s), limit, limit))
+		}
+	}
+	// A rule the server applies to what agents send (pattern, enum value,
+	// default) is shown only as it is, so list_templates leaves out one it
+	// would have to change: refuse those it would.
+	rule := func(field, s string) {
+		text(field, s, 0)
+		if len(s) > MaxStringInput {
+			errs = append(errs, fmt.Errorf("%s is %d bytes, over %d: list_templates leaves it out", field, len(s), MaxStringInput))
+		}
+		if strings.ContainsAny(s, "  ") {
+			errs = append(errs, fmt.Errorf("%s has a line or paragraph separator (U+2028, U+2029): remove it, or list_templates can't show it", field))
+		}
+	}
+	text("title", m.Title, MaxTitle)
+	text("description", m.Description, MaxDescription)
+	for _, in := range m.Inputs {
+		field := fmt.Sprintf("input %q", in.Name)
+		text(field+" description", in.Description, MaxInputDescription)
+		rule(field+" pattern", in.Pattern)
+		for _, e := range in.Enum {
+			rule(field+" enum value", e)
+		}
+		if s, ok := in.Example.(string); ok {
+			text(field+" example", s, 0)
+		}
+		if s, ok := in.Default.(string); ok {
+			rule(field+" default", s)
+		}
+	}
+	return errs
 }

@@ -550,6 +550,71 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+// Text agents read from the manifest must be what the user sees, and fit
+// what list_templates shows.
+func TestCheckText(t *testing.T) {
+	rlo := string(rune(0x202E))  // right-to-left override
+	tag := string(rune(0xE0041)) // tag character: a hidden "A"
+	zwsp := string(rune(0x200B)) // zero-width space
+	vs := string(rune(0xE0100))  // supplementary variation selector
+	manifest := func(title, desc, input string) string {
+		return fmt.Sprintf("name: svc\nversion: 1.0.0\ntitle: %q\ndescription: %q\ninputs:\n  - %s\nrepo: {name: svc}\n", title, desc, input)
+	}
+	plain := `{name: tier, description: "Service tier.", enum: ["1", "2"], default: "1"}`
+	for _, tc := range []struct {
+		name     string
+		manifest string
+		path     string
+		want     []string
+	}{
+		{"plain text passes", manifest("Svc", "A service.", plain), "", nil},
+		{"text at its limits passes", manifest(strings.Repeat("t", MaxTitle), strings.Repeat("d", MaxDescription), plain), "", nil},
+		{"hidden character in the title", manifest("Svc"+rlo, "A service.", plain), "", []string{"title has 1 invisible"}},
+		{"tag characters in the description", manifest("Svc", "A service."+tag+tag, plain), "", []string{"description has 2 invisible"}},
+		{
+			"hidden characters in an input",
+			manifest("Svc", "A service.", `{name: tier, description: "Tier`+zwsp+`", enum: ["1`+vs+`", "2`+rlo+`"], default: "2`+rlo+`"}`+
+				"\n  - "+`{name: zone, pattern: "^.*`+zwsp+`?$", example: "x`+tag+`"}`),
+			"",
+			[]string{`input "tier" description has 1`, `input "tier" enum value has 1`, `input "tier" default has 1`, `input "zone" pattern has 1`, `input "zone" example has 1`},
+		},
+		{"title too long", manifest(strings.Repeat("t", MaxTitle+1), "A service.", plain), "", []string{"title is 201 bytes, over 200"}},
+		{"description too long", manifest("Svc", strings.Repeat("d", MaxDescription+1), plain), "", []string{"description is 2049 bytes, over 2048"}},
+		{
+			"input description too long",
+			manifest("Svc", "A service.", `{name: tier, description: "`+strings.Repeat("d", MaxInputDescription+1)+`"}`),
+			"",
+			[]string{`input "tier" description is 1025 bytes`},
+		},
+		{
+			"rules list_templates couldn't show as they are",
+			manifest("Svc", "A service.", `{name: tier, enum: ["a`+string(rune(0x2028))+`b", "`+strings.Repeat("e", MaxStringInput+1)+`"], pattern: "^.*`+string(rune(0x2029))+`?$"}`+
+				"\n  - "+`{name: zone, default: "`+zwsp+string(rune(0x2028))+`"}`),
+			"",
+			[]string{
+				`input "tier" enum value has a line or paragraph separator`, `input "tier" enum value is 1025 bytes, over 1024: list_templates leaves it out`,
+				`input "tier" pattern has a line or paragraph separator`, `input "zone" default has 1 invisible`, `input "zone" default has a line or paragraph separator`,
+			},
+		},
+		{"hidden character in a file path", manifest("Svc", "A service.", plain), "files/readme" + rlo + "txt.sh", []string{"has 1 invisible or control character(s): rename it"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fsys := fstest.MapFS{ManifestFile: {Data: []byte(tc.manifest)}, "files/README.md": {Data: []byte("x")}}
+			if tc.path != "" {
+				fsys[tc.path] = &fstest.MapFile{Data: []byte("x")}
+			}
+			err := Check(mustLoad(t, fsys), nil)
+			if tc.want == nil {
+				require.NoError(t, err)
+				return
+			}
+			for _, w := range tc.want {
+				assert.ErrorContains(t, err, w)
+			}
+		})
+	}
+}
+
 // When every input has a default or enum, Check also runs the checks on the
 // rendered result, so validate catches what preview_project would reject.
 func TestCheckRendersWithAuthoredSamples(t *testing.T) {

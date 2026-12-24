@@ -291,16 +291,7 @@ func (s *Service) ListTemplates(ctx context.Context) (*TemplateList, error) {
 		if !s.allowed(t.Manifest.Name) {
 			continue
 		}
-		m := t.Manifest
-		inputs := m.Inputs
-		if inputs == nil {
-			inputs = []templates.Input{}
-		}
-		out = append(out, TemplateInfo{
-			Name: m.Name, Version: m.Version, Title: m.Title,
-			Description: m.Description, Digest: t.Digest, Inputs: inputs,
-			Default: s.isDefault(all, t), Loaded: true,
-		})
+		out = append(out, templateInfo(t, s.isDefault(all, t)))
 	}
 	if us, ok := s.Templates.(unloadedSource); ok {
 		for _, u := range us.Unloaded() {

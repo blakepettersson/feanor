@@ -27,6 +27,7 @@ internal/bundle/                reproducible tar.gz of a rendered project, valid
 internal/gitprovider/           Provider; Local (./out) and GitHub (REST, stdlib only)
 internal/principal/             identity seam; StubResolver for the MVP
 internal/safehttp/              shared by credentialed API clients: redirects kept on the token's host and https, error bodies quoted in part
+internal/untrusted/             text others wrote (templates, repositories) made safe to show agents: hidden characters removed, bounded
 internal/mcpserver/             the ONLY package importing the MCP SDK: tools, DTOs, prompts
 scripts/                        dev-only tools (gitleaks-rules.py)
 templates/                      bundled templates, and feanor.schema.json (`make schema`)
@@ -104,6 +105,7 @@ For a future reader with only this repository: why, not what; the invariant reli
 - Templates are read once into memory (`templates.LoadDir`), so the digest covers what renders.
 - Validate and bound every input at the boundary (`templates.MaxStringInput`). Inputs are data, never template code.
 - No credential over plain HTTP to a non-loopback host.
+- Text others wrote (a template's author, a repository's editors) goes out through `untrusted.Text`/`Line`/`Value`, bounded; `templates.Check` refuses hidden characters in a manifest.
 
 ### Database
 
