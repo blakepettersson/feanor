@@ -12,8 +12,6 @@ package scaffold
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -392,51 +390,6 @@ func (s *Service) checkName(ctx context.Context, name string) error {
 	return nameTaken(name, existing)
 }
 
-// previewToken is what a pv2_ preview ID encodes. Replicas of the previous
-// release still make them during a rollout, so they are accepted while their
-// build is current (see lookup).
-type previewToken struct {
-	V        int            `json:"v"`
-	Template string         `json:"t"`
-	Version  string         `json:"ver"`
-	Digest   string         `json:"d"`
-	Inputs   map[string]any `json:"i"`
-	// Provider and Directory are the destination the preview showed; a
-	// replica that can't read them must refuse the ID, not guess (hence v2).
-	Provider  string `json:"p"`
-	Directory string `json:"dir,omitempty"`
-}
-
-const (
-	previewPrefix  = "pv2_"
-	previewVersion = 2
-)
-
-func encodePreview(t previewToken) (string, error) {
-	b, err := json.Marshal(t)
-	if err != nil {
-		return "", err
-	}
-	return previewPrefix + base64.RawURLEncoding.EncodeToString(b), nil
-}
-
-func decodePreview(id string) (previewToken, error) {
-	var t previewToken
-	raw, ok := strings.CutPrefix(id, previewPrefix)
-	if !ok {
-		return t, ErrBadPreview
-	}
-	b, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil {
-		return t, ErrBadPreview
-	}
-	// Without a digest, Create could not pin the previewed files.
-	if err := json.Unmarshal(b, &t); err != nil || t.V != previewVersion || t.Template == "" || t.Provider == "" || !strings.HasPrefix(t.Digest, templates.DigestPrefix) {
-		return t, ErrBadPreview
-	}
-	return t, nil
-}
-
 var keyFiles = []string{"README.md", ".github/CODEOWNERS", "CODEOWNERS"}
 
 // Preview renders a template with inputs and checks where it would go. It
@@ -537,10 +490,6 @@ func (s *Service) rerender(ctx context.Context, previewID string, download bool)
 	if err != nil {
 		return previewed{}, err
 	}
-	// Bound what Preview bounded: a pv2_ ID's fields come from the caller.
-	if checkPreviewOptions(rec.Provider, rec.Directory) != nil {
-		return previewed{}, ErrBadPreview
-	}
 	// Exactly the provider the preview showed, never another: a provider
 	// removed since then fails rather than sending the repo elsewhere.
 	providerName, provider, err := s.provider(rec.Provider)
@@ -567,21 +516,8 @@ func (s *Service) rerender(ctx context.Context, previewID string, download bool)
 	return previewed{rec: rec, providerName: providerName, provider: provider, t: t, r: r}, nil
 }
 
-// lookup is the preview previewID names: a stored one, or a pv2_ ID's
-// contents.
+// lookup is the stored preview previewID names.
 func (s *Service) lookup(ctx context.Context, previewID string, download bool) (preview.Record, error) {
-	if strings.HasPrefix(previewID, previewPrefix) {
-		tok, err := decodePreview(previewID)
-		if err != nil {
-			return preview.Record{}, err
-		}
-		// No manifest digest, so build finds only a build the source still
-		// serves: a pv2_ ID works while its build is current here.
-		return preview.Record{
-			ID: previewID, Template: tok.Template, Version: tok.Version, ContentDigest: tok.Digest,
-			Inputs: tok.Inputs, Provider: tok.Provider, Directory: tok.Directory,
-		}, nil
-	}
 	if !preview.ValidID(previewID) {
 		return preview.Record{}, ErrBadPreview
 	}
@@ -616,19 +552,7 @@ func (s *Service) build(ctx context.Context, rec preview.Record) (*templates.Tem
 	if bs, ok := s.Templates.(buildSource); ok && rec.ManifestDigest != "" {
 		return bs.GetBuild(ctx, templates.Origin{Repository: rec.Repository, ManifestDigest: rec.ManifestDigest})
 	}
-	t, err := s.Templates.Get(ctx, rec.Template+"@"+rec.ContentDigest)
-	if errors.Is(err, templates.ErrTemplateNotFound) && rec.Version != "" {
-		// A version this replica loads only on request (a pv2_ preview made
-		// elsewhere names no manifest digest): asking for it by version
-		// loads it, and only that same content is accepted.
-		switch v, verr := s.Templates.Get(ctx, rec.Template+"@"+rec.Version); {
-		case verr == nil && v.Digest == rec.ContentDigest:
-			return v, nil
-		case verr != nil && !errors.Is(verr, templates.ErrTemplateNotFound):
-			return nil, verr // still loading, or failed: says so, not "preview again"
-		}
-	}
-	return t, err
+	return s.Templates.Get(ctx, rec.Template+"@"+rec.ContentDigest)
 }
 
 // Delivery is a client provider's project, ready for the caller to
@@ -766,11 +690,9 @@ func (s *Service) Create(ctx context.Context, who principal.Principal, previewID
 	if d := repo.Download; d != nil {
 		s.audit(ctx, who, "project.delivery_created", r.Repo.Name, deliveryDetails(r.Repo.Name, t, providerName, d))
 		// The link re-renders this preview when used, so keep it until the
-		// link expires (a pv2_ ID has nothing stored to keep).
-		if preview.ValidID(previewID) {
-			if err := s.previews().KeepPreview(ctx, previewID, d.ExpiresAt, s.now()); err != nil {
-				return Created{}, fmt.Errorf("the download link was made, but keeping its preview failed, so it may not work; create again: %w", err)
-			}
+		// link expires.
+		if err := s.previews().KeepPreview(ctx, previewID, d.ExpiresAt, s.now()); err != nil {
+			return Created{}, fmt.Errorf("the download link was made, but keeping its preview failed, so it may not work; create again: %w", err)
 		}
 		return Created{Warnings: warnings, Download: d}, nil
 	}

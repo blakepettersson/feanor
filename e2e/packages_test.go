@@ -83,15 +83,17 @@ func TestPackagesFile(t *testing.T) {
 	require.Contains(t, string(out), "packages[0]", "serve with a broken packages file")
 
 	cm.write(t, packagesYAML(refs["go-service"]))
-	cs := startStdioWith(t, newDB(t), t.TempDir(), "--packages", cm.path(), "--allow-unsigned")
+	cs, log := startStdioLogged(t, newDB(t), t.TempDir(), "--packages", cm.path(), "--allow-unsigned")
 	waitForTemplates(t, cs, []string{"go-service"})
 
 	cm.write(t, packagesYAML(refs["go-service"], refs["python-service"]))
 	waitForTemplates(t, cs, []string{"go-service", "python-service"})
 
 	// A broken edit is refused whole; what was served stays.
+	const refused = "packages file unusable"
+	before := log.count(refused)
 	cm.write(t, packagesYAML(refs["python-service"])+"  - ref: ''\n")
-	time.Sleep(12 * time.Second) // past a check of the file
+	waitForLog(t, cs, log, refused, before)
 	assert.Equal(t, []string{"go-service", "python-service"}, templateNames(t, cs), "after a broken edit, want both still served")
 
 	cm.write(t, packagesYAML(refs["python-service"]))
@@ -129,6 +131,23 @@ func namesOf(t *testing.T, res *mcp.CallToolResult) []string {
 
 // waitForTemplates polls list_templates, since the server follows changes
 // to the packages file asynchronously.
+// waitForLog calls list_templates, which reads the packages file when its
+// check is due, until the server has logged a line containing s more than
+// before times.
+func waitForLog(t *testing.T, cs *mcp.ClientSession, log *serverLog, s string, before int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	for log.count(s) <= before {
+		callRaw(t, cs, "list_templates", nil)
+		select {
+		case <-ctx.Done():
+			t.Fatalf("server never logged %q", s)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
 func waitForTemplates(t *testing.T, cs *mcp.ClientSession, want []string) {
 	t.Helper()
 	// The file is checked every 10s, and the package is then fetched.

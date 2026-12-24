@@ -47,8 +47,8 @@ func TestNameTaken(t *testing.T) {
 }
 
 func TestNewPreview(t *testing.T) {
-	p := newPreview("pv2_x", rendered(map[string]any{"name": "ledger"}), "work", gitprovider.Destination{Location: "acme/ledger", ArchiveDigest: "sha256:arch"})
-	assert.Equal(t, "pv2_x", p.PreviewID)
+	p := newPreview("pv3_x", rendered(map[string]any{"name": "ledger"}), "work", gitprovider.Destination{Location: "acme/ledger", ArchiveDigest: "sha256:arch"})
+	assert.Equal(t, "pv3_x", p.PreviewID)
 	assert.Equal(t, "work", p.Provider)
 	assert.Equal(t, "acme/ledger", p.Destination)
 	assert.Equal(t, "sha256:arch", p.ArchiveDigest)
@@ -57,7 +57,7 @@ func TestNewPreview(t *testing.T) {
 	assert.Empty(t, p.Warnings)
 	require.Len(t, p.Files, 3)
 	assert.Equal(t, FileInfo{Path: "main.go", Bytes: 12}, p.Files[2])
-	assert.Equal(t, []string{"no teams"}, newPreview("pv2_y", rendered(nil), "work", gitprovider.Destination{Warnings: []string{"no teams"}}).Warnings, "provider warnings")
+	assert.Equal(t, []string{"no teams"}, newPreview("pv3_y", rendered(nil), "work", gitprovider.Destination{Warnings: []string{"no teams"}}).Warnings, "provider warnings")
 	// Key files are inline only when small.
 	assert.Equal(t, []string{"README.md"}, slices.Sorted(maps.Keys(p.KeyFiles)), "key files")
 }

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -88,11 +89,47 @@ func startStdio(t *testing.T, dbURL, outDir string) *mcp.ClientSession {
 // source flags and environment additions.
 func startStdioWith(t *testing.T, dbURL, outDir string, sourceArgs ...string) *mcp.ClientSession {
 	t.Helper()
+	cs, _ := startStdioLogged(t, dbURL, outDir, sourceArgs...)
+	return cs
+}
+
+// startStdioLogged is startStdioWith, also returning the server's log, for
+// a test that waits on something only the log shows.
+func startStdioLogged(t *testing.T, dbURL, outDir string, sourceArgs ...string) (*mcp.ClientSession, *serverLog) {
+	t.Helper()
 	args := append([]string{"serve", "--transport", "stdio", "--out", outDir}, sourceArgs...)
 	cmd := exec.CommandContext(t.Context(), feanorBin, args...)
 	cmd.Env = append(os.Environ(), "DATABASE_URL="+dbURL, "USER=e2e-user")
-	cmd.Stderr = os.Stderr
-	return connect(t, &mcp.CommandTransport{Command: cmd})
+	log := &serverLog{}
+	cmd.Stderr = log
+	return connect(t, &mcp.CommandTransport{Command: cmd}), log
+}
+
+// serverLog passes a server's log through to stderr and keeps it, so a test
+// can count the lines that say something.
+type serverLog struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (l *serverLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	l.buf.Write(p)
+	l.mu.Unlock()
+	return os.Stderr.Write(p)
+}
+
+// count is how many log lines contain s.
+func (l *serverLog) count(s string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for line := range strings.Lines(l.buf.String()) {
+		if strings.Contains(line, s) {
+			n++
+		}
+	}
+	return n
 }
 
 // startHTTP runs the feanor binary with Streamable HTTP, as deployed in-cluster.

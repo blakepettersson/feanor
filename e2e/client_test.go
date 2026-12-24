@@ -174,9 +174,9 @@ func TestPostgresDeliveries(t *testing.T) {
 		require.NoError(t, s.PutDelivery(ctx, d))
 	}
 	// Preview IDs can be long; they are stored, not indexed.
-	long := "pv2_" + strings.Repeat("x", 10_000)
+	long := "pv3_" + strings.Repeat("x", 10_000)
 	put("a", long, base)
-	put("b", "pv2_b", base)
+	put("b", "pv3_b", base)
 	got, err := s.GetDelivery(ctx, "a")
 	require.NoError(t, err, "get a")
 	require.Equal(t, long, got.PreviewID, "get a")
@@ -202,7 +202,7 @@ func TestPostgresDeliveries(t *testing.T) {
 	require.ErrorIs(t, s.MarkUsed(ctx, "nope", base, time.Time{}), delivery.ErrNotFound, "unknown")
 
 	// Expired links are dropped when the next one is stored.
-	put("d", "pv2_d", base.Add(2*time.Hour))
+	put("d", "pv3_d", base.Add(2*time.Hour))
 	for _, h := range []string{"a", "b", "c"} {
 		_, err := s.GetDelivery(ctx, h)
 		require.ErrorIs(t, err, delivery.ErrNotFound, "expired %s kept", h)
@@ -215,7 +215,7 @@ func TestDeliveryClaims(t *testing.T) {
 	ctx := t.Context()
 	for name, s := range map[string]delivery.Store{"postgres": openStore(t, newDB(t)), "memory": delivery.NewMemoryStore()} {
 		put := func(h string) {
-			require.NoError(t, s.PutDelivery(ctx, delivery.Delivery{HandleHash: h, PreviewID: "pv2_" + h, Digest: "sha256:" + h, CreatedAt: base, ExpiresAt: base.Add(time.Hour)}))
+			require.NoError(t, s.PutDelivery(ctx, delivery.Delivery{HandleHash: h, PreviewID: "pv3_" + h, Digest: "sha256:" + h, CreatedAt: base, ExpiresAt: base.Add(time.Hour)}))
 		}
 		put("a")
 		claim := func(h string, at time.Time) error { return s.ClaimDelivery(ctx, h, at, at.Add(time.Minute)) }
@@ -256,7 +256,7 @@ func TestDeliveryClaims(t *testing.T) {
 		// A held link outlives its expiry until its download ends.
 		put("f")
 		require.NoError(t, claim("f", base.Add(59*time.Minute+30*time.Second)))
-		require.NoError(t, s.PutDelivery(ctx, delivery.Delivery{HandleHash: "g", PreviewID: "pv2_g", Digest: "sha256:g", CreatedAt: base.Add(time.Hour), ExpiresAt: base.Add(2 * time.Hour)}))
+		require.NoError(t, s.PutDelivery(ctx, delivery.Delivery{HandleHash: "g", PreviewID: "pv3_g", Digest: "sha256:g", CreatedAt: base.Add(time.Hour), ExpiresAt: base.Add(2 * time.Hour)}))
 		_, err := s.GetDelivery(ctx, "f")
 		require.NoError(t, err, "%s: a held, expired link was dropped", name)
 		_, err = s.GetDelivery(ctx, "c")

@@ -2,7 +2,6 @@ package scaffold
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -166,73 +165,6 @@ func TestCreateUsesThePreviewedBuild(t *testing.T) {
 	bs.revoked = true
 	_, err = svc.Create(ctx, who, pv2.PreviewID)
 	assert.ErrorIs(t, err, ErrTemplateChanged, "create once revoked")
-}
-
-// A pv2_ ID from the previous release still works while its build is
-// current, and has nothing stored to keep.
-func TestPV2PreviewWhileCurrent(t *testing.T) {
-	ctx := t.Context()
-	svc, src, _, _ := newService(t)
-	cur, err := src.Get(ctx, "svc")
-	require.NoError(t, err)
-	id, err := encodePreview(previewToken{V: previewVersion, Template: "svc", Version: "1.0.0", Digest: cur.Digest, Inputs: in2("billing"), Provider: "local"})
-	require.NoError(t, err)
-	_, err = svc.Create(ctx, who, id)
-	assert.NoError(t, err, "create from a current pv2_ ID")
-}
-
-// onRequestSource is a mapSource whose builds load only when asked for by
-// version, as oci.Source loads a non-default version: until then, a digest
-// finds nothing.
-type onRequestSource struct {
-	*mapSource
-	loaded  bool
-	loadErr error // what asking by version answers instead, when set
-}
-
-func (o *onRequestSource) Get(ctx context.Context, ref string) (*templates.Template, error) {
-	if _, version, _ := strings.Cut(ref, "@"); strings.HasPrefix(version, templates.DigestPrefix) && !o.loaded {
-		return nil, fmt.Errorf("%w: %s", templates.ErrTemplateNotFound, ref)
-	}
-	if ref == "svc@1.0.0" {
-		if o.loadErr != nil {
-			return nil, o.loadErr
-		}
-		o.loaded = true
-	}
-	return o.mapSource.Get(ctx, ref)
-}
-
-// A pv2_ ID made on a replica that had loaded its version creates on one
-// that loads it only on request, and only for the content it previewed.
-func TestPV2PreviewOfAVersionLoadedOnRequest(t *testing.T) {
-	ctx := t.Context()
-	svc, src, _, _ := newService(t)
-	cur, err := src.Get(ctx, "svc")
-	require.NoError(t, err)
-	id, err := encodePreview(previewToken{V: previewVersion, Template: "svc", Version: "1.0.0", Digest: cur.Digest, Inputs: in2("billing"), Provider: "local"})
-	require.NoError(t, err)
-	svc.Templates = &onRequestSource{mapSource: src}
-	_, err = svc.Create(ctx, who, id)
-	require.NoError(t, err, "create from a pv2_ ID of a version loaded on request")
-
-	other, err := encodePreview(previewToken{V: previewVersion, Template: "svc", Version: "1.0.0", Digest: "sha256:" + strings.Repeat("0", 64), Inputs: in2("ledger"), Provider: "local"})
-	require.NoError(t, err)
-	svc.Templates = &onRequestSource{mapSource: src}
-	_, err = svc.Create(ctx, who, other)
-	require.ErrorIs(t, err, templates.ErrTemplateNotFound, "the version loaded, but with other content")
-
-	// Still loading: the create says so, rather than to preview again.
-	svc.Templates = &onRequestSource{mapSource: src, loadErr: errors.New("svc@1.0.0 is still loading; try again shortly")}
-	_, err = svc.Create(ctx, who, id)
-	require.ErrorContains(t, err, "still loading")
-	require.NotErrorIs(t, err, ErrTemplateChanged, "still loading")
-
-	// Failed: the create says why, rather than to preview again.
-	svc.Templates = &onRequestSource{mapSource: src, loadErr: errors.New("svc@1.0.0 failed to load: unauthorized")}
-	_, err = svc.Create(ctx, who, id)
-	require.ErrorContains(t, err, "unauthorized")
-	require.NotErrorIs(t, err, ErrTemplateChanged, "failed")
 }
 
 // fakePackages is a database follower serving revision rev, having read

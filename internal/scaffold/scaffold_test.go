@@ -144,31 +144,6 @@ func TestCreateRefusesChangedTemplate(t *testing.T) {
 	require.ErrorIs(t, err, ErrTemplateChanged)
 }
 
-// A preview ID is caller-supplied: one whose digest is missing or is really a
-// version must not resolve to whatever the source serves for it.
-func TestCreateRefusesForgedDigest(t *testing.T) {
-	ctx := t.Context()
-	svc, _, _, out := newService(t)
-	for _, tc := range []struct {
-		name   string
-		digest string
-		want   error
-	}{
-		{"no digest", "", ErrBadPreview},
-		{"a version", "1.0.0", ErrBadPreview},
-		{"another digest", "sha256:" + strings.Repeat("0", 64), ErrTemplateChanged},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			id, err := encodePreview(previewToken{V: previewVersion, Provider: "local", Template: "svc", Version: "1.0.0", Digest: tc.digest, Inputs: map[string]any{"name": "forged", "owner": "o"}})
-			require.NoError(t, err)
-			_, err = svc.Create(ctx, who, id)
-			require.ErrorIs(t, err, tc.want, "digest %q", tc.digest)
-		})
-	}
-	_, err := os.Stat(filepath.Join(out, "forged"))
-	assert.ErrorIs(t, err, os.ErrNotExist, "a forged preview must not create anything")
-}
-
 // A new build of the same version must not stop a preview of the old build
 // from being created, as long as the source still has it.
 func TestCreateUsesPreviewedBuild(t *testing.T) {
@@ -384,28 +359,27 @@ func TestProviders(t *testing.T) {
 	// Caller-controlled sizes are bounded.
 	_, err = svc.Preview(ctx, who, "svc", in("x"), PreviewOptions{Directory: "/" + strings.Repeat("a", maxDirectory)})
 	require.Error(t, err, "an oversized directory was accepted")
-	// ... including in a pv2_ preview ID the caller made itself, which
-	// Preview never saw.
-	forged, err := encodePreview(previewToken{
-		V: previewVersion, Template: pv.Template, Version: pv.Version, Digest: pv.Digest, Inputs: pv.Inputs,
-		Provider: "disk", Directory: "/" + strings.Repeat("b", maxDirectory),
-	})
-	require.NoError(t, err)
-	svc.Providers["disk"] = gitprovider.Local{Root: t.TempDir()}
-	_, err = svc.Create(ctx, who, forged)
-	assert.ErrorIs(t, err, ErrBadPreview, "forged oversized directory")
 }
 
 // Preview IDs from before providers could be chosen are refused: a replica
 // reading one can't know where it was meant to go.
 func TestOldPreviewIDsAreRefused(t *testing.T) {
-	svc, _, _, _ := newService(t)
+	ctx := t.Context()
+	svc, src, _, out := newService(t)
+	cur, err := src.Get(ctx, "svc")
+	require.NoError(t, err)
 	old, err := json.Marshal(map[string]any{"v": 1, "t": "svc", "ver": "1.0.0", "d": "sha256:" + strings.Repeat("0", 64), "i": map[string]any{}})
 	require.NoError(t, err)
-	for _, id := range []string{"pv1_" + base64.RawURLEncoding.EncodeToString(old), "pv2_" + base64.RawURLEncoding.EncodeToString(old)} {
-		_, err := svc.Create(t.Context(), who, id)
-		assert.ErrorIs(t, err, ErrBadPreview, "%.8s…", id)
+	// A pv2_ ID carried its preview, unstored: refused even for the build
+	// still served, as only a stored preview is known to be one Preview made.
+	pv2, err := json.Marshal(map[string]any{"v": 2, "t": "svc", "ver": "1.0.0", "d": cur.Digest, "i": map[string]any{"name": "billing", "owner": "o"}, "p": "local"})
+	require.NoError(t, err)
+	for _, id := range []string{"pv1_" + base64.RawURLEncoding.EncodeToString(old), "pv2_" + base64.RawURLEncoding.EncodeToString(old), "pv2_" + base64.RawURLEncoding.EncodeToString(pv2)} {
+		_, err := svc.Create(ctx, who, id)
+		require.ErrorIs(t, err, ErrBadPreview, "%.8s…", id)
 	}
+	_, err = os.Stat(filepath.Join(out, "billing"))
+	assert.ErrorIs(t, err, os.ErrNotExist, "an old preview ID must not create anything")
 }
 
 // downloadProvider stands in for the client provider: it creates nothing

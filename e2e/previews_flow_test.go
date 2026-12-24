@@ -25,15 +25,13 @@ func TestPreviewOnOneReplicaCreateOnAnother(t *testing.T) {
 	}](t, b, "create_project", map[string]any{"preview_id": pv.PreviewID}).Project
 	assert.Equal(t, "ledger", created.Name, "created %+v", created)
 
-	// A pv2_ ID, as the previous release's replicas made them, still works
-	// while its build is current.
+	// A pv2_ ID (the format before previews were stored) is refused, even for
+	// a build still served: preview again.
 	tok, err := json.Marshal(map[string]any{"v": 2, "t": "go-service", "ver": "1.0.0", "d": pv.Digest, "i": map[string]any{"name": "billing", "owner": "finance"}, "p": "local"})
 	require.NoError(t, err)
-	old := call[struct {
-		Project projectOut `json:"project"`
-	}](t, b, "create_project", map[string]any{"preview_id": "pv2_" + base64.RawURLEncoding.EncodeToString(tok)}).Project
-	assert.Equal(t, "billing", old.Name, "created from a pv2_ ID: %+v", old)
+	msg := toolError(t, b, "create_project", map[string]any{"preview_id": "pv2_" + base64.RawURLEncoding.EncodeToString(tok)})
+	assert.Contains(t, msg, "preview_project again", "pv2_ preview")
 	// An ID no preview has is refused, saying to preview again.
-	msg := toolError(t, b, "create_project", map[string]any{"preview_id": "pv3_" + strings.Repeat("0", 32)})
+	msg = toolError(t, b, "create_project", map[string]any{"preview_id": "pv3_" + strings.Repeat("0", 32)})
 	assert.Contains(t, msg, "preview_project again", "unknown preview")
 }

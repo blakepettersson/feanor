@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/testcontainers/testcontainers-go"
 	tcregistry "github.com/testcontainers/testcontainers-go/modules/registry"
 
@@ -134,8 +135,7 @@ func TestDatabaseMode(t *testing.T) {
 	b := startStdioWith(t, dbURL, outDir, "--allow-unsigned")
 	assert.Contains(t, toolError(t, b, "create_project", map[string]any{"preview_id": kept.PreviewID}), "removed from the package list", "create from a preview of a removed version")
 	// The first server converges on the new revision once its check expires.
-	time.Sleep(3500 * time.Millisecond)
-	l = call[listTemplatesOut](t, a, "list_templates", nil)
+	l = waitForRevision(t, a, 4)
 	ts = l.Templates
 	if assert.Len(t, ts, 1, "first server after the remove: want only 1.0.0") {
 		assert.Equal(t, "1.0.0", ts[0].Version, "first server after the remove")
@@ -159,4 +159,23 @@ func TestDatabaseModeNeedsATrustFlag(t *testing.T) {
 	require.Error(t, err, "serve with DATABASE_URL and no flags:\n%s", out)
 	assert.Contains(t, string(out), "package list in the database", "serve with DATABASE_URL and no flags")
 	assert.Contains(t, string(out), "--templates DIR", "serve with DATABASE_URL and no flags")
+}
+
+// waitForRevision calls list_templates on cs until it serves package list
+// revision rev: a server rereads the database's list once its check is due.
+func waitForRevision(t *testing.T, cs *mcp.ClientSession, rev int64) listTemplatesOut {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	for {
+		l := call[listTemplatesOut](t, cs, "list_templates", nil)
+		if l.PackageListRevision == rev {
+			return l
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("package list revision %d, want %d", l.PackageListRevision, rev)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 }
