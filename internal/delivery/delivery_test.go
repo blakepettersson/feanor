@@ -50,11 +50,13 @@ type server struct {
 	// registered lists who each completed download registered a project for.
 	registered []string
 	register   error // returned by Register when set
+	// finished is signalled after each download's audit, for settled.
+	finished chan struct{}
 }
 
 func newServer(t *testing.T) *server {
 	t.Helper()
-	s := &server{t: t, store: NewMemoryStore(), now: t0, files: func() ([]templates.File, error) { return sampleFiles(), nil }}
+	s := &server{t: t, store: NewMemoryStore(), now: t0, finished: make(chan struct{}, 1), files: func() ([]templates.File, error) { return sampleFiles(), nil }}
 	clock := func() time.Time { s.mu.Lock(); defer s.mu.Unlock(); return s.now }
 	h := Handler{
 		Store: s.store,
@@ -74,6 +76,10 @@ func newServer(t *testing.T) *server {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			s.audited = append(s.audited, d)
+			select {
+			case s.finished <- struct{}{}:
+			default: // a signal is already pending; settled recounts
+			}
 		},
 		Now: clock,
 		Log: slog.New(slog.DiscardHandler),
@@ -102,7 +108,9 @@ func (s *server) setRegister(err error) { s.mu.Lock(); s.register = err; s.mu.Un
 // has read the response must wait for that before looking.
 func (s *server) settled(n int) ([]map[string]any, []string) {
 	s.t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	// Only a hang ends here: each finished download signals.
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
 	for {
 		s.mu.Lock()
 		audited, registered := slices.Clone(s.audited), slices.Clone(s.registered)
@@ -110,10 +118,11 @@ func (s *server) settled(n int) ([]map[string]any, []string) {
 		if len(audited) >= n {
 			return audited, registered
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-s.finished:
+		case <-timeout.C:
 			s.t.Fatalf("%d downloads finished, want %d", len(audited), n)
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
 }
 
