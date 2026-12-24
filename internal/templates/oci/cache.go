@@ -50,6 +50,11 @@ type DiskCache struct {
 	root *os.Root // dir, through which every file is reached
 	now  func() time.Time
 	mu   sync.Mutex // serializes eviction within this process
+	// inUse is the builds this process holds and may serve, which evict
+	// keeps whatever their age: their files are read from here for each
+	// request, so evicting one would make every request fetch it again and
+	// a registry outage fail them. Set once, by New, before any save.
+	inUse func() map[digest.Digest]bool
 }
 
 const (
@@ -184,6 +189,9 @@ func (c *DiskCache) load(ctx context.Context, d digest.Digest) (cached, error) {
 // Source.keepWarm marks those at most every touchEvery.
 func (c *DiskCache) read(ctx context.Context, d digest.Digest) (cached, error) {
 	dir := c.entryDir(d)
+	// What dir names when the read starts: a blob missing from an entry
+	// since moved aside or replaced is that entry gone, not a broken one.
+	before, _ := c.root.Stat(dir)
 	b, err := c.readFileBounded(filepath.Join(dir, entryFile), maxEntryFile)
 	if err != nil {
 		// The Stat's error, not the read's: a read that failed some other
@@ -219,7 +227,19 @@ func (c *DiskCache) read(ctx context.Context, d digest.Digest) (cached, error) {
 			return cached{}, c.broken(d, fmt.Errorf("blob %s is %d bytes", blob.Digest, blob.Size))
 		}
 		data, err := c.readFileBounded(filepath.Join(dir, blobName(blob.Digest)), blob.Size)
+		var pe *fs.PathError
+		if errors.As(err, &pe) && !errors.Is(err, fs.ErrNotExist) {
+			// The file system failing (too many open files, an I/O error),
+			// not the entry: a served build's files are read for every
+			// request, so deleting it on a passing failure would lose the
+			// only copy a registry outage could serve.
+			return cached{}, fmt.Errorf("cached %s: %w", d, err)
+		}
 		if err != nil {
+			if after, serr := c.root.Stat(dir); before == nil || serr != nil || !os.SameFile(before, after) {
+				// Deleting now could delete the copy that took its place.
+				return cached{}, fmt.Errorf("cached %s was removed or replaced while read: %w", d, fs.ErrNotExist)
+			}
 			return cached{}, c.broken(d, err)
 		}
 		if err := store.Push(ctx, blob, bytes.NewReader(data)); err != nil {
@@ -244,7 +264,30 @@ func (c *DiskCache) broken(d digest.Digest, why error) error {
 }
 
 // remove deletes d's entry.
-func (c *DiskCache) remove(d digest.Digest) { _ = c.root.RemoveAll(c.entryDir(d)) }
+func (c *DiskCache) remove(d digest.Digest) {
+	old, err := c.moveAside(c.entryDir(d))
+	if err != nil {
+		old = c.entryDir(d)
+	}
+	if old != "" {
+		_ = c.root.RemoveAll(old)
+	}
+}
+
+// moveAside renames dir to a new temporary name, returned for its caller to
+// delete; "" when dir doesn't exist. Moved aside whole, not deleted in
+// place: a reader meeting a half-deleted entry calls it broken and deletes
+// it, by then perhaps a fresh copy renamed in under the same name.
+func (c *DiskCache) moveAside(dir string) (string, error) {
+	old := tempName(buildsDir)
+	if err := c.root.Rename(dir, old); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	return old, nil
+}
 
 // tempName is a new name for a temporary file or directory in dir, under
 // the cache's root (os.MkdirTemp and os.CreateTemp take no os.Root).
@@ -284,22 +327,41 @@ func (c *DiskCache) save(manifest ocispec.Descriptor, blobs map[digest.Digest]re
 	final := c.entryDir(manifest.Digest)
 	if err := c.root.Rename(tmp, final); err != nil {
 		// Another process wrote it first, the same content: unless what is
-		// there has no index (left broken), which is replaced.
-		if _, statErr := c.root.Stat(filepath.Join(final, entryFile)); statErr == nil {
+		// there can't be read (left broken, or kept by read on a file-system
+		// error), which is replaced by the verified copy in hand, or every
+		// request would fetch it again only to fail reading it.
+		if _, rerr := c.read(context.Background(), manifest.Digest); rerr == nil {
 			return nil
 		}
-		_ = c.root.RemoveAll(final)
+		old, err := c.moveAside(final)
+		if err != nil {
+			return err
+		}
+		if old != "" {
+			defer func() { _ = c.root.RemoveAll(old) }()
+		}
 		if err := c.root.Rename(tmp, final); err != nil {
 			return err
 		}
 	}
-	c.evict()
+	// Not the entry just saved, which its caller is about to read.
+	c.evict(manifest.Digest)
 	return nil
 }
 
 // evict deletes the least recently used entries past maxCacheEntries, and
-// temporary directories a process left mid-write.
-func (c *DiskCache) evict() {
+// temporary directories a process left mid-write. It keeps the entries in
+// use (see inUse) and those named in also, which count against the bound.
+func (c *DiskCache) evict(also ...digest.Digest) {
+	keep := map[string]bool{}
+	for _, d := range also {
+		keep[blobName(d)] = true
+	}
+	if c.inUse != nil {
+		for d := range c.inUse() {
+			keep[blobName(d)] = true
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	des, err := fs.ReadDir(c.root.FS(), buildsDir)
@@ -311,6 +373,7 @@ func (c *DiskCache) evict() {
 		at   time.Time
 	}
 	var entries []used
+	kept := 0
 	now := c.now()
 	for _, de := range des {
 		fi, err := de.Info()
@@ -323,9 +386,13 @@ func (c *DiskCache) evict() {
 			}
 			continue
 		}
+		if keep[de.Name()] {
+			kept++
+			continue
+		}
 		entries = append(entries, used{de.Name(), fi.ModTime()})
 	}
-	for _, name := range lruOverflow(entries, maxCacheEntries, func(u used) time.Time { return u.at }, func(u used) string { return u.name }) {
+	for _, name := range lruOverflow(entries, max(maxCacheEntries-kept, 0), func(u used) time.Time { return u.at }, func(u used) string { return u.name }) {
 		_ = c.root.RemoveAll(filepath.Join(buildsDir, name))
 	}
 	c.evictTags(now)

@@ -11,7 +11,9 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -19,9 +21,12 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry/remote/errcode"
+
+	"github.com/blakepettersson/feanor/internal/templates"
 )
 
 func newCache(t *testing.T) *DiskCache {
@@ -396,6 +401,7 @@ func TestBuildFilesAreReadFromDisk(t *testing.T) {
 	readme, err := fs.ReadFile(got.FS, "files/README.md.tmpl")
 	require.NoError(t, err, "Get's files")
 	assert.Equal(t, "from disk\n", string(readme), "Get's files")
+	assert.True(t, cache.inUse()[desc.Digest], "a served build isn't kept from eviction")
 
 	// Files that don't match the build's content digest are refused, and
 	// the entry deleted.
@@ -485,4 +491,187 @@ func TestOpenTempDiskCache(t *testing.T) {
 	remove()
 	_, err = os.Stat(filepath.Dir(c.Dir()))
 	assert.ErrorIs(t, err, fs.ErrNotExist, "temporary directory not removed")
+}
+
+// Eviction keeps the builds a Source holds, however long since they were
+// marked used: their files are read from the cache for each request.
+func TestDiskCacheEvictionKeepsBuildsInUse(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kept bool
+	}{
+		{"in use", true},
+		{"not in use", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCache(t)
+			save := func(s string) digest.Digest {
+				data := []byte(`{"schemaVersion":2,"n":"` + s + `"}`)
+				desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, data)
+				require.NoError(t, c.save(desc, map[digest.Digest]recorded{desc.Digest: {desc: desc, data: data}}))
+				return desc.Digest
+			}
+			served := save("served")
+			old := time.Now().Add(-24 * time.Hour)
+			require.NoError(t, c.root.Chtimes(c.entryDir(served), old, old))
+			if tc.kept {
+				c.inUse = func() map[digest.Digest]bool { return map[digest.Digest]bool{served: true} }
+			}
+			for i := range maxCacheEntries {
+				save(fmt.Sprint(i))
+			}
+			_, err := c.root.Stat(c.entryDir(served))
+			if tc.kept {
+				require.NoError(t, err, "a build in use was evicted")
+			} else {
+				require.ErrorIs(t, err, fs.ErrNotExist, "the least recently used build wasn't evicted")
+			}
+			entries, err := os.ReadDir(filepath.Join(c.Dir(), buildsDir))
+			require.NoError(t, err)
+			assert.Len(t, entries, maxCacheEntries, "entries on disk")
+		})
+	}
+}
+
+// Concurrent requests for a build the disk cache lost share one download.
+func TestBuildFilesLostFromDiskAreFetchedOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg, clk := &registryFake{}, newClock()
+		desc := reg.push(t, repo, templateFS("1.0.0", "honest\n"), "1.0")
+		var (
+			mu      sync.Mutex
+			release chan struct{}
+		)
+		open := func(repository string) (oras.Target, error) {
+			mu.Lock()
+			wait := release
+			mu.Unlock()
+			if wait != nil {
+				<-wait
+			}
+			return reg.open(repository)
+		}
+		cache := newCache(t)
+		src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: open, Now: clk.now, Cache: cache})
+		_, err := src.Get(t.Context(), "svc")
+		require.NoError(t, err)
+		require.NoError(t, os.RemoveAll(filepath.Join(cache.Dir(), cache.entryDir(desc.Digest))))
+
+		mu.Lock()
+		release = make(chan struct{})
+		mu.Unlock()
+		opens := reg.opens
+		const n = 4
+		errs := make(chan error, n)
+		for range n {
+			go func() {
+				_, err := src.Source.Get(t.Context(), "svc")
+				errs <- err
+			}()
+		}
+		synctest.Wait()
+		close(release)
+		for range n {
+			require.NoError(t, <-errs)
+		}
+		assert.Equal(t, opens+1, reg.opens, "registry opens for %d concurrent requests", n)
+	})
+}
+
+// A request cancelled while waiting for a lost build's download returns at
+// once, though the download goes on for others; and a download from one
+// repository isn't shared with a request for another.
+func TestFetchAgainReturnsOnCancelAndKeysByRepository(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg, clk := &registryFake{}, newClock()
+		desc := reg.push(t, repo, templateFS("1.0.0", "honest\n"), "1.0")
+		var (
+			mu      sync.Mutex
+			release chan struct{}
+		)
+		open := func(repository string) (oras.Target, error) {
+			mu.Lock()
+			wait := release
+			mu.Unlock()
+			if wait != nil && repository == repo {
+				<-wait
+			}
+			return reg.open(repository)
+		}
+		cache := newCache(t)
+		src := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: open, Now: clk.now, Cache: cache})
+		_, err := src.Get(t.Context(), "svc")
+		require.NoError(t, err)
+		require.NoError(t, os.RemoveAll(filepath.Join(cache.Dir(), cache.entryDir(desc.Digest))))
+
+		mu.Lock()
+		release = make(chan struct{})
+		mu.Unlock()
+		ctx, cancel := context.WithCancel(t.Context())
+		errs := make(chan error, 1)
+		go func() { errs <- src.fetchAgain(ctx, parseRef(repo+"@"+desc.Digest.String()), desc.Digest) }()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-errs:
+			require.ErrorIs(t, err, context.Canceled, "cancelled leader")
+		default:
+			t.Fatal("a cancelled request waited for the download")
+		}
+
+		// Another repository, not blocked, gets its own download: its
+		// error, not the blocked one's wait.
+		err = src.fetchAgain(t.Context(), parseRef("registry.test/acme/elsewhere/svc@"+desc.Digest.String()), desc.Digest)
+		require.ErrorIs(t, err, templates.ErrTemplateNotFound, "another repository's download")
+
+		close(release)
+		synctest.Wait()
+		_, err = os.Stat(filepath.Join(cache.Dir(), cache.entryDir(desc.Digest), entryFile))
+		require.NoError(t, err, "the download didn't finish for others")
+	})
+}
+
+// A blob the file system fails to read (here, permission denied) leaves
+// the entry in place: a passing failure mustn't delete the only copy.
+func TestDiskCacheKeepsEntryOnReadFailure(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a file this user can't read")
+	}
+	reg, clk := &registryFake{}, newClock()
+	desc := reg.push(t, repo, templateFS("1.0.0", "x\n"), "1.0")
+	cache := newCache(t)
+	_, err := mustNew(t, Options{Refs: []string{repo + ":1.0"}, Open: reg.open, Now: clk.now, Cache: cache}).Get(t.Context(), "svc")
+	require.NoError(t, err)
+	entry := filepath.Join(cache.Dir(), cache.entryDir(desc.Digest))
+	blob := filepath.Join(entry, blobName(desc.Digest))
+	require.NoError(t, os.Chmod(blob, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(blob, 0o600) })
+	_, err = cache.read(t.Context(), desc.Digest)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, fs.ErrNotExist, "an unreadable entry read as missing")
+	require.NoError(t, os.Chmod(blob, 0o600))
+	_, err = cache.read(t.Context(), desc.Digest)
+	assert.NoError(t, err, "entry deleted on a read failure")
+}
+
+// Saving over an entry the file system can't read replaces it: read keeps
+// such an entry, so without this a fetch would never repair it.
+func TestDiskCacheSaveReplacesUnreadableEntry(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a file this user can't read")
+	}
+	c := newCache(t)
+	data := []byte(`{"schemaVersion":2}`)
+	desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, data)
+	blobs := map[digest.Digest]recorded{desc.Digest: {desc: desc, data: data}}
+	require.NoError(t, c.save(desc, blobs), "first save")
+	blob := filepath.Join(c.Dir(), c.entryDir(desc.Digest), blobName(desc.Digest))
+	require.NoError(t, os.Chmod(blob, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(blob, 0o600) })
+	_, err := c.read(t.Context(), desc.Digest)
+	require.Error(t, err, "read of an unreadable blob")
+	require.NoError(t, c.save(desc, blobs), "second save")
+	_, err = c.read(t.Context(), desc.Digest)
+	assert.NoError(t, err, "unreadable entry not replaced")
 }

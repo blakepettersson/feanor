@@ -23,9 +23,10 @@
 // unsigned packages must be allowed explicitly.
 //
 // Registry calls happen in Run, in the background: List and Get read what
-// the last refresh loaded, so a preview never waits on a registry. Only
-// GetBuild, for a create, fetches a build it doesn't have, and Get waits
-// for a version listed to load only on request (Package.Version).
+// the last refresh loaded, so a preview waits on a registry only when the
+// disk cache has lost a build's files. GetBuild, for a create, fetches a
+// build it doesn't have, and Get waits for a version listed to load only on
+// request (Package.Version).
 // The set of references can change while running (SetRefs), as a packages
 // file is edited.
 //
@@ -217,6 +218,10 @@ type Source struct {
 	// changed is closed, and replaced, by each publish, so a Get waiting
 	// for a requested version wakes to look again.
 	changed chan struct{}
+	// refetching is the builds files is fetching again, by repository and
+	// manifest digest, so concurrent requests for a build the disk cache
+	// lost share one download.
+	refetching map[string]*refetch
 
 	ready     chan struct{} // closed after the first refresh with refs known
 	readyOnce sync.Once
@@ -237,18 +242,19 @@ func New(o Options) (*Source, error) {
 		return nil, errors.New("template packages are served from a disk cache, and none was given")
 	}
 	s := &Source{
-		open:      o.Open,
-		verifier:  o.Verifier,
-		disk:      o.Cache,
-		now:       o.Now,
-		current:   map[string]*entry{},
-		previous:  map[string]*templates.Template{},
-		requested: map[string]bool{},
-		changed:   make(chan struct{}),
-		builds:    map[digest.Digest]*build{},
-		ready:     make(chan struct{}),
-		kick:      make(chan struct{}, 1),
-		readyWait: maxReadyWait,
+		open:       o.Open,
+		verifier:   o.Verifier,
+		disk:       o.Cache,
+		now:        o.Now,
+		current:    map[string]*entry{},
+		previous:   map[string]*templates.Template{},
+		requested:  map[string]bool{},
+		changed:    make(chan struct{}),
+		builds:     map[digest.Digest]*build{},
+		ready:      make(chan struct{}),
+		refetching: map[string]*refetch{},
+		kick:       make(chan struct{}, 1),
+		readyWait:  maxReadyWait,
 	}
 	if s.open == nil {
 		var err error
@@ -259,6 +265,7 @@ func New(o Options) (*Source, error) {
 	if s.now == nil {
 		s.now = time.Now
 	}
+	s.disk.inUse = s.inUse
 	if len(o.Refs) > 0 {
 		// Configured by hand, so a bad reference is a startup error.
 		if err := s.SetRefs(o.Refs); err != nil {
@@ -763,9 +770,7 @@ func (s *Source) files(ctx context.Context, t *templates.Template) (*templates.T
 		if !errors.Is(err, fs.ErrNotExist) {
 			slog.Warn("cached template package unusable; fetching it again", "ref", r.raw, "err", err)
 		}
-		dctx, cancel := context.WithTimeout(ctx, registryTimeout)
-		defer cancel()
-		if _, err = s.download(dctx, r, d); err == nil {
+		if err = s.fetchAgain(ctx, r, d); err == nil {
 			fsys, err = s.readFiles(ctx, d, t.Digest)
 		}
 	}
@@ -775,6 +780,62 @@ func (s *Source) files(ctx context.Context, t *templates.Template) (*templates.T
 	c := *t
 	c.FS = fsys
 	return &c, nil
+}
+
+// refetch is one download fetchAgain has under way: done closes when it
+// ends, with err its outcome.
+type refetch struct {
+	done chan struct{}
+	err  error
+}
+
+// fetchAgain downloads the build d names from r's repository into the disk
+// cache, once however many requests ask for it at the same time. The
+// download runs on its own, bounded by registryTimeout, so it outlives the
+// request that started it, which others may be waiting on, while that
+// request still returns as soon as it is cancelled. Keyed by repository too:
+// a download from one repository says nothing of another's.
+func (s *Source) fetchAgain(ctx context.Context, r reference, d digest.Digest) error {
+	key := r.repository + "@" + d.String()
+	s.mu.Lock()
+	f, busy := s.refetching[key]
+	if !busy {
+		f = &refetch{done: make(chan struct{})}
+		s.refetching[key] = f
+	}
+	s.mu.Unlock()
+	if !busy {
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), registryTimeout)
+		go func() {
+			defer cancel()
+			_, err := s.download(dctx, r, d)
+			s.mu.Lock()
+			delete(s.refetching, key)
+			s.mu.Unlock()
+			f.err = err
+			close(f.done)
+		}()
+	}
+	select {
+	case <-f.done:
+		return f.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// inUse is the builds this source holds, which may be served (DiskCache.inUse).
+func (s *Source) inUse() map[digest.Digest]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[digest.Digest]bool, len(s.builds)+len(s.view))
+	for d := range s.builds {
+		out[d] = true
+	}
+	for _, t := range s.view {
+		out[digest.Digest(t.Origin.ManifestDigest)] = true
+	}
+	return out
 }
 
 // readFiles is the files of the build the disk cache holds for manifest
