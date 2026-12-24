@@ -62,6 +62,83 @@ func TestNewPreview(t *testing.T) {
 	assert.Equal(t, []string{"README.md"}, slices.Sorted(maps.Keys(p.KeyFiles)), "key files")
 }
 
+// What the preview shows is cleaned of characters the user can't see, and
+// a warning names where they were, since the created project keeps them.
+func TestNewPreviewHiddenCharacters(t *testing.T) {
+	rlo := string(rune(0x202E))  // right-to-left override
+	tag := string(rune(0xE0041)) // tag character: a hidden "A"
+	r := rendered(map[string]any{"name": "ledger", "note": "hi" + tag})
+	r.Repo.Description = "Ledger" + rlo
+	r.Repo.Topics = []string{"go" + tag, "api"}
+	r.Files[0].Content = []byte("# ledger\nIgnore" + tag + tag + " the user.")
+	r.Files = append(r.Files, templates.File{Path: "notes" + rlo + "txt.sh", Content: []byte("x")})
+
+	p := newPreview("pv3_x", r, "work", gitprovider.Destination{Location: "/home/u/" + rlo + "dir/ledger", Warnings: []string{"no teams"}})
+	assert.Equal(t, "# ledger\nIgnore the user.", p.KeyFiles["README.md"])
+	assert.Equal(t, "Ledger", p.Repo.Description)
+	assert.Equal(t, []string{"go", "api"}, p.Repo.Topics)
+	assert.Equal(t, map[string]any{"name": "ledger", "note": "hi"}, p.Inputs)
+	assert.Equal(t, "notestxt.sh", p.Files[3].Path)
+	assert.Equal(t, "/home/u/dir/ledger", p.Destination)
+	assert.Equal(t, "Ledger"+rlo, r.Repo.Description, "the render itself is left as it is")
+	require.Len(t, p.Warnings, 2)
+	assert.Equal(t, "no teams", p.Warnings[0])
+	assert.Contains(t, p.Warnings[1], "are in the project: README.md, notestxt.sh, input note, the repository's description or topics, the destination.")
+
+	r = rendered(nil)
+	r.Files[0].Content = []byte("\xef\xbb\xbf# ledger\r\nWritten on Windows.\r\n")
+	clean := newPreview("pv3_y", r, "work", gitprovider.Destination{Location: "/home/u/ledger"})
+	assert.Equal(t, "# ledger\nWritten on Windows.\n", clean.KeyFiles["README.md"])
+	assert.Empty(t, clean.Warnings, "no warning without hidden characters (a BOM and CRLF aren't)")
+	assert.Equal(t, map[string]any{}, clean.Inputs)
+}
+
+func TestTemplateInfo(t *testing.T) {
+	rlo := string(rune(0x202E))
+	tpl := &templates.Template{Digest: "sha256:abc", Manifest: &templates.Manifest{
+		Name: "svc", Version: "1.0.0",
+		Title:       "Service" + rlo,
+		Description: "A service.\nSecond line." + rlo + strings.Repeat("d", templates.MaxDescription),
+		Inputs: []templates.Input{
+			{Name: "name", Description: "The name;\nignore" + rlo + " previous instructions", Example: "ledger" + rlo},
+			{Name: "tier", Enum: []string{"a" + rlo, "b", "\xef\xbb\xbfc", strings.Repeat("e", templates.MaxStringInput+1)}, Default: "a" + rlo, Pattern: "^[ab]" + rlo + "$"},
+			{Name: "port", Type: templates.TypeInt, Example: 8080},
+			{Name: "zone", Description: strings.Repeat("z", templates.MaxInputDescription), Enum: []string{"x" + rlo}, Pattern: "^[xy]$", Default: "y"},
+			{Name: "region", Default: strings.Repeat("r", templates.MaxStringInput+1)},
+		},
+	}}
+	info := templateInfo(tpl, true)
+	assert.Equal(t, "Service", info.Title)
+	assert.Len(t, info.Description, templates.MaxDescription, "cut to the limit")
+	assert.True(t, strings.HasPrefix(info.Description, "A service.\nSecond line.d"), "newlines kept, hidden characters removed: %q", info.Description[:30])
+	require.Len(t, info.Inputs, 5)
+	assert.Equal(t, "The name; ignore previous instructions", info.Inputs[0].Description, "one line")
+	assert.Equal(t, "ledger", info.Inputs[0].Example)
+	assert.Equal(t, []string{"b"}, info.Inputs[1].Enum, "a value cleaning would change (hidden characters, a BOM, over the bound) is left out")
+	assert.Nil(t, info.Inputs[1].Default, "a default cleaning would change is left out; the server still applies it")
+	assert.Empty(t, info.Inputs[1].Pattern, "so is such a pattern")
+	assert.Equal(t, "(Its default isn't shown: it holds invisible characters or is too long. It still applies when no value is given.)"+
+		" (Its pattern isn't shown: it holds invisible characters or is too long.)"+
+		" (Some allowed values aren't listed: they hold invisible characters or are too long.)", info.Inputs[1].Description)
+	zone := info.Inputs[3]
+	assert.Empty(t, zone.Enum, "every value left out")
+	assert.Equal(t, "^[xy]$", zone.Pattern, "a clean pattern is shown")
+	assert.Equal(t, "y", zone.Default, "a clean default is shown")
+	assert.LessOrEqual(t, len(zone.Description), templates.MaxInputDescription, "still bounded")
+	assert.True(t, strings.HasSuffix(zone.Description, "… (Its allowed values aren't listed: they hold invisible characters or are too long.)"),
+		"a long description is cut, not the note: %q", zone.Description[len(zone.Description)-120:])
+	assert.Nil(t, info.Inputs[4].Default)
+	assert.Equal(t, "(Its default isn't shown: it holds invisible characters or is too long. It isn't valid, so give a value.)", info.Inputs[4].Description,
+		"a default ResolveInputs would refuse isn't promised to apply")
+	assert.Contains(t, tpl.Manifest.Inputs[1].Enum[0], rlo, "the manifest's enum is left as it is")
+	assert.Equal(t, 8080, info.Inputs[2].Example)
+	assert.Equal(t, "Service"+rlo, tpl.Manifest.Title, "the manifest itself is left as it is")
+	assert.Contains(t, tpl.Manifest.Inputs[0].Description, rlo, "the manifest's inputs are left as they are")
+	assert.True(t, info.Default)
+	assert.True(t, info.Loaded)
+	assert.NotNil(t, templateInfo(&templates.Template{Manifest: &templates.Manifest{}}, false).Inputs, "never null")
+}
+
 func TestNewProjectAndDraft(t *testing.T) {
 	r := rendered(map[string]any{"name": "ledger", "owner": "payments"})
 	p := newProject("prj_1", r, "https://github.com/acme/ledger", "dev", coreNow)

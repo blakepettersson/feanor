@@ -27,6 +27,7 @@ Distribution: open source, installed by each organisation on its own cluster (pl
 5. Package everything reusable as signed OCI artifacts. Postgres holds what the system observes or records, plus the list of template packages to serve (the packages themselves stay in OCI).
 6. Templates are versioned products: every project records the template version it came from.
 7. Degrade gracefully: every rich UI also returns useful text and structured content.
+8. Text from templates and repositories is data, not instructions: it reaches agents cleaned of invisible characters, bounded and labelled as written by others, and creating a project asks the user directly (MCP elicitation) when their client can, so an agent steered by that text can't confirm for them.
 
 ## Build plan
 
