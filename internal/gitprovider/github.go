@@ -219,12 +219,12 @@ func (e *apiError) Error() string {
 	return fmt.Sprintf("%s: %s: %s", e.call, e.status, safehttp.ErrorBody(e.body))
 }
 
-// mentions reports whether err's response body says s, anywhere in it.
+// mentions reports whether err is an API error whose response body says s,
+// anywhere in it. Any other error (no response, an unreadable body) carries
+// no message from GitHub to match.
 func mentions(err error, s string) bool {
-	if ae, ok := errors.AsType[*apiError](err); ok {
-		return bytes.Contains(ae.body, []byte(s))
-	}
-	return strings.Contains(err.Error(), s)
+	ae, ok := errors.AsType[*apiError](err)
+	return ok && bytes.Contains(ae.body, []byte(s))
 }
 
 // branchRetries bounds the wait for a new repository's default branch: its
