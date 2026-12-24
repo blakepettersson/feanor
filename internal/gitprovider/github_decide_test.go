@@ -15,7 +15,7 @@ import (
 // gitprovider_test.go cover the requests around them.
 
 func TestCreateFailure(t *testing.T) {
-	clash := errors.New("422: Repository creation failed: name already exists on this account")
+	clash := &apiError{call: "POST /orgs/acme/repos", status: "422", body: []byte(`{"message":"Repository creation failed.","errors":[{"message":"name already exists on this account"}]}`)}
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -30,7 +30,10 @@ func TestCreateFailure(t *testing.T) {
 			call: "POST /orgs/acme/repos", status: "422",
 			body: []byte(`{"message":"Repository creation failed.","errors":[` + strings.Repeat(`{"message":"x"},`, 100) + `{"message":"name already exists on this account"}]}`),
 		}, true, "Repository creation failed"},
-		{"other validation failure", http.StatusUnprocessableEntity, errors.New("422: name is too long"), false, "create repo: 422"},
+		{"other validation failure", http.StatusUnprocessableEntity, &apiError{call: "POST /orgs/acme/repos", status: "422", body: []byte(`{"message":"name is too long"}`)}, false, "name is too long"},
+		// Only GitHub's own message counts: an error that isn't its answer
+		// (here, a body cut off mid-read) is not a clash, whatever it says.
+		{"not GitHub's message", http.StatusUnprocessableEntity, errors.New("read body: name already exists"), false, "create repo: read body"},
 		{"no response", 0, errors.New("connection reset"), false, "unclear whether GitHub created svc"},
 		{"server error", http.StatusBadGateway, errors.New("502"), false, "unclear whether"},
 		{"unreadable success", http.StatusCreated, errors.New("bad JSON"), false, "unclear whether"},
